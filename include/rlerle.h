@@ -171,6 +171,10 @@ class RLEBlitTransXlatAlphaZRead : public RLEBlitter
 				ap = Blit_Wrap_A_Buffer(ap);
 			}
 		}
+#ifdef RA2_MODERN_BUILD
+		T const * Get_Translate_Table(void) const {return(TranslateTable);}
+		AlphaLightingRemapClass * Get_Alpha_Remap(void) const {return(AlphaLightingRemap);}
+#endif
 
 	private:
 		T const * TranslateTable;
@@ -234,6 +238,10 @@ class RLEBlitTransXlatAlphaZReadWrite : public RLEBlitter
 				ap = Blit_Wrap_A_Buffer(ap);
 			}
 		}
+#ifdef RA2_MODERN_BUILD
+		T const * Get_Translate_Table(void) const {return(TranslateTable);}
+		AlphaLightingRemapClass * Get_Alpha_Remap(void) const {return(AlphaLightingRemap);}
+#endif
 
 	private:
 		T const * TranslateTable;
@@ -628,6 +636,11 @@ class RLEBlitTransZRemapXlatAlphaZRead : public RLEBlitter
 				ap = Blit_Wrap_A_Buffer(ap);
 			}
 		}
+#ifdef RA2_MODERN_BUILD
+		unsigned char const * const * Get_Remap_Slot(void) const {return(RemapTable);}
+		T const * Get_Translate_Table(void) const {return(TranslateTable);}
+		AlphaLightingRemapClass * Get_Alpha_Remap(void) const {return(AlphaLightingRemap);}
+#endif
 
 	private:
 		unsigned char const * const * RemapTable;
@@ -695,6 +708,11 @@ class RLEBlitTransZRemapXlatAlphaZReadWrite : public RLEBlitter
 				ap = Blit_Wrap_A_Buffer(ap);
 			}
 		}
+#ifdef RA2_MODERN_BUILD
+		unsigned char const * const * Get_Remap_Slot(void) const {return(RemapTable);}
+		T const * Get_Translate_Table(void) const {return(TranslateTable);}
+		AlphaLightingRemapClass * Get_Alpha_Remap(void) const {return(AlphaLightingRemap);}
+#endif
 
 	private:
 		unsigned char const * const * RemapTable;
@@ -1039,6 +1057,9 @@ class RLEBlitTransDarkenZRead : public RLEBlitter
 				zp = Blit_Wrap_Z_Buffer(zp);
 			}
 		}
+#ifdef RA2_MODERN_BUILD
+		T Get_Mask(void) const {return(Mask);}
+#endif
 
 	private:
 		T Mask;

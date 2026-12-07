@@ -44,8 +44,13 @@
 #include "incdec.h"
 #include "inline.h"
 #ifdef RA2_MODERN_BUILD
+#include "lightcon.h"
 #include "mt_interp.h"
 #include "mt_render.h"
+#include "mt_runtime.h"
+#include "unit.h"
+#include "unittype.h"
+#include <typeinfo>
 #include <vector>
 #endif
 #include "ionblast.h"
@@ -2438,6 +2443,96 @@ void Tactical::Draw_Render_Hooks(ObjectClass * object, Rect const & cliprect)
 	}
 }
 
+#ifdef RA2_MODERN_BUILD
+struct PostRenderTechnoEntry {
+	TechnoClass * Techno;
+	Point2D Pixel;
+};
+
+static inline bool Needs_Techno_Post_Render(TechnoClass const * tech)
+{
+	if (tech->IsSinking) {
+		return false;
+	}
+	if (tech->IsSelected || tech->IsMouseHovering) {
+		return true;
+	}
+	if (tech->BombVisible && tech->AttachedBomb != NULL) {
+		return true;
+	}
+	if (tech->Veterancy.Is_Veteran() || tech->Veterancy.Is_Elite() || tech->Veterancy.Is_Dumbass()) {
+		return true;
+	}
+	if (tech->RTTI == RTTI_BUILDING && static_cast<BuildingClass const *>(tech)->IsRepairing) {
+		return true;
+	}
+	if (TechnoClass::TalkBubbleOwner == tech) {
+		return true;
+	}
+	return false;
+}
+
+// Renders a FootClass object with its already-computed TacticalRect pixel without re-projecting Render_Coord.
+static inline bool Render_Foot_With_Pixel(ObjectClass * obj, Point2D const & pixel, bool forced)
+{
+	if (obj->RTTI == RTTI_UNIT) {
+		if (typeid(*obj) != typeid(UnitClass)) {
+			return obj->Render(TacticalRect, forced, false);
+		}
+		UnitClass const * const unit = static_cast<UnitClass const *>(obj);
+		if (unit->IsTethered) {
+			TechnoClass * const link = unit->GetNthLinkConst(0);
+			if (link != NULL && link->Fetch_RTTI() == RTTI_BUILDING
+				&& (link->Get_Mission() == MISSION_UNLOAD || link->MissionQueue == MISSION_UNLOAD)) {
+				if (link->Door.Is_Door_Opening() || link->Door.Is_Door_Closing()
+					|| link->Door.Is_Door_Open() || link->Door.Is_Door_Closed()) {
+					return false;
+				}
+			}
+		}
+	}
+	if (::Debug_Map || !MainWindow || ((forced || obj->IsToDisplay) && !obj->IsInLimbo)) {
+		obj->IsToDisplay = false;
+		obj->Draw_It(pixel, TacticalRect);
+		return true;
+	}
+	return false;
+}
+
+static void Ensure_Unit_Voxel_Prep_Tables_Ready(void)
+{
+	if (EightBitDrawer != NULL && !EightBitDrawer->Has_Blitters()) {
+		EightBitDrawer->RLEBlitter_From_Flags(SHAPE_NORMAL);
+	}
+	int const scheme_count = ColorSchemes.Count();
+	for (int s = 0; s < scheme_count; ++s) {
+		ColorScheme * const cs = ColorSchemes[s];
+		if (cs != NULL && cs->Converter != NULL && !cs->Converter->Has_Blitters()) {
+			cs->Converter->Blitter_From_Flags(SHAPE_NORMAL);
+		}
+	}
+	int const ut_count = UnitTypes.Count();
+	for (int u = 0; u < ut_count; ++u) {
+		UnitTypeClass * const ut = UnitTypes[u];
+		if (ut == NULL) {
+			continue;
+		}
+		ut->VoxelIndex.Ensure_Sorted();
+		ut->AuxVoxelIndex.Ensure_Sorted();
+		ut->AuxVoxel2Index.Ensure_Sorted();
+		ut->ShadowVoxelIndex.Ensure_Sorted();
+		if (ut->Palette != NULL) {
+			int const pal_count = ut->Palette->Count();
+			for (int p = 0; p < pal_count; ++p) {
+				ColorScheme * const cs = (*ut->Palette)[p];
+				if (cs != NULL && cs->Converter != NULL && !cs->Converter->Has_Blitters()) {
+					cs->Converter->Blitter_From_Flags(SHAPE_NORMAL);
+				}
+			}
+		}
+	}
+}
+#endif
 // FUNCTION: GAMEMD 0x006D8DB0
 void Tactical::Draw_Objects(bool forced)
 {
@@ -2452,8 +2547,195 @@ void Tactical::Draw_Objects(bool forced)
 	Coord position;
 
 #ifdef RA2_MODERN_BUILD
+	thread_local std::vector<PostRenderTechnoEntry> post_render_lists[LAYER_COUNT];
+	thread_local std::vector<PreparedGroundUnitDraw> ground_prep;
+	for (int l = LAYER_FIRST; l < LAYER_COUNT; ++l) {
+		post_render_lists[l].clear();
+	}
+	bool const check_fog = (Scen != NULL) && Scen->Special.IsFogOfWar;
+
+	auto draw_non_foot_object = [&](int layer_idx, ObjectClass * obj) {
+		if (obj->Is_Techno()) {
+			Coord const pos = obj->PositionCoord;
+			if (view.Is_Point_Within(Point2D(pos.X, pos.Y))) {
+				obj->IsVisible = true;
+				TechnoClass * const tech = static_cast<TechnoClass *>(obj);
+				Point2D pixel;
+				if (TacticalMap->Coord_To_Pixel(obj->Center_Coord(), pixel)) {
+					obj->Draw_Pre_Render(pixel, TacticalRect);
+					obj->Draw_Post_Render(pixel, TacticalRect);
+					if (Needs_Techno_Post_Render(tech)) {
+						post_render_lists[layer_idx].push_back({tech, pixel});
+					}
+				}
+				obj->Render(TacticalRect, forced, true);
+			}
+		} else {
+			RTTIType const rtti = obj->Fetch_RTTI();
+			if (rtti == RTTI_ANIM) {
+				Coord const pos = obj->Center_Coord();
+				if (view.Is_Point_Within(Point2D(pos.X, pos.Y))) {
+					AnimClass * const anim = (AnimClass *)obj;
+					obj->IsVisible = true;
+					if (!anim->IsBuildingAnim && anim->Type->ShouldFogRemove && Map.Is_Fogged(pos)) {
+						return;
+					}
+					obj->Render(TacticalRect, forced, false);
+				}
+			} else if (rtti == RTTI_TERRAIN) {
+				if (((TerrainClass *)obj)->Is_Animating()) {
+					Coord const pos = obj->PositionCoord;
+					if (view.Is_Point_Within(Point2D(pos.X, pos.Y))) {
+						if (Map.Is_Fogged(pos)) {
+							return;
+						}
+						obj->IsVisible = true;
+						obj->Render(TacticalRect, forced, false);
+					}
+				}
+			} else {
+				Coord const pos = obj->PositionCoord;
+				if (view.Is_Point_Within(Point2D(pos.X, pos.Y))) {
+					Point2D pixel;
+					if (TacticalMap->Coord_To_Pixel(obj->Center_Coord(), pixel)) {
+						obj->IsVisible = true;
+						obj->Render(TacticalRect, forced, false);
+					}
+				}
+			}
+		}
+	};
+
 	MTRenderQueue::Begin_Pass(LogicalSurface, TacticalRect);
-#endif
+	for (int layer = LAYER_FIRST; layer < LAYER_COUNT; layer++) {
+		int const layer_count = DisplayClass::Layer[layer].Count();
+		if (layer == LAYER_GROUND
+			&& layer_count >= 64
+			&& LogicalSurface != NULL
+			&& MTRenderQueue::Is_Recording(LogicalSurface)
+			&& !MTInterp::Is_Subframe_Render()
+			&& MTRuntime::Is_Render_Active()
+			&& !MTRuntime::In_Parallel_Region()
+			&& (MTRuntime::Worker_Count() > 1 || MTRuntime::Force_Parallel_For_Test())) {
+			Ensure_Unit_Voxel_Prep_Tables_Ready();
+			std::uint64_t const prep_epoch = Current_Voxel_Buffer_Reset_Epoch();
+			ground_prep.resize(static_cast<std::size_t>(layer_count));
+			ObjectClass * const * const layer_objs = &DisplayClass::Layer[LAYER_GROUND][0];
+			PreparedGroundUnitDraw * const prep_ptr = ground_prep.data();
+			Rect const clip_copy = TacticalRect;
+			MTRuntime::Parallel_For(layer_count, 64, [&](int begin, int end, int) {
+				for (int i = begin; i < end; ++i) {
+					try {
+						MT_Prepare_Ground_Layer_Object(layer_objs[i], view, clip_copy, check_fog, forced, prep_ptr[i]);
+					} catch (...) {
+						prep_ptr[i].Obj = layer_objs[i];
+						prep_ptr[i].NeedsPostRender = false;
+						prep_ptr[i].State = Is_Foot_Object(layer_objs[i])
+							? GroundUnitPrepState::DeferredSerialFoot
+							: GroundUnitPrepState::NonFoot;
+					}
+				}
+			});
+
+			for (int index = 0; index < layer_count; ++index) {
+				PreparedGroundUnitDraw const & prep = prep_ptr[index];
+				ObjectClass * const obj = prep.Obj;
+				if (obj == NULL) {
+					continue;
+				}
+				obj->IsVisible = false;
+				switch (prep.State) {
+				case GroundUnitPrepState::SkipInvisible:
+					break;
+				case GroundUnitPrepState::DeferredSerialFoot: {
+					Coord const pos = obj->PositionCoord;
+					if (view.Is_Point_Within(Point2D(pos.X, pos.Y)) && !(check_fog && Map.Is_Fogged(pos))) {
+						Point2D pixel;
+						if (TacticalMap->Coord_To_Pixel(obj->Center_Coord(), pixel)) {
+							obj->IsVisible = true;
+							TechnoClass * const tech = static_cast<TechnoClass *>(obj);
+							if (Needs_Techno_Post_Render(tech)) {
+								post_render_lists[LAYER_GROUND].push_back({tech, pixel});
+							}
+							Render_Foot_With_Pixel(obj, pixel, forced);
+						}
+					}
+					break;
+				}
+				case GroundUnitPrepState::ReadyVoxel:
+					obj->IsVisible = true;
+					if (prep.NeedsPostRender) {
+						post_render_lists[LAYER_GROUND].push_back({static_cast<TechnoClass *>(obj), prep.Pixel});
+					}
+					if (!MT_Commit_Prepared_Ground_Unit(prep, *LogicalSurface, TacticalRect, prep_epoch)) {
+						Render_Foot_With_Pixel(obj, prep.Pixel, forced);
+					}
+					break;
+				case GroundUnitPrepState::FallbackFoot:
+					obj->IsVisible = true;
+					if (prep.NeedsPostRender) {
+						post_render_lists[LAYER_GROUND].push_back({static_cast<TechnoClass *>(obj), prep.Pixel});
+					}
+					Render_Foot_With_Pixel(obj, prep.Pixel, forced);
+					break;
+				case GroundUnitPrepState::NonFoot:
+					draw_non_foot_object(LAYER_GROUND, obj);
+					break;
+				}
+			}
+		} else {
+			for (int index = 0; index < layer_count; index++) {
+				ObjectClass * obj = DisplayClass::Layer[layer][index];
+				if (obj == NULL) {
+					continue;
+				}
+				obj->IsVisible = false;
+
+				if (Is_Foot_Object(obj)) {
+					position = obj->PositionCoord;
+					if (view.Is_Point_Within(Point2D(position.X, position.Y))) {
+						if (check_fog && Map.Is_Fogged(position)) {
+							continue;
+						}
+						Point2D pixel;
+						if (TacticalMap->Coord_To_Pixel(obj->Center_Coord(), pixel)) {
+							obj->IsVisible = true;
+							TechnoClass * const tech = static_cast<TechnoClass *>(obj);
+							if (Needs_Techno_Post_Render(tech)) {
+								post_render_lists[layer].push_back({tech, pixel});
+							}
+							Render_Foot_With_Pixel(obj, pixel, forced);
+						}
+					}
+				} else {
+					draw_non_foot_object(layer, obj);
+				}
+			}
+		}
+
+		if (layer == LAYER_GROUND) {
+			for (int bindex = 0; bindex < Buildings.Count(); bindex++) {
+				BuildingClass * bptr = Buildings[bindex];
+				if (bptr->IsDown && bptr->IsVisible) {
+					Point2D pixel;
+					if (TacticalMap->Coord_To_Pixel(bptr->Render_Coord(), pixel)) {
+						Rect rect = TacticalRect;
+						if (rect.X > TacticalRect.X) pixel.X += TacticalRect.X - rect.X;
+						if (rect.Y > TacticalRect.Y) pixel.Y += TacticalRect.Y - rect.Y;
+						bptr->DrawInfoTipAndSpiedSelection(&pixel, &rect);
+					}
+				}
+			}
+		}
+	}
+	MTRenderQueue::End_Pass();
+
+	for (int layer2 = LAYER_FIRST; layer2 < LAYER_COUNT; layer2++) {
+		for (PostRenderTechnoEntry const & entry : post_render_lists[layer2]) {
+			entry.Techno->Draw_Post_Render(entry.Pixel, TacticalRect);
+		}
+	}
+#else
 	for (int layer = LAYER_FIRST; layer < LAYER_COUNT; layer++) {
 		for (int index = 0; index < DisplayClass::Layer[layer].Count(); index++) {
 			ObjectClass * obj = DisplayClass::Layer[layer][index];
@@ -2532,9 +2814,6 @@ void Tactical::Draw_Objects(bool forced)
 			}
 		}
 	}
-#ifdef RA2_MODERN_BUILD
-	MTRenderQueue::End_Pass();
-#endif
 
 	for (int layer2 = LAYER_FIRST; layer2 < LAYER_COUNT; layer2++) {
 		int count = DisplayClass::Layer[layer2].Count();
@@ -2543,11 +2822,7 @@ void Tactical::Draw_Objects(bool forced)
 			if (obj2->IsVisible && obj2 != NULL && obj2->Is_Techno()) {
 				if (Is_Foot_Object(obj2)) {
 					obj2->Destination_Coord();
-#ifdef RA2_MODERN_BUILD
-					if (MainWindow && !::Debug_Map && Scen->Special.IsFogOfWar && Map.Is_Fogged(obj2->PositionCoord)) {
-#else
 					if (MainWindow && !Unsorted::ArmageddonMode && Scen->Special.IsFogOfWar && Map.Is_Fogged(obj2->PositionCoord)) {
-#endif
 						continue;
 					}
 				}
@@ -2558,6 +2833,7 @@ void Tactical::Draw_Objects(bool forced)
 			}
 		}
 	}
+#endif
 }
 
 // FUNCTION: GAMEMD 0x006D97D0

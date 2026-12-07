@@ -5,6 +5,12 @@
 #pragma once
 
 #include "rect.h"
+#ifdef RA2_MODERN_BUILD
+#include <cstdint>
+
+void Notify_Voxel_Buffer_Reset(void) noexcept;
+std::uint64_t Current_Voxel_Buffer_Reset_Epoch(void) noexcept;
+#endif
 
 class Surface;
 
@@ -46,7 +52,11 @@ class StaticBufferClass
 			return(NULL);
 		}
 
+#ifdef RA2_MODERN_BUILD
+		void Reset(void) { Notify_Voxel_Buffer_Reset(); Cursor = Buffer; }
+#else
 		void Reset(void) { Cursor = Buffer; }
+#endif
 
 	private:
 

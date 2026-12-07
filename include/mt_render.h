@@ -15,10 +15,75 @@ class AlphaLightingRemapClass;
 class Blitter;
 class ConvertClass;
 class LightConvertClass;
+class ObjectClass;
 class RLEBlitter;
 class RGBClass;
 class Surface;
+class TechnoClass;
+class UnitClass;
 struct IsoTileRecord;
+
+struct FootZAdjustResult {
+	int ZAdjust;
+	int ZFudgeColumn;
+	bool IsZFudgeBridge;
+};
+
+// Computes FootClass Z-adjustment and bridge/column fudge in a single cell neighborhood pass.
+FootZAdjustResult MT_Compute_Foot_Z_Adjust(
+	TechnoClass const * techno,
+	int loco_z_adjust,
+	bool read_only_worker = false,
+	bool * out_unloaded_tile = nullptr);
+
+enum class GroundUnitPrepState : std::uint8_t {
+	NonFoot,
+	SkipInvisible,
+	DeferredSerialFoot,
+	FallbackFoot,
+	ReadyVoxel
+};
+
+struct PreparedGroundUnitDraw {
+	ObjectClass * Obj;
+	Point2D Pixel;
+	Point2D AdjustedPoint;
+	Point2D ShadowPoint;
+	Rect CompositeDirty;
+	StaticBufferClass::Entry const * Parts[3];
+	StaticBufferClass::Entry const * ShadowEntry;
+	ConvertClass const * TargetConvert;
+	Blitter const * CompositeBlitter;
+	RLEBlitter const * ShadowBlitter;
+	int ZAdjust;
+	int Brightness;
+	std::uint16_t Tint;
+	std::uint8_t PartCount;
+	GroundUnitPrepState State;
+	bool BridgeFudge;
+	bool NeedsPostRender;
+};
+
+// Read-only parallel preparation of a LAYER_GROUND object for Tactical::Draw_Objects.
+void MT_Prepare_Ground_Layer_Object(
+	ObjectClass * obj,
+	Rect const & view,
+	Rect const & cliprect,
+	bool check_fog,
+	bool forced,
+	PreparedGroundUnitDraw & out);
+
+// Commits a prepared cached voxel unit on Thread 0 if VoxelStaticBuffer epoch matches expected_epoch.
+bool MT_Commit_Prepared_Ground_Unit(
+	PreparedGroundUnitDraw const & prep,
+	Surface & target_surface,
+	Rect const & cliprect,
+	std::uint64_t expected_epoch);
+
+struct MTRenderCheckpoint {
+	std::size_t CommandCount;
+	bool HasVoxelCacheRefs;
+};
 
 // Returns worker-local remap table override during parallel sprite blits, or *slot otherwise.
 unsigned char const * MT_Resolve_Blit_Remap(unsigned char const * const * slot);
@@ -129,9 +194,36 @@ public:
 		int alpha,
 		unsigned short tint,
 		bool is_predator,
-		bool from_voxel_cache);
+		bool from_voxel_cache,
+		ConvertClass const * convert_hint = nullptr);
+
+	static bool Can_Enqueue_Clipped_Sprite(
+		Surface const & dest,
+		Rect const & dcliprect,
+		Rect const & ddrect,
+		Rect const & scliprect,
+		Rect const & ssrect,
+		bool check_zero_z_limit = false);
+
+	static bool Try_Enqueue_Voxel_Composite(
+		Surface & dest,
+		Rect const & dcliprect,
+		Rect const & ddrect,
+		Rect const & ssrect,
+		StaticBufferClass::Entry const * const * parts,
+		int part_count,
+		ConvertClass const & eight_bit_convert,
+		ConvertClass const & target_convert,
+		Blitter const & blitter,
+		int zdepth,
+		ZGradientType zgrad,
+		int alpha,
+		unsigned short tint,
+		bool is_predator);
 
 	static void Flush_For_Voxel_Cache_Reset(void);
+	static MTRenderCheckpoint Save_Checkpoint(void);
+	static void Rollback_Checkpoint(MTRenderCheckpoint const & cp);
 
 	static bool Try_Blit_Cached_Voxel_Color(Surface & dest, Rect const & clip, Rect const & destination,
 		unsigned char const * packed, ConvertClass const & convert, RLEBlitter const & blitter);
@@ -236,11 +328,14 @@ public:
 		Rect const & scliprect,
 		Rect const & ssrect);
 
+	static std::size_t Command_Byte_Size(void);
 	static std::uint64_t Stat_Enqueued_Commands(void);
 	static std::uint64_t Stat_Flush_Count(void);
 	static std::uint64_t Stat_Mid_Pass_Flush_Count(void);
 	static std::uint64_t Stat_Voxel_Cache_Reset_Flushes(void);
 	static std::uint64_t Stat_Cross_Band_Commands(void);
+	static std::uint64_t Stat_Pose_Cache_Hits(void);
+	static std::uint64_t Stat_Pose_Cache_Decodes(void);
 	static void Reset_Stats(void);
 };
 

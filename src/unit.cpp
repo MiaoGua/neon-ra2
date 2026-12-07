@@ -1995,10 +1995,429 @@ static inline bool Is_Cached(VoxelIndexClass * cache, int key)
 }
 
 #include "voxfacing.h"
+#ifdef RA2_MODERN_BUILD
+#include "drive.h"
+#include <typeinfo>
+
+static inline ShapeFlags_Type Compute_Unit_Composite_Flags(UnitClass const * unit, int & out_predoffset)
+{
+	out_predoffset = 0;
+	unsigned flags = SHAPE_ALPHA | SHAPE_ZGRAD;
+	switch (unit->Visual_Character()) {
+	case VISUAL_INDISTINCT:
+		flags = SHAPE_ALPHA | SHAPE_TRANSLUCENT25 | SHAPE_ZGRAD;
+		break;
+	case VISUAL_DARKEN:
+	case VISUAL_SHADOWY:
+		flags = SHAPE_ALPHA | SHAPE_TRANSLUCENT50 | SHAPE_ZGRAD;
+		break;
+	case VISUAL_RIPPLE: {
+		int const stage = unit->CloakingDevice.Fetch_Stage();
+		if (stage == 0) {
+			flags = SHAPE_ALPHA | SHAPE_TRANSLUCENT25 | SHAPE_PREDATOR | SHAPE_ZGRAD;
+		} else {
+			flags = SHAPE_ALPHA | SHAPE_TRANSLUCENT50 | SHAPE_PREDATOR | SHAPE_ZGRAD;
+		}
+		out_predoffset = unit->Get_Predator_Offset();
+		break;
+	}
+	default:
+		break;
+	}
+	if (unit->IsBeingWarpedOut() || unit->IsWarpingIn()) {
+		flags |= SHAPE_TRANSLUCENT50;
+	}
+	if (unit->House->Is_Player_Control() && unit->IsDisguised()) {
+		flags = unit->GetDisguiseFlags(flags);
+	}
+	return ShapeFlags_Type(flags);
+}
+
+static inline void Apply_Unit_Effect_Brightness_And_Tint(UnitClass const * unit, int & brightness, WORD & tint)
+{
+	brightness = unit->Apparent_Brightness(brightness);
+	if (unit->IsIronCurtained()) {
+		brightness = unit->GetEffectTintIntensity(brightness);
+		BYTE red = Rule->ColorAdd[Rule->IronCurtainColor].Get_Red();
+		BYTE green = Rule->ColorAdd[Rule->IronCurtainColor].Get_Green();
+		BYTE blue = Rule->ColorAdd[Rule->IronCurtainColor].Get_Blue();
+		switch (DSurface::Get_Primary_Color_Mode()) {
+		case 2:
+			tint |= (((red << 6) | green) << 5) | blue;
+		case 1:
+			tint |= (((green >> 1) | (red << 5)) << 6) | blue;
+		default:
+			tint |= (((green >> 1) | (red << 5)) << 5) | blue;
+		}
+	}
+	if (unit->TechnoClass::Berzerk) {
+		BYTE red = Rule->ColorAdd[Rule->BerserkColor].Get_Red();
+		BYTE green = Rule->ColorAdd[Rule->BerserkColor].Get_Green();
+		BYTE blue = Rule->ColorAdd[Rule->BerserkColor].Get_Blue();
+		switch (DSurface::Get_Primary_Color_Mode()) {
+		case 2:
+			tint |= (((red << 6) | green) << 5) | blue;
+		case 1:
+			tint |= (((green >> 1) | (red << 5)) << 6) | blue;
+		default:
+			tint |= (((green >> 1) | (red << 5)) << 5) | blue;
+		}
+	}
+	if (unit->IsDeactivated()) {
+		brightness /= 2;
+	}
+}
+
+static inline bool Is_Valid_Cached_Voxel_Entry(StaticBufferClass::Entry const * e)
+{
+	return e != nullptr && e->Data != nullptr && e->Width > 0 && e->Height > 0
+		&& e->Width <= 256u && e->Height <= 256u;
+}
+
+// Resolves cached DriveLocomotionClass body, turret, barrel, and shadow entries without scratch blitting.
+static bool Try_Resolve_Cached_Drive_Voxel(
+	UnitClass const * unit,
+	UnitTypeClass * drawclass,
+	int frame,
+	int turretframe,
+	Point2D xdrawpoint,
+	bool read_only_worker,
+	StaticBufferClass::Entry const * (&out_parts)[3],
+	int & out_part_count,
+	Rect & out_dirty,
+	bool & out_want_shadow,
+	StaticBufferClass::Entry const * & out_shadow_entry,
+	Point2D & out_shadow_point)
+{
+	out_part_count = 0;
+	out_dirty = RECT_NONE;
+	out_want_shadow = false;
+	out_shadow_entry = nullptr;
+	out_shadow_point = Point2D(0, 0);
+
+	if (!UseVoxelCache || unit->Class == NULL || drawclass == NULL || drawclass->Fetch_RTTI() != RTTI_UNITTYPE) {
+		return false;
+	}
+	if (unit->Techno_Type_Class()->DisableVoxelCache || drawclass->DisableVoxelCache) {
+		return false;
+	}
+	if (drawclass->IsHunterSeeker || unit->IsSinking || unit->SinkingYOffset > 0) {
+		return false;
+	}
+	if (drawclass->Voxel.VoxLib == NULL || typeid(*unit) != typeid(UnitClass)) {
+		return false;
+	}
+
+	ILocomotion * const raw_loco = unit->Locomotion.GetInterfacePtr();
+	if (raw_loco == NULL || typeid(*raw_loco) != typeid(DriveLocomotionClass)) {
+		return false;
+	}
+	DriveLocomotionClass const * const drive = static_cast<DriveLocomotionClass const *>(raw_loco);
+	if (!drive->Is_Angled()) {
+		return false;
+	}
+
+	auto lookup_pose = [read_only_worker](VoxelIndexClass & cache, int k) -> StaticBufferClass::Entry const * {
+		if (k == -1) {
+			return nullptr;
+		}
+		if (read_only_worker) {
+			return cache.Is_Sorted() ? cache.Find_Sorted_Const(k) : nullptr;
+		}
+		return cache[k];
+	};
+
+	int const dir32 = unit->PrimaryFacing.Current().As_Dir32();
+	int key = (((drive->Current_Ramp() * 32) | dir32) << 5) | (frame & 0x1f);
+	int const shadowbits = (key >> 5) & 0x3ff;
+	if (unit->Class->NoSpawnAlt) {
+		if (unit->SpawnManager == NULL) {
+			return false;
+		}
+		if (unit->SpawnManager->CountDockedSpawns() == 0) {
+			key |= 0x10000;
+		}
+	}
+
+	StaticBufferClass::Entry const * const body_entry = lookup_pose(drawclass->VoxelIndex, key);
+	if (!Is_Valid_Cached_Voxel_Entry(body_entry)) {
+		return false;
+	}
+	out_parts[0] = body_entry;
+	out_part_count = 1;
+
+	int tkey = (key & ~0x1f) | unit->SecondaryFacing.Current().As_Dir32();
+	if (unit->Techno_Type_Class()->TurretOffset == 0) {
+		tkey &= ~0x3e0;
+	}
+	tkey |= (turretframe & 0xff) << 16;
+
+	if (!drawclass->IsTurretEquipped && (!unit->Has_Turret_Weapons() || !unit->Has_Current_Turret())) {
+		if (drawclass->AuxVoxel2.VoxLib != NULL && drawclass->AuxVoxel2.MotLib != NULL) {
+			return false;
+		}
+	} else {
+		int charger = 0;
+		bool const use_charger = (unit->Has_Turret_Weapons() && !unit->Class->IsGattling);
+		bool has_turret = false;
+		bool has_barrel = false;
+		if (use_charger) {
+			charger = unit->Get_Current_Turret_Number();
+			if (charger < 0 || charger >= 18) {
+				return false;
+			}
+			tkey |= charger << 24;
+			has_turret = (drawclass->ChargerTurrets[charger].VoxLib != NULL && drawclass->ChargerTurrets[charger].MotLib != NULL);
+			has_barrel = (drawclass->ChargerBarrels[charger].VoxLib != NULL && drawclass->ChargerBarrels[charger].MotLib != NULL);
+		} else {
+			has_turret = (drawclass->AuxVoxel.VoxLib != NULL && drawclass->AuxVoxel.MotLib != NULL);
+			has_barrel = (drawclass->AuxVoxel2.VoxLib != NULL && drawclass->AuxVoxel2.MotLib != NULL);
+		}
+
+		StaticBufferClass::Entry const * turret_entry = nullptr;
+		if (has_turret) {
+			turret_entry = lookup_pose(drawclass->AuxVoxelIndex, tkey);
+			if (!Is_Valid_Cached_Voxel_Entry(turret_entry)) {
+				return false;
+			}
+		}
+
+		StaticBufferClass::Entry const * barrel_entry = nullptr;
+		if (has_barrel) {
+			barrel_entry = lookup_pose(drawclass->AuxVoxel2Index, tkey);
+			if (!Is_Valid_Cached_Voxel_Entry(barrel_entry)) {
+				return false;
+			}
+		}
+
+		bool const barrel_ahead = Is_Barrel_Ahead(unit->SecondaryFacing);
+		if (!barrel_ahead && has_barrel) {
+			out_parts[out_part_count++] = barrel_entry;
+		}
+		if (has_turret) {
+			out_parts[out_part_count++] = turret_entry;
+		}
+		if (barrel_ahead && has_barrel) {
+			out_parts[out_part_count++] = barrel_entry;
+		}
+	}
+
+	Rect dirty = RECT_NONE;
+	for (int p = 0; p < out_part_count; ++p) {
+		StaticBufferClass::Entry const * const e = out_parts[p];
+		dirty = Union(dirty, Rect(128 + e->X, 128 + e->Y, e->Width, e->Height));
+	}
+	out_dirty = dirty;
+
+	bool const want_shadow = (unit->Cloak == UNCLOAKED
+		&& !unit->Techno_Type_Class()->NoShadow
+		&& !drawclass->Voxel.VoxLib->Load_Failed());
+	out_want_shadow = want_shadow;
+	if (want_shadow) {
+		if (unit->Techno_Type_Class()->DisableShadowCache) {
+			return false;
+		}
+		Point2D const sp(0, TacticalMap->Z_Lepton_To_Pixel(unit->HeightAGL));
+		bool const plain_shadow = (unit->Class->BalloonHover
+			|| unit->Class->Speed == SPEED_TRACK
+			|| unit->Class->Speed == SPEED_WHEEL);
+		int skey = plain_shadow ? shadowbits : ((shadowbits << 5) | ((sp.Y - 16) & 0x1f));
+		int const cell_ramp = Map[unit->Get_Coord()].Ramp;
+		skey = (32 * (cell_ramp + (skey << 6))) | dir32;
+		int const h_agl = unit->Get_Height_AGL();
+		if (!unit->In_Air() && plain_shadow) {
+			if (h_agl <= 0) {
+				skey |= 0x80000000;
+			} else {
+				return false;
+			}
+		}
+		StaticBufferClass::Entry const * const sentry = lookup_pose(drawclass->ShadowVoxelIndex, skey);
+		if (!Is_Valid_Cached_Voxel_Entry(sentry)) {
+			return false;
+		}
+		Point2D shadow_drawpoint = xdrawpoint;
+		if (unit->IsInTransport) {
+			shadow_drawpoint.Y -= 14;
+			CellClass * const cptr = &Map[unit->Get_Coord()];
+			if (!unit->IsOnBridge && h_agl >= BRIDGE_LEPTON_HEIGHT) {
+				if (cptr->IsUnderBridge && ((cptr->IsBridgeEastWest && cptr->Adjacent_Cell(FACING_N).IsUnderBridge) ||
+					(!cptr->IsBridgeEastWest && cptr->Adjacent_Cell(FACING_W).IsUnderBridge))) {
+					shadow_drawpoint.Y -= 60;
+				}
+			}
+		}
+		out_shadow_point = shadow_drawpoint + sp;
+		out_shadow_entry = sentry;
+	}
+
+	return true;
+}
+
+// Atomically validates and enqueues deferred color composite and shadow commands for a cached voxel unit.
+static bool Try_Enqueue_Direct_Voxel_Unit(
+	Surface & target_surface,
+	Rect const & cliprect,
+	Point2D drawpoint,
+	Rect const & dirty,
+	StaticBufferClass::Entry const * const * parts,
+	int part_count,
+	ConvertClass const & target_convert,
+	Blitter const & composite_blitter,
+	bool bridge_fudge,
+	int z_adj,
+	int brightness,
+	WORD tint,
+	bool is_predator,
+	StaticBufferClass::Entry const * shadow_entry,
+	Point2D shadow_point,
+	ConvertClass const * shadow_convert,
+	RLEBlitter const * shadow_blitter)
+{
+	if (EightBitDrawer == NULL || EightBitDrawer->Bytes_Per_Pixel() != 1) {
+		return false;
+	}
+	Rect const scratch_bounds(0, 0, 256, 256);
+	Rect dst_rect(dirty.X + drawpoint.X - 128, dirty.Y + drawpoint.Y - 128, dirty.Width, dirty.Height);
+	bool const split_fudge = bridge_fudge && dirty.Height > 16;
+
+	if (split_fudge) {
+		Rect const top_dst(dst_rect.X, dst_rect.Y, dst_rect.Width, dirty.Height - 16);
+		Rect const top_src(dirty.X, dirty.Y, dirty.Width, dirty.Height - 16);
+		Rect const bot_dst(dst_rect.X, dst_rect.Y + top_dst.Height, dst_rect.Width, 16);
+		Rect const bot_src(dirty.X, dirty.Y + top_src.Height, dirty.Width, 16);
+		if (!MTRenderQueue::Can_Enqueue_Clipped_Sprite(target_surface, cliprect, top_dst, scratch_bounds, top_src, false)
+			|| !MTRenderQueue::Can_Enqueue_Clipped_Sprite(target_surface, cliprect, bot_dst, scratch_bounds, bot_src, false)) {
+			return false;
+		}
+	} else {
+		if (!MTRenderQueue::Can_Enqueue_Clipped_Sprite(target_surface, cliprect, dst_rect, scratch_bounds, dirty, false)) {
+			return false;
+		}
+	}
+
+	Rect shadow_dst;
+	Rect shadow_src;
+	if (shadow_entry != nullptr) {
+		if (shadow_blitter == nullptr) {
+			return false;
+		}
+		shadow_dst = Rect(shadow_entry->X + shadow_point.X, shadow_entry->Y + shadow_point.Y, shadow_entry->Width, shadow_entry->Height);
+		shadow_src = Rect(0, 0, shadow_entry->Width, shadow_entry->Height);
+		if (!MTRenderQueue::Can_Enqueue_Clipped_Sprite(target_surface, cliprect, shadow_dst, shadow_src, shadow_src, true)) {
+			return false;
+		}
+	}
+
+	MTRenderCheckpoint const cp = MTRenderQueue::Save_Checkpoint();
+	if (split_fudge) {
+		Rect const top_dst(dst_rect.X, dst_rect.Y, dst_rect.Width, dirty.Height - 16);
+		Rect const top_src(dirty.X, dirty.Y, dirty.Width, dirty.Height - 16);
+		if (!MTRenderQueue::Try_Enqueue_Voxel_Composite(target_surface, cliprect, top_dst, top_src,
+				parts, part_count, *EightBitDrawer, target_convert, composite_blitter,
+				z_adj - 5, ZGRAD_GROUND, brightness, tint, is_predator)) {
+			MTRenderQueue::Rollback_Checkpoint(cp);
+			return false;
+		}
+		Rect const bot_dst(dst_rect.X, dst_rect.Y + top_dst.Height, dst_rect.Width, 16);
+		Rect const bot_src(dirty.X, dirty.Y + top_src.Height, dirty.Width, 16);
+		if (!MTRenderQueue::Try_Enqueue_Voxel_Composite(target_surface, cliprect, bot_dst, bot_src,
+				parts, part_count, *EightBitDrawer, target_convert, composite_blitter,
+				z_adj, ZGRAD_90DEG, brightness, tint, is_predator)) {
+			MTRenderQueue::Rollback_Checkpoint(cp);
+			return false;
+		}
+	} else {
+		if (!MTRenderQueue::Try_Enqueue_Voxel_Composite(target_surface, cliprect, dst_rect, dirty,
+				parts, part_count, *EightBitDrawer, target_convert, composite_blitter,
+				z_adj, ZGRAD_90DEG, brightness, tint, is_predator)) {
+			MTRenderQueue::Rollback_Checkpoint(cp);
+			return false;
+		}
+	}
+
+	if (shadow_entry != nullptr) {
+		if (!MTRenderQueue::Try_Enqueue_Rle_Blit(target_surface, cliprect, shadow_dst, shadow_entry->Data,
+				shadow_src, shadow_src, *shadow_blitter, z_adj, ZGRAD_90DEG,
+				NORMAL_LIGHT, 0, false, true, shadow_convert)) {
+			MTRenderQueue::Rollback_Checkpoint(cp);
+			return false;
+		}
+	}
+	return true;
+}
+#endif
 
 // FUNCTION: GAMEMD 0x0073B140
 void UnitClass::Unit_Blit_Voxel(Surface * surface, Point2D drawpoint, Rect cliprect, int brightness, WORD tint)
 {
+#ifdef RA2_MODERN_BUILD
+	if (tint != 0 && Map[Center_Coord().As_Cell()].Is_Shrouded()) {
+		tint = 0;
+	}
+	bool const exact_unit = (typeid(*this) == typeid(UnitClass));
+	int z_adj = 0;
+	bool fudge = false;
+	if (exact_unit) {
+		int const loco_z = (Locomotion != NULL) ? Locomotion->Z_Adjust() : 0;
+		FootZAdjustResult const fz = MT_Compute_Foot_Z_Adjust(this, loco_z);
+		z_adj = fz.ZAdjust;
+		if (Class->TooBigToFitUnderBridge) {
+			if (fz.IsZFudgeBridge && fz.ZFudgeColumn == 0) {
+				fudge = true;
+			} else {
+				TechnoClass * radio = GetNthLinkConst(0);
+				if (NavCom != NULL) {
+					if (radio != NULL && radio->Fetch_RTTI() == RTTI_BUILDING && ((BuildingClass *)radio)->Class->IsWeaponsFactory) {
+						fudge = true;
+					}
+				}
+			}
+		}
+	} else {
+		if (Class->TooBigToFitUnderBridge) {
+			if (Is_Z_Fudge_Bridge() && Get_Z_Fudge_Column() == 0) {
+				fudge = true;
+			} else {
+				TechnoClass * radio = GetNthLinkConst(0);
+				if (NavCom != NULL) {
+					if (radio != NULL && radio->Fetch_RTTI() == RTTI_BUILDING && ((BuildingClass *)radio)->Class->IsWeaponsFactory) {
+						fudge = true;
+					}
+				}
+			}
+		}
+		z_adj = Get_Z_Adjust();
+	}
+	int predoffset = 0;
+	ShapeFlags_Type const flags = Compute_Unit_Composite_Flags(this, predoffset);
+	ConvertClass * converter = ColorSchemes[House->Scheme]->Converter;
+	Blitter const * blitter = converter->Blitter_From_Flags(flags);
+	Rect rect(UnitCompositeDirtyRect.X + drawpoint.X - 128,
+		UnitCompositeDirtyRect.Y + drawpoint.Y - 128,
+		UnitCompositeDirtyRect.Width, UnitCompositeDirtyRect.Height);
+	bool const is_predator = (flags & SHAPE_PREDATOR) != 0;
+	if (fudge && UnitCompositeDirtyRect.Height > 16) {
+		Rect source_rect = UnitCompositeDirtyRect;
+		rect.Height = UnitCompositeDirtyRect.Height - 16;
+		source_rect.Height = rect.Height;
+		if (!MTRenderQueue::Try_Enqueue_Bit_Blit(*surface, cliprect, rect, *LogicalSurface, LogicalSurface->Get_Rect(), source_rect, *blitter, z_adj - 5, ZGRAD_GROUND, brightness, tint, is_predator)) {
+			Bit_Blit(*surface, cliprect, rect, *LogicalSurface, LogicalSurface->Get_Rect(), source_rect, *blitter, z_adj - 5, ZGRAD_GROUND, brightness, tint, predoffset);
+		}
+		rect.Y += rect.Height;
+		source_rect.Y += rect.Height;
+		rect.Height = 16;
+		source_rect.Height = 16;
+		if (!MTRenderQueue::Try_Enqueue_Bit_Blit(*surface, cliprect, rect, *LogicalSurface, LogicalSurface->Get_Rect(), source_rect, *blitter, z_adj, ZGRAD_90DEG, brightness, tint, is_predator)) {
+			Bit_Blit(*surface, cliprect, rect, *LogicalSurface, LogicalSurface->Get_Rect(), source_rect, *blitter, z_adj, ZGRAD_90DEG, brightness, tint, predoffset);
+		}
+	} else {
+		ZGradientType const z_grad = Get_Z_Gradient();
+		if (!MTRenderQueue::Try_Enqueue_Bit_Blit(*surface, cliprect, rect, *LogicalSurface, LogicalSurface->Get_Rect(), UnitCompositeDirtyRect, *blitter, z_adj, z_grad, brightness, tint, is_predator)) {
+			Bit_Blit(*surface, cliprect, rect, *LogicalSurface, LogicalSurface->Get_Rect(), UnitCompositeDirtyRect, *blitter, z_adj, z_grad, brightness, tint, predoffset);
+		}
+	}
+#else
 	if (Map[Center_Coord().As_Cell()].Is_Shrouded()) {
 		tint = 0;
 	}
@@ -2053,34 +2472,16 @@ void UnitClass::Unit_Blit_Voxel(Surface * surface, Point2D drawpoint, Rect clipr
 		Rect source_rect = UnitCompositeDirtyRect;
 		rect.Height = UnitCompositeDirtyRect.Height - 16;
 		source_rect.Height = rect.Height;
-#ifdef RA2_MODERN_BUILD
-		bool const is_predator = (flags & SHAPE_PREDATOR) != 0;
-		if (!MTRenderQueue::Try_Enqueue_Bit_Blit(*surface, cliprect, rect, *LogicalSurface, LogicalSurface->Get_Rect(), source_rect, *blitter, Get_Z_Adjust() - 5, ZGRAD_GROUND, brightness, tint, is_predator)) {
-			Bit_Blit(*surface, cliprect, rect, *LogicalSurface, LogicalSurface->Get_Rect(), source_rect, *blitter, Get_Z_Adjust() - 5, ZGRAD_GROUND, brightness, tint, predoffset);
-		}
-#else
 		Bit_Blit(*surface, cliprect, rect, *LogicalSurface, LogicalSurface->Get_Rect(), source_rect, *blitter, Get_Z_Adjust() - 5, ZGRAD_GROUND, brightness, tint, predoffset);
-#endif
 		rect.Y += rect.Height;
 		source_rect.Y += rect.Height;
 		rect.Height = 16;
 		source_rect.Height = 16;
-#ifdef RA2_MODERN_BUILD
-		if (!MTRenderQueue::Try_Enqueue_Bit_Blit(*surface, cliprect, rect, *LogicalSurface, LogicalSurface->Get_Rect(), source_rect, *blitter, Get_Z_Adjust(), ZGRAD_90DEG, brightness, tint, is_predator)) {
-			Bit_Blit(*surface, cliprect, rect, *LogicalSurface, LogicalSurface->Get_Rect(), source_rect, *blitter, Get_Z_Adjust(), ZGRAD_90DEG, brightness, tint, predoffset);
-		}
-#else
 		Bit_Blit(*surface, cliprect, rect, *LogicalSurface, LogicalSurface->Get_Rect(), source_rect, *blitter, Get_Z_Adjust(), ZGRAD_90DEG, brightness, tint, predoffset);
-#endif
 	} else {
-#ifdef RA2_MODERN_BUILD
-		if (!MTRenderQueue::Try_Enqueue_Bit_Blit(*surface, cliprect, rect, *LogicalSurface, LogicalSurface->Get_Rect(), UnitCompositeDirtyRect, *blitter, Get_Z_Adjust(), Get_Z_Gradient(), brightness, tint, (flags & SHAPE_PREDATOR) != 0)) {
-			Bit_Blit(*surface, cliprect, rect, *LogicalSurface, LogicalSurface->Get_Rect(), UnitCompositeDirtyRect, *blitter, Get_Z_Adjust(), Get_Z_Gradient(), brightness, tint, predoffset);
-		}
-#else
 		Bit_Blit(*surface, cliprect, rect, *LogicalSurface, LogicalSurface->Get_Rect(), UnitCompositeDirtyRect, *blitter, Get_Z_Adjust(), Get_Z_Gradient(), brightness, tint, predoffset);
-#endif
 	}
+#endif
 }
 
 // FUNCTION: GAMEMD 0x0073B470
@@ -2106,6 +2507,72 @@ void UnitClass::Unit_Draw_Voxel(Point2D xdrawpoint, Rect xcliprect, int brightne
 		turretframe = TurretAnimFrame % drawclass->AuxVoxel.MotLib->Get_Frame_Count();
 	}
 
+#ifdef RA2_MODERN_BUILD
+	if (!IsSinking && SinkingYOffset <= 0 && !drawclass->IsHunterSeeker) {
+		if (xcliprect.Width <= 0 || xcliprect.Height <= 0) {
+			return;
+		}
+		Point2D const sp = (Locomotion != NULL) ? Point2D(Locomotion->Shadow_Point()) : Point2D(0, 0);
+		int const trans_y = IsInTransport ? 74 : 0;
+		bool const body_vis = (xdrawpoint.X + 129 > 0 && xdrawpoint.X - 128 < xcliprect.Width
+			&& xdrawpoint.Y + 129 > 0 && xdrawpoint.Y - 128 < xcliprect.Height);
+		bool const shad_vis = (xdrawpoint.X + sp.X + 224 > 0 && xdrawpoint.X + sp.X - 224 < xcliprect.Width
+			&& xdrawpoint.Y + sp.Y + 224 > 0 && xdrawpoint.Y + sp.Y - trans_y - 224 < xcliprect.Height);
+		if (!body_vis && !shad_vis) {
+			return;
+		}
+	}
+
+	if (LogicalSurface != NULL && MTRenderQueue::Is_Recording(LogicalSurface)) {
+		StaticBufferClass::Entry const * parts[3]{};
+		int part_count = 0;
+		Rect cached_dirty = RECT_NONE;
+		bool want_shadow = false;
+		StaticBufferClass::Entry const * shadow_entry = nullptr;
+		Point2D shadow_point(0, 0);
+		if (Try_Resolve_Cached_Drive_Voxel(
+				this, drawclass, frame, turretframe, xdrawpoint,
+				false, parts, part_count, cached_dirty, want_shadow, shadow_entry, shadow_point)) {
+			int adj_brightness = brightness;
+			WORD adj_tint = tint;
+			Apply_Unit_Effect_Brightness_And_Tint(this, adj_brightness, adj_tint);
+			if (adj_tint != 0 && Map[Center_Coord().As_Cell()].Is_Shrouded()) {
+				adj_tint = 0;
+			}
+			FootZAdjustResult const fz = MT_Compute_Foot_Z_Adjust(this, 0);
+			bool fudge = false;
+			if (Class->TooBigToFitUnderBridge) {
+				if (fz.IsZFudgeBridge && fz.ZFudgeColumn == 0) {
+					fudge = true;
+				} else if (NavCom != NULL) {
+					TechnoClass * const radio = GetNthLinkConst(0);
+					if (radio != NULL && radio->Fetch_RTTI() == RTTI_BUILDING && ((BuildingClass *)radio)->Class->IsWeaponsFactory) {
+						fudge = true;
+					}
+				}
+			}
+			int predoffset = 0;
+			ShapeFlags_Type const comp_flags = Compute_Unit_Composite_Flags(this, predoffset);
+			ConvertClass * const target_conv = ColorSchemes[House->Scheme]->Converter;
+			Blitter const * const comp_blitter = (target_conv != NULL) ? target_conv->Blitter_From_Flags(comp_flags) : nullptr;
+			LightConvertClass * const shadow_conv = want_shadow ? GetRemapColour() : nullptr;
+			RLEBlitter const * const shadow_blitter = (shadow_conv != NULL)
+				? shadow_conv->RLEBlitter_From_Flags(ShapeFlags_Type(SHAPE_DARKEN | SHAPE_ZGRAD))
+				: nullptr;
+			if (target_conv != NULL && comp_blitter != nullptr
+				&& Try_Enqueue_Direct_Voxel_Unit(
+					*LogicalSurface, xcliprect, xdrawpoint, cached_dirty,
+					parts, part_count, *target_conv, *comp_blitter,
+					fudge, fz.ZAdjust, adj_brightness, adj_tint,
+					(comp_flags & SHAPE_PREDATOR) != 0,
+					want_shadow ? shadow_entry : nullptr, shadow_point,
+					shadow_conv, shadow_blitter)) {
+				UnitCompositeDirtyRect = cached_dirty;
+				return;
+			}
+		}
+	}
+#endif
 	Rect cliprect = xcliprect;
 	int key = 0;
 
@@ -2306,6 +2773,19 @@ plain:
 			shadow_drawpoint += Locomotion->Shadow_Point();
 		}
 
+#ifdef RA2_MODERN_BUILD
+		if (IsInTransport) {
+			shadow_drawpoint.Y -= 14;
+			int height = Get_Height_AGL();
+			CellClass * cellptr = &Map[Get_Coord()];
+			if (!IsOnBridge && height >= BRIDGE_LEPTON_HEIGHT) {
+				if (cellptr->IsUnderBridge && (cellptr->IsBridgeEastWest && cellptr->Adjacent_Cell(FACING_N).IsUnderBridge ||
+					!cellptr->IsBridgeEastWest && cellptr->Adjacent_Cell(FACING_W).IsUnderBridge)) {
+					shadow_drawpoint.Y -= 60;
+				}
+			}
+		}
+#else
 		if (IsInTransport) {
 			shadow_drawpoint.Y -= 14;
 		}
@@ -2321,6 +2801,7 @@ plain:
 				}
 			}
 		}
+#endif
 
 		Surface * shadow_surface;
 		if (In_Air()) {
@@ -2581,6 +3062,267 @@ void UnitClass::Draw_It(Point2D const & point, Rect const & cliprect) const
 	}
 }
 
+#ifdef RA2_MODERN_BUILD
+static inline bool Unit_Needs_Post_Render(TechnoClass const * tech)
+{
+	if (tech->IsSinking) {
+		return false;
+	}
+	if (tech->IsSelected || tech->IsMouseHovering) {
+		return true;
+	}
+	if (tech->BombVisible && tech->AttachedBomb != NULL) {
+		return true;
+	}
+	if (tech->Veterancy.Is_Veteran() || tech->Veterancy.Is_Elite() || tech->Veterancy.Is_Dumbass()) {
+		return true;
+	}
+	if (tech->RTTI == RTTI_BUILDING && static_cast<BuildingClass const *>(tech)->IsRepairing) {
+		return true;
+	}
+	if (TechnoClass::TalkBubbleOwner == tech) {
+		return true;
+	}
+	return false;
+}
+
+void MT_Prepare_Ground_Layer_Object(
+	ObjectClass * obj,
+	Rect const & view,
+	Rect const & cliprect,
+	bool check_fog,
+	bool forced,
+	PreparedGroundUnitDraw & out)
+{
+	out.Obj = obj;
+	out.PartCount = 0;
+	out.ShadowEntry = nullptr;
+	out.TargetConvert = nullptr;
+	out.CompositeBlitter = nullptr;
+	out.ShadowBlitter = nullptr;
+	out.BridgeFudge = false;
+	out.NeedsPostRender = false;
+
+	if (obj == NULL || ((obj->AbstractFlags >> 2) & 1) == 0) {
+		out.State = GroundUnitPrepState::NonFoot;
+		return;
+	}
+
+	Coord const position = obj->Position;
+	if (!view.Is_Point_Within(Point2D(position.X, position.Y))) {
+		out.State = GroundUnitPrepState::SkipInvisible;
+		return;
+	}
+	if (check_fog && Map.Is_Fogged(position)) {
+		out.State = GroundUnitPrepState::SkipInvisible;
+		return;
+	}
+	if (obj->RTTI != RTTI_UNIT || typeid(*obj) != typeid(UnitClass)) {
+		out.State = GroundUnitPrepState::DeferredSerialFoot;
+		return;
+	}
+
+	Point2D pixel;
+	if (!TacticalMap->Coord_To_Pixel(position, pixel)) {
+		out.State = GroundUnitPrepState::SkipInvisible;
+		return;
+	}
+
+	out.Pixel = pixel;
+	out.NeedsPostRender = Unit_Needs_Post_Render(static_cast<TechnoClass const *>(obj));
+
+	UnitClass * const unit = static_cast<UnitClass *>(obj);
+	if (unit->IsTethered) {
+		out.State = GroundUnitPrepState::FallbackFoot;
+		return;
+	}
+	bool const should_render = (::Debug_Map || !MainWindow || ((forced || unit->IsToDisplay) && !unit->IsInLimbo));
+	if (!should_render) {
+		out.State = GroundUnitPrepState::FallbackFoot;
+		return;
+	}
+	if (unit->Deploying || unit->Undeploying || unit->Cloak != UNCLOAKED || unit->Class == NULL) {
+		out.State = GroundUnitPrepState::FallbackFoot;
+		return;
+	}
+	if (unit->Class->IsInvisible && !unit->IsOwnedByPlayer && !::Debug_Map) {
+		out.State = GroundUnitPrepState::FallbackFoot;
+		return;
+	}
+	if (unit->IsDisguised() || unit->IsBeingWarpedOut() || unit->IsWarpingIn()
+		|| unit->IsIronCurtained() || unit->TechnoClass::Berzerk || unit->IsDeactivated()
+		|| unit->CurrentTube != TUBE_NONE || unit->Flagged != HOUSE_NONE || unit->TargetingLaserTimer != 0) {
+		out.State = GroundUnitPrepState::FallbackFoot;
+		return;
+	}
+	if (unit->Class->Harvester && (unit->IsHarvesting || unit->IsDumping)) {
+		out.State = GroundUnitPrepState::FallbackFoot;
+		return;
+	}
+	if (unit->House == NULL || EightBitDrawer == NULL
+		|| EightBitDrawer->Bytes_Per_Pixel() != 1
+		|| EightBitDrawer->Get_Translate_Table() == NULL) {
+		out.State = GroundUnitPrepState::FallbackFoot;
+		return;
+	}
+
+	UnitTypeClass * const drawclass = (unit->Deployed && unit->Class->UnloadingClass != NULL)
+		? unit->Class->UnloadingClass
+		: unit->Class;
+	if (drawclass == NULL || !drawclass->IsVoxel
+		|| drawclass->Voxel.VoxLib == NULL || drawclass->Voxel.MotLib == NULL) {
+		out.State = GroundUnitPrepState::FallbackFoot;
+		return;
+	}
+
+	ConvertClass * const target_conv = ColorSchemes[unit->House->Scheme]->Converter;
+	LightConvertClass * const shadow_conv = unit->GetRemapColour();
+	if (target_conv == NULL || !target_conv->Has_Blitters()
+		|| shadow_conv == NULL || !shadow_conv->Has_Blitters()) {
+		out.State = GroundUnitPrepState::FallbackFoot;
+		return;
+	}
+
+	Point2D adjusted_point = pixel;
+	adjusted_point.Y -= unit->IonBlastYDrawOffset;
+	if (unit->IsInTransport) {
+		adjusted_point.Y += 14;
+	}
+	if (cliprect.Width <= 0 || cliprect.Height <= 0) {
+		out.State = GroundUnitPrepState::FallbackFoot;
+		return;
+	}
+
+	int const main_frames = drawclass->Voxel.MotLib->Get_Frame_Count();
+	if (main_frames <= 0) {
+		out.State = GroundUnitPrepState::FallbackFoot;
+		return;
+	}
+	int const frame = unit->TotalFramesWalked % main_frames;
+	int turretframe = 0;
+	if (frame != 0) {
+		turretframe = frame;
+	} else if (drawclass->AuxVoxel.MotLib != NULL) {
+		int const aux_frames = drawclass->AuxVoxel.MotLib->Get_Frame_Count();
+		if (aux_frames <= 0) {
+			out.State = GroundUnitPrepState::FallbackFoot;
+			return;
+		}
+		turretframe = unit->TurretAnimFrame % aux_frames;
+	}
+
+	StaticBufferClass::Entry const * parts[3]{};
+	int part_count = 0;
+	Rect dirty = RECT_NONE;
+	bool want_shadow = false;
+	StaticBufferClass::Entry const * shadow_entry = nullptr;
+	Point2D shadow_point(0, 0);
+	if (!Try_Resolve_Cached_Drive_Voxel(
+			unit, drawclass, frame, turretframe, adjusted_point,
+			true, parts, part_count, dirty, want_shadow, shadow_entry, shadow_point)) {
+		out.State = GroundUnitPrepState::FallbackFoot;
+		return;
+	}
+
+	bool unloaded_tile = false;
+	FootZAdjustResult const fz = MT_Compute_Foot_Z_Adjust(unit, 0, true, &unloaded_tile);
+	if (unloaded_tile) {
+		out.State = GroundUnitPrepState::FallbackFoot;
+		return;
+	}
+
+	bool fudge = false;
+	if (unit->Class->TooBigToFitUnderBridge) {
+		if (fz.IsZFudgeBridge && fz.ZFudgeColumn == 0) {
+			fudge = true;
+		} else if (unit->NavCom != NULL) {
+			TechnoClass * const radio = unit->GetNthLinkConst(0);
+			if (radio != NULL && radio->RTTI == RTTI_BUILDING && ((BuildingClass *)radio)->Class->IsWeaponsFactory) {
+				fudge = true;
+			}
+		}
+	}
+
+	Cell const cell = unit->PositionCell;
+	int const height = unit->Get_Height_AGL();
+	CellClass * const cptr = &Map[unit->Get_Coord()];
+	int brightness;
+	if (((!unit->IsOnBridge && height >= BRIDGE_LEPTON_HEIGHT) || (unit->IsOnBridge && height >= 0)) &&
+		(cptr->IsUnderBridge &&
+			((cptr->IsBridgeEastWest && cptr->Adjacent_Cell(FACING_N).IsUnderBridge) ||
+			(!cptr->IsBridgeEastWest && cptr->Adjacent_Cell(FACING_W).IsUnderBridge)))) {
+		int light;
+		if (IonStormClass::Is_Ion_Storm_Active()) {
+			light = Scen->IonLighting.LevelLight;
+		} else if (Is_Psychic_Dominator_Active()) {
+			light = Scen->DominatorLighting.LevelLight;
+		} else if (Is_Nuke_Flash_Fading_In()) {
+			light = Scen->NukeLighting.LevelLight;
+		} else {
+			light = Scen->NormalLighting.LevelLight;
+		}
+		brightness = Map[cell].Brightness + 4 * light;
+	} else {
+		int offset = 0;
+		if (Map[cell].IsOvershadowed && !unit->In_Air()) {
+			offset = -500;
+		}
+		brightness = Map[cell].Brightness + offset;
+	}
+	brightness += Rule->ExtraUnitLight;
+	brightness = unit->Apparent_Brightness(brightness);
+
+	Blitter const * const comp_blitter = target_conv->Blitter_From_Flags(ShapeFlags_Type(SHAPE_ALPHA | SHAPE_ZGRAD));
+	RLEBlitter const * const shad_blitter = want_shadow
+		? shadow_conv->RLEBlitter_From_Flags(ShapeFlags_Type(SHAPE_DARKEN | SHAPE_ZGRAD))
+		: nullptr;
+	if (comp_blitter == nullptr || (want_shadow && shad_blitter == nullptr)) {
+		out.State = GroundUnitPrepState::FallbackFoot;
+		return;
+	}
+
+	out.AdjustedPoint = adjusted_point;
+	out.ShadowPoint = shadow_point;
+	out.CompositeDirty = dirty;
+	for (int p = 0; p < part_count; ++p) {
+		out.Parts[p] = parts[p];
+	}
+	out.ShadowEntry = want_shadow ? shadow_entry : nullptr;
+	out.TargetConvert = target_conv;
+	out.CompositeBlitter = comp_blitter;
+	out.ShadowBlitter = shad_blitter;
+	out.ZAdjust = fz.ZAdjust;
+	out.Brightness = brightness;
+	out.Tint = 0;
+	out.PartCount = static_cast<std::uint8_t>(part_count);
+	out.BridgeFudge = fudge;
+	out.State = GroundUnitPrepState::ReadyVoxel;
+}
+
+bool MT_Commit_Prepared_Ground_Unit(
+	PreparedGroundUnitDraw const & prep,
+	Surface & target_surface,
+	Rect const & cliprect,
+	std::uint64_t expected_epoch)
+{
+	if (Current_Voxel_Buffer_Reset_Epoch() != expected_epoch) {
+		return false;
+	}
+	UnitClass * const unit = static_cast<UnitClass *>(prep.Obj);
+	LightConvertClass * const shadow_conv = (prep.ShadowEntry != nullptr) ? unit->GetRemapColour() : nullptr;
+	if (!Try_Enqueue_Direct_Voxel_Unit(
+			target_surface, cliprect, prep.AdjustedPoint, prep.CompositeDirty,
+			prep.Parts, prep.PartCount, *prep.TargetConvert, *prep.CompositeBlitter,
+			prep.BridgeFudge, prep.ZAdjust, prep.Brightness, prep.Tint,
+			false, prep.ShadowEntry, prep.ShadowPoint, shadow_conv, prep.ShadowBlitter)) {
+		return false;
+	}
+	unit->IsToDisplay = false;
+	TacticalMap->Add_To_Selectables(unit, prep.AdjustedPoint);
+	UnitCompositeDirtyRect = prep.CompositeDirty;
+	return true;
+}
+#endif
 // FUNCTION: GAMEMD 0x0073D450
 bool UnitClass::Harvesting(void)
 {

@@ -32,6 +32,41 @@ class IndexClass
 		INDEX const Fetch_ID_By_Position(int pos) const {return(IndexTable[pos].ID);}
 
 		void Clear(void);
+#ifdef RA2_MODERN_BUILD
+		void Ensure_Sorted(void) const
+		{
+			if (IndexCount > 0 && !IsSorted) {
+				qsort(&IndexTable[0], IndexCount, sizeof(IndexTable[0]), search_compfunc);
+				Invalidate_Archive();
+				IsSorted = true;
+			}
+		}
+
+		bool Is_Sorted(void) const { return(IndexCount == 0 || IsSorted); }
+
+		// Read-only binary search on a pre-sorted table; does not mutate Archive or IsSorted.
+		T Find_Sorted_Const(INDEX const & id) const
+		{
+			if (IndexCount == 0 || !IsSorted) {
+				return(T());
+			}
+			int lo = 0;
+			int hi = IndexCount - 1;
+			while (lo <= hi) {
+				int mid = lo + ((hi - lo) >> 1);
+				INDEX const & mid_id = IndexTable[mid].ID;
+				if (mid_id == id) {
+					return(IndexTable[mid].Data);
+				}
+				if (mid_id < id) {
+					lo = mid + 1;
+				} else {
+					hi = mid - 1;
+				}
+			}
+			return(T());
+		}
+#endif
 
 		struct NodeElement {
 			NodeElement(void) {}

@@ -2554,6 +2554,239 @@ static inline bool Overlay_Is_Rock(int overlay)
 	return otype->IsARock;
 }
 
+#ifdef RA2_MODERN_BUILD
+FootZAdjustResult MT_Compute_Foot_Z_Adjust(
+	TechnoClass const * tech,
+	int loco_z_adjust,
+	bool read_only_worker,
+	bool * out_unloaded_tile)
+{
+	if (out_unloaded_tile != nullptr) {
+		*out_unloaded_tile = false;
+	}
+	TechnoTypeClass const * const tclass = (tech->TClass != NULL) ? tech->TClass : tech->Techno_Type_Class();
+	Cell const cell = tech->Get_Cell();
+	CellClass * const own = &Map[cell];
+	CellClass * nbr[FACING_COUNT] = {nullptr};
+	auto get_nbr = [&](FacingType f) -> CellClass * {
+		CellClass * & slot = nbr[f];
+		if (slot == nullptr) {
+			slot = &Map[Adjacent_Cell(cell, f)];
+		}
+		return slot;
+	};
+
+	bool is_bridge = false;
+	int col_fudge = 0;
+	int max_fudge = 0;
+
+	if (!tech->IsOnBridge) {
+		CellClass * const north = get_nbr(FACING_N);
+		CellClass * const south = get_nbr(FACING_S);
+		CellClass * const east = get_nbr(FACING_E);
+		CellClass * const west = get_nbr(FACING_W);
+
+		is_bridge = own->IsUnderBridge
+			|| (south->IsUnderBridge && south->IsBridgeEastWest)
+			|| (west->IsUnderBridge && !west->IsBridgeEastWest)
+			|| (east->IsUnderBridge && !east->IsBridgeEastWest)
+			|| (north->IsUnderBridge && north->IsBridgeEastWest);
+
+		bool const was_bridge = !is_bridge && (own->WasUnderBridge
+			|| (south->WasUnderBridge && south->IsBridgeEastWest)
+			|| (west->WasUnderBridge && !west->IsBridgeEastWest)
+			|| (east->WasUnderBridge && !east->IsBridgeEastWest)
+			|| (north->WasUnderBridge && north->IsBridgeEastWest));
+
+		if ((is_bridge || was_bridge) && (tclass->ZFudgeColumn != 0 || is_bridge)) {
+			CellClass * const se = get_nbr(FACING_SE);
+			int const bridge_set = IsometricTileTypeClass::BridgeSet;
+			if (south->ITType != (IsometricTileType)0xFFFF && south->ITType != (IsometricTileType)0xFF) {
+				int const tile = south->ITType - bridge_set + 1;
+				if (tile >= 7 && tile <= 16) {
+					col_fudge = 1;
+				}
+			}
+			if (east->ITType != (IsometricTileType)0xFFFF && east->ITType != (IsometricTileType)0xFF) {
+				int const tile = east->ITType - bridge_set + 1;
+				if (tile >= 7 && tile <= 16) {
+					col_fudge = 1;
+				}
+			}
+			if (se->ITType != (IsometricTileType)0xFFFF && se->ITType != (IsometricTileType)0xFF) {
+				int const tile = se->ITType - bridge_set + 1;
+				if (tile >= 7 && tile <= 16) {
+					++col_fudge;
+				}
+			}
+		}
+
+		int const column_val = tclass->ZFudgeColumn * col_fudge;
+		int tunnel_val = 0;
+		if (tclass->ZFudgeTunnel != 0) {
+			Cell tuncell = CELL_NONE;
+			if (own->Has_Tunnel()) {
+				tuncell = own->Fetch_CellID();
+			} else if (north->Has_Tunnel()) {
+				tuncell = north->Fetch_CellID();
+			} else if (west->Has_Tunnel()) {
+				tuncell = west->Fetch_CellID();
+			}
+			if (tuncell != CELL_NONE) {
+				CellClass * const n1 = &Map[Adjacent_Cell(tuncell, FACING_N)];
+				CellClass * const w1 = &Map[Adjacent_Cell(tuncell, FACING_W)];
+				CellClass * const n2 = &Map[Adjacent_Cell(n1->Fetch_CellID(), FACING_N)];
+				CellClass * const w2 = &Map[Adjacent_Cell(w1->Fetch_CellID(), FACING_W)];
+				if (w2->Has_Tunnel() || n2->Has_Tunnel()) {
+					tunnel_val = tclass->ZFudgeTunnel;
+				}
+			}
+		}
+
+		int cliff_val = 0;
+		if (tclass->ZFudgeCliff != 0) {
+			CellClass * const se = get_nbr(FACING_SE);
+			int cliff_fudge = 0;
+			if (se->Height - own->Height >= 4) {
+				cliff_fudge = 2;
+			}
+			CellClass * const se2 = &Map[Adjacent_Cell(se->Fetch_CellID(), FACING_SE)];
+			if (se2->Height - own->Height >= 4) {
+				cliff_fudge = 1;
+			}
+			cliff_val = tclass->ZFudgeCliff * cliff_fudge;
+		}
+
+		int const bridge_val = is_bridge ? tclass->ZFudgeBridge : 0;
+		max_fudge = MAX(column_val, tunnel_val);
+		max_fudge = MAX(max_fudge, cliff_val);
+		max_fudge = MAX(max_fudge, bridge_val);
+	}
+
+	int const z = -TacticalMap->Z_Lepton_To_Pixel(tech->Get_Height());
+	auto finish = [&](int techno_z) -> FootZAdjustResult {
+		FootZAdjustResult res;
+		res.ZAdjust = loco_z_adjust + techno_z + max_fudge;
+		res.ZFudgeColumn = col_fudge;
+		res.IsZFudgeBridge = is_bridge;
+		return res;
+	};
+
+	if (tech->RTTI == RTTI_UNIT) {
+		UnitClass const * const unit = static_cast<UnitClass const *>(tech);
+		if (unit->IsTethered) {
+			BuildingClass * const building = (BuildingClass *)unit->GetNthLinkConst(0);
+			if (building->RTTI == RTTI_BUILDING && building->Get_Mission() == MISSION_UNLOAD) {
+				return finish(z - 3);
+			}
+		}
+		if (unit->Class->Harvester) {
+			BuildingClass * const building = own->Cell_Building();
+			if (building != 0 && building->Class->IsRefinery) {
+				return finish(z - 14);
+			}
+		}
+	}
+
+	if (own->Ramp) {
+		CellClass * const cell_s = get_nbr(FACING_S);
+		CellClass * const cell_e = get_nbr(FACING_E);
+		CellClass * const cell_se = get_nbr(FACING_SE);
+		bool rock = false;
+		if (cell_s->Overlay != -1) {
+			if (Overlay_Is_Rock(cell_s->Overlay)) {
+				rock = true;
+			}
+		} else if (cell_e->Overlay != -1) {
+			if (Overlay_Is_Rock(cell_e->Overlay)) {
+				rock = true;
+			}
+		} else if (cell_se->Overlay != -1) {
+			if (Overlay_Is_Rock(cell_se->Overlay)) {
+				rock = true;
+			}
+		}
+		if (rock) {
+			return finish(z + 2);
+		}
+	}
+
+	FacingType const dir8 = tech->PrimaryFacing.Current().As_Dir8();
+	CellClass * const ahead_right = get_nbr(Facing_Add(dir8, FACING_45));
+	CellClass * const ahead_left = get_nbr(Facing_Sub(dir8, FACING_45));
+	CellClass * const ahead = get_nbr(Facing_Add(dir8, FACING_0));
+	CellClass * const behind = get_nbr(Facing_Sub(dir8, FACING_180));
+	CellClass * const behind_right = get_nbr(Facing_Add(dir8, FACING_135));
+	CellClass * const behind_left = get_nbr(Facing_Sub(dir8, FACING_135));
+
+	if (ahead_right->Ramp == 0 && ahead_left->Ramp == 0 && ahead->Ramp == 0
+		&& behind->Ramp == 0 && behind_right->Ramp == 0 && behind_left->Ramp == 0) {
+		if (own->Ramp) {
+			return finish(z - 1);
+		}
+		CellClass * cptrs[3];
+		if (dir8 == FACING_W || dir8 == FACING_N) {
+			cptrs[0] = behind;
+			cptrs[1] = behind_right;
+			cptrs[2] = behind_left;
+		} else if (dir8 == FACING_S || dir8 == FACING_E) {
+			cptrs[0] = ahead_right;
+			cptrs[1] = ahead_left;
+			cptrs[2] = ahead;
+		} else {
+			return finish(z - 1);
+		}
+		if (own->IsOvershadowed
+			|| cptrs[0]->IsOvershadowed
+			|| cptrs[1]->IsOvershadowed
+			|| cptrs[2]->IsOvershadowed) {
+			return finish(z - 1);
+		}
+		for (int j = 0; j < 3; ++j) {
+			IsometricTileType const ittype = cptrs[j]->ITType;
+			IsometricTileTypeClass * iptr = nullptr;
+			int subtile = 0;
+			if (ittype == ISOTILE_NONE || ittype == ISOTILE_NONE_LEGACY) {
+				if (TILE_CLEAR < IsometricTileTypes.Count()) {
+					iptr = IsometricTileTypes[TILE_CLEAR];
+				}
+				subtile = 0;
+			} else if (ittype >= 0 && ittype < IsometricTileTypes.Count()) {
+				iptr = IsometricTileTypes[ittype];
+				subtile = cptrs[j]->SubTile;
+			}
+			if (iptr == nullptr) {
+				continue;
+			}
+			IsoTileSet const * const tileset = static_cast<IsoTileSet const *>(iptr->ObjectTypeClass::Get_Image_Data());
+			if (tileset != nullptr) {
+				int height = tileset->Pixel_Height();
+				IsoTileRecord const * const rec = tileset->Fetch_Record_Pointer(subtile);
+				if (rec != nullptr && rec->IsHasExtraData != 0) {
+					height += (rec->Y - rec->ExtraY);
+				}
+				if (height > 36) {
+					return finish(z - 2);
+				}
+			} else if (iptr->IsFileLoaded) {
+				if (read_only_worker) {
+					if (out_unloaded_tile != nullptr) {
+						*out_unloaded_tile = true;
+					}
+					return finish(z - 1);
+				}
+				int width = 0;
+				int height = 0;
+				if (iptr->Get_Tile_Pixel_Dimensions(subtile, width, height) && height > 36) {
+					return finish(z - 2);
+				}
+			}
+		}
+		return finish(z - 1);
+	}
+	return finish(z - 1);
+}
+#endif
 // FUNCTION: GAMEMD 0x00704350
 int TechnoClass::Get_Z_Adjust(void) const
 {
@@ -6795,9 +7028,11 @@ void TechnoClass::Techno_Blit_Voxel(StaticBufferClass::Entry const & entry, Poin
 #ifdef RA2_MODERN_BUILD
 		Rect const dest_rect(entry.X + point.X, entry.Y + point.Y, entry.Width, entry.Height);
 		if (MTRenderQueue::Try_Blit_Cached_Voxel_Color(*LogicalSurface, cliprect, dest_rect, entry.Data, *converter, *blitter)) return;
-		if (!MTRenderQueue::Try_Enqueue_Rle_Blit(*LogicalSurface, cliprect, dest_rect, entry.Data, src_rect, src_rect, *blitter, Get_Z_Adjust(), Get_Z_Gradient(), brightness, tint, (flags & SHAPE_PREDATOR) != 0, true)) {
+		int const z_adj = Get_Z_Adjust();
+		ZGradientType const z_grad = Get_Z_Gradient();
+		if (!MTRenderQueue::Try_Enqueue_Rle_Blit(*LogicalSurface, cliprect, dest_rect, entry.Data, src_rect, src_rect, *blitter, z_adj, z_grad, brightness, tint, (flags & SHAPE_PREDATOR) != 0, true, converter)) {
 			BSurface bsurface(entry.Width, entry.Height, 1, entry.Data);
-			RLE_Blit(*LogicalSurface, cliprect, dest_rect, bsurface, src_rect, src_rect, *blitter, Get_Z_Adjust(), Get_Z_Gradient(), brightness, predoffset, NULL, Point2D(0, 0), tint);
+			RLE_Blit(*LogicalSurface, cliprect, dest_rect, bsurface, src_rect, src_rect, *blitter, z_adj, z_grad, brightness, predoffset, NULL, Point2D(0, 0), tint);
 		}
 #else
 		RLE_Blit(*LogicalSurface, cliprect, Rect(entry.X + point.X, entry.Y + point.Y, entry.Width, entry.Height), bsurface, bsurface.Get_Rect(), bsurface.Get_Rect(), *blitter, Get_Z_Adjust(), Get_Z_Gradient(), brightness, predoffset, NULL, Point2D(0, 0), tint);

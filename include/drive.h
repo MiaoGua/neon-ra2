@@ -73,6 +73,9 @@ class DriveLocomotionClass : public LocomotionClass, public IPiggyback
 		double Get_Slope_Ratio(void) const;
 		void Set_Slope(int ramp);
 		BOOL Is_Angled(void) const;
+#ifdef RA2_MODERN_BUILD
+		int Current_Ramp(void) const {return(CurrentRamp);}
+#endif
 		bool Incoming(Cell cell);
 		bool Abandon_Navigation(void);
 

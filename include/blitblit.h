@@ -263,6 +263,10 @@ class BlitTransXlatAlphaZRead : public Blitter {
 		virtual void BlitBackward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000) const override {BlitForward(dest, source, length, z_min, z_buff, a_buff, alpha_level);}
 		virtual void Blit_Copy_Tinted(void * dest, void const * source, int length, int z_min, void * z_buff, void * a_buff, int alpha_level, int warp_offset, unsigned short tint) const override;
 		virtual void Blit_Move_Tinted(void * dest, void const * source, int length, int z_min, void * z_buff, void * a_buff, int alpha_level, unsigned short tint) const override {Blit_Copy_Tinted(dest, source, length, z_min, z_buff, a_buff, alpha_level, 0, tint);}
+#ifdef RA2_MODERN_BUILD
+		T const * Get_Translate_Table(void) const {return(TranslateTable);}
+		AlphaLightingRemapClass * Get_Alpha_Remap(void) const {return(AlphaLightingRemap);}
+#endif
 
 	private:
 		T const * TranslateTable;
@@ -302,6 +306,10 @@ class BlitTransXlatAlphaZReadWrite : public Blitter {
 		virtual void BlitBackward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000) const override {BlitForward(dest, source, length, z_min, z_buff, a_buff, alpha_level);}
 		virtual void Blit_Copy_Tinted(void * dest, void const * source, int length, int z_min, void * z_buff, void * a_buff, int alpha_level, int warp_offset, unsigned short tint) const override {BlitForward(dest, source, length, z_min, z_buff, a_buff, alpha_level);}
 		virtual void Blit_Move_Tinted(void * dest, void const * source, int length, int z_min, void * z_buff, void * a_buff, int alpha_level, unsigned short tint) const override {BlitForward(dest, source, length, z_min, z_buff, a_buff, alpha_level);}
+#ifdef RA2_MODERN_BUILD
+		T const * Get_Translate_Table(void) const {return(TranslateTable);}
+		AlphaLightingRemapClass * Get_Alpha_Remap(void) const {return(AlphaLightingRemap);}
+#endif
 
 	private:
 		T const * TranslateTable;

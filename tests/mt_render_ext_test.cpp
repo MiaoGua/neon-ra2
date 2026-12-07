@@ -25,7 +25,9 @@
 #include "goptions.h"
 #ifdef RA2_MODERN_BUILD
 #include "cell.h"
+#include "drive.h"
 #include "house.h"
+#include "index.h"
 #include "isotype.h"
 #include "lightcon.h"
 #include "scheme.h"
@@ -1438,6 +1440,531 @@ bool Test_Batched_Draw_Objects_Primitives_And_Waves(ConvertClass & conv)
 	return true;
 }
 
+#ifdef RA2_MODERN_BUILD
+bool Test_Voxel_Composite_Direct_Parity(PaletteClass const & pal)
+{
+	std::printf("[EXT] Direct VoxelComposite 1/2/3-part + duplicate-0 xlat + bridge fudge parity...\n");
+	int const W = 384;
+	int const H = 288;
+	Rect const view_rect(0, 16, W, H - 16);
+
+	BSurface scratch(256, 256, 1);
+	PaletteClass dup_zero_pal = pal;
+	dup_zero_pal[7] = dup_zero_pal[0];
+	ConvertClass eight_bit_conv(dup_zero_pal, dup_zero_pal, scratch);
+	auto const * xlat8 = static_cast<unsigned char const *>(eight_bit_conv.Get_Translate_Table());
+	TEST_CHECK(xlat8 != nullptr && xlat8[7] == 0, "EightBitDrawer has duplicate-0 xlat entry at raw index 7");
+
+	MemDSurface typical(16, 16);
+	LightConvertClass target_conv(pal, pal, typical);
+
+	StaticBufferClass cache(65536);
+	StaticBufferClass::Entry * part_entries[6]{};
+	int const dims[6][4] = {
+		{ 42, 38, -21, -19 },
+		{ 28, 34, -10, -22 },
+		{ 33, 18, -4, -15 },
+		{ 50, 44, -25, -22 },
+		{ 24, 26, -12, -18 },
+		{ 19, 14, 2, -10 },
+	};
+	for (int p = 0; p < 6; ++p) {
+		BSurface psurf(dims[p][0], dims[p][1], 1);
+		auto * px = static_cast<unsigned char *>(psurf.Lock());
+		for (int y = 0; y < dims[p][1]; ++y) {
+			for (int x = 0; x < dims[p][0]; ++x) {
+				int const h = (x * 13 + y * 17 + p * 29);
+				unsigned char v = 0;
+				if ((h % 5) != 0) {
+					v = ((h % 11) == 0 && p > 0) ? 7u : static_cast<unsigned char>(1 + (h % 239));
+					if (v == 7u && p == 0) v = 8u;
+				}
+				px[y * dims[p][0] + x] = v;
+			}
+		}
+		psurf.Unlock();
+		part_entries[p] = cache.Add(psurf, psurf.Get_Rect(), dims[p][2], dims[p][3]);
+		TEST_CHECK(part_entries[p] != nullptr, "Created cached voxel part");
+	}
+
+	auto run = [&](bool use_direct, int workers, int band_h, RenderSnapshot & snap) -> bool {
+		MTRuntime::Configure(workers, use_direct, false);
+		MTRuntime::Set_Force_Parallel_For_Test(use_direct && workers == 1);
+		MTRenderQueue::Set_Band_Height_For_Test(band_h);
+		MTRenderQueue::Reset_Stats();
+
+		MemDSurface target(W, H);
+		ZBuffer zbuf(view_rect);
+		ABuffer abuf(view_rect);
+		Init_Buffers(target, zbuf, abuf, view_rect, -119, -211);
+		scratch.Fill(0);
+
+		RLEBlitter const * const rle8 = eight_bit_conv.RLEBlitter_From_Flags(SHAPE_NORMAL);
+		TEST_CHECK(rle8 != nullptr, "8-bit normal RLE blitter exists");
+
+		if (use_direct) {
+			MTRenderQueue::Begin_Pass(&target, view_rect);
+		}
+
+		for (int i = 0; i < 72; ++i) {
+			int const part_count = 1 + (i % 3);
+			StaticBufferClass::Entry const * parts[3] = {
+				part_entries[(i * 2) % 6],
+				part_entries[(i * 2 + 1) % 6],
+				part_entries[(i * 2 + 2) % 6],
+			};
+			Rect dirty = RECT_NONE;
+			for (int p = 0; p < part_count; ++p) {
+				dirty = Union(dirty, Rect(128 + parts[p]->X, 128 + parts[p]->Y, parts[p]->Width, parts[p]->Height));
+			}
+
+			Point2D drawpt(
+				((i * 53) % (W + 48)) - 24,
+				((i * 37) % (view_rect.Height + 48)) - 24);
+			if (i == 0) drawpt = Point2D(60, 4);
+			if (i == 1) drawpt = Point2D(120, view_rect.Height - 5);
+			if (i == 2) drawpt = Point2D(4, 90);
+			if (i == 3) drawpt = Point2D(W - 5, 130);
+
+			ShapeFlags_Type flags = static_cast<ShapeFlags_Type>(SHAPE_ALPHA | SHAPE_ZGRAD);
+			if ((i % 7) == 1) flags = static_cast<ShapeFlags_Type>(SHAPE_ALPHA | SHAPE_TRANSLUCENT25 | SHAPE_ZGRAD);
+			if ((i % 7) == 2) flags = static_cast<ShapeFlags_Type>(SHAPE_ALPHA | SHAPE_TRANSLUCENT50 | SHAPE_ZGRAD);
+			if ((i % 7) == 3) flags = static_cast<ShapeFlags_Type>(SHAPE_ALPHA | SHAPE_TRANSLUCENT50 | SHAPE_PREDATOR | SHAPE_ZGRAD);
+			bool const is_pred = (flags & SHAPE_PREDATOR) != 0;
+			Blitter const * const blitter = target_conv.Blitter_From_Flags(flags);
+			TEST_CHECK(blitter != nullptr, "Target composite blitter exists");
+
+			int const z_adj = -12 - (i % 35);
+			ZGradientType const zg = static_cast<ZGradientType>(i % ZGRAD_COUNT);
+			int const brightness = 400 + (i * 31) % 750;
+			unsigned short const tint = ((i % 5) == 0) ? 0x0842 : 0;
+			bool const bridge_fudge = ((i % 6) == 0) && dirty.Height > 16;
+
+			Rect dst_rect(dirty.X + drawpt.X - 128, dirty.Y + drawpt.Y - 128, dirty.Width, dirty.Height);
+			if (use_direct) {
+				if (bridge_fudge) {
+					Rect const top_dst(dst_rect.X, dst_rect.Y, dst_rect.Width, dirty.Height - 16);
+					Rect const top_src(dirty.X, dirty.Y, dirty.Width, dirty.Height - 16);
+					Rect const bot_dst(dst_rect.X, dst_rect.Y + top_dst.Height, dst_rect.Width, 16);
+					Rect const bot_src(dirty.X, dirty.Y + top_src.Height, dirty.Width, 16);
+					TEST_CHECK(MTRenderQueue::Try_Enqueue_Voxel_Composite(
+						target, view_rect, top_dst, top_src, parts, part_count,
+						eight_bit_conv, target_conv, *blitter, z_adj - 5, ZGRAD_GROUND, brightness, tint, is_pred),
+						"Enqueued bridge-fudge top composite");
+					TEST_CHECK(MTRenderQueue::Try_Enqueue_Voxel_Composite(
+						target, view_rect, bot_dst, bot_src, parts, part_count,
+						eight_bit_conv, target_conv, *blitter, z_adj, ZGRAD_90DEG, brightness, tint, is_pred),
+						"Enqueued bridge-fudge bottom composite");
+				} else {
+					TEST_CHECK(MTRenderQueue::Try_Enqueue_Voxel_Composite(
+						target, view_rect, dst_rect, dirty, parts, part_count,
+						eight_bit_conv, target_conv, *blitter, z_adj, zg, brightness, tint, is_pred),
+						"Enqueued direct VoxelComposite");
+				}
+			} else {
+				for (int p = 0; p < part_count; ++p) {
+					StaticBufferClass::Entry const * const e = parts[p];
+					Rect const s(0, 0, e->Width, e->Height);
+					Rect const d(128 + e->X, 128 + e->Y, e->Width, e->Height);
+					BSurface bsurf(e->Width, e->Height, 1, e->Data);
+					RLE_Blit(scratch, scratch.Get_Rect(), d, bsurf, s, s, *rle8, 0, ZGRAD_90DEG, NORMAL_LIGHT, 0);
+				}
+				if (bridge_fudge) {
+					Rect top_dst(dst_rect.X, dst_rect.Y, dst_rect.Width, dirty.Height - 16);
+					Rect top_src(dirty.X, dirty.Y, dirty.Width, dirty.Height - 16);
+					Bit_Blit(target, view_rect, top_dst, scratch, scratch.Get_Rect(), top_src,
+						*blitter, z_adj - 5, ZGRAD_GROUND, brightness, tint, 0);
+					Rect bot_dst(dst_rect.X, dst_rect.Y + top_dst.Height, dst_rect.Width, 16);
+					Rect bot_src(dirty.X, dirty.Y + top_src.Height, dirty.Width, 16);
+					Bit_Blit(target, view_rect, bot_dst, scratch, scratch.Get_Rect(), bot_src,
+						*blitter, z_adj, ZGRAD_90DEG, brightness, tint, 0);
+				} else {
+					Bit_Blit(target, view_rect, dst_rect, scratch, scratch.Get_Rect(), dirty,
+						*blitter, z_adj, zg, brightness, tint, 0);
+				}
+				scratch.Fill_Rect(dirty, 0);
+			}
+		}
+
+		if (use_direct) {
+			MTRenderQueue::End_Pass();
+			TEST_CHECK(MTRenderQueue::Stat_Mid_Pass_Flush_Count() == 0, "Zero mid-pass flushes for VoxelComposite");
+		}
+		Copy_Surface_Bytes(target, snap.Color);
+		Copy_Surface_Bytes(*zbuf.Get_Surface(), snap.Depth);
+		Copy_Surface_Bytes(*abuf.Get_Surface(), snap.Alpha);
+		DepthBuffer = nullptr;
+		AlphaBuffer = nullptr;
+		return true;
+	};
+
+	RenderSnapshot s_ref, m1, m4, m8;
+	TEST_CHECK(run(false, 1, 32, s_ref), "Serial reference VoxelComposite");
+	TEST_CHECK(run(true, 1, 32, m1), "1w direct VoxelComposite");
+	TEST_CHECK(run(true, 4, 32, m4), "4w direct VoxelComposite");
+	TEST_CHECK(run(true, 8, 17, m8), "8w odd-band direct VoxelComposite");
+	TEST_CHECK(Verify_Zero_Byte_Diff("DirectVoxelComposite", W, s_ref, m1, m4, m8), "Direct VoxelComposite 0-byte diff");
+	std::printf("  PASS (1/2/3-part, dup-0 xlat, bridge-fudge, clipped ZGRAD: 0-byte diff across 1/4/8w)\n");
+	return true;
+}
+
+bool Test_Sse2_Darken_Shadow_Edge_Cases(PaletteClass const & pal)
+{
+	std::printf("[EXT] SSE2 RLEBlitTransDarkenZRead unsigned Z & mid-row wrap parity...\n");
+	int const W = 256;
+	int const H = 192;
+	Rect const view_rect(0, 8, W, H - 8);
+	MemDSurface typical(16, 16);
+	LightConvertClass drawer(pal, pal, typical);
+	RLEBlitter const * const shadow_blit = drawer.RLEBlitter_From_Flags(static_cast<ShapeFlags_Type>(SHAPE_DARKEN | SHAPE_ZGRAD));
+	TEST_CHECK(shadow_blit != nullptr, "Resolved RLEBlitTransDarkenZRead");
+
+	StaticBufferClass cache(65536);
+	std::vector<StaticBufferClass::Entry *> sprites;
+	for (int len = 1; len <= 37; ++len) {
+		BSurface s(len + 6, 9, 1);
+		auto * px = static_cast<unsigned char *>(s.Lock());
+		std::memset(px, 0, static_cast<std::size_t>((len + 6) * 9));
+		for (int y = 0; y < 9; ++y) {
+			int const lead = y % 4;
+			for (int x = 0; x < len && (lead + x) < (len + 6); ++x) {
+				px[y * (len + 6) + lead + x] = ((y == 4) && ((x % 3) == 1)) ? 0u : 1u;
+			}
+		}
+		s.Unlock();
+		StaticBufferClass::Entry * const ent = cache.Add(s, s.Get_Rect(), 0, 0);
+		TEST_CHECK(ent != nullptr, "Cached shadow test sprite");
+		sprites.push_back(ent);
+	}
+
+	auto run = [&](bool enable_mt, int workers, int band_h, RenderSnapshot & snap) -> bool {
+		MTRuntime::Configure(workers, enable_mt, false);
+		MTRuntime::Set_Force_Parallel_For_Test(enable_mt && workers == 1);
+		MTRenderQueue::Set_Band_Height_For_Test(band_h);
+		MTRenderQueue::Reset_Stats();
+
+		MemDSurface target(W, H);
+		ZBuffer zbuf(view_rect);
+		ABuffer abuf(view_rect);
+		Init_Buffers(target, zbuf, abuf, view_rect, -33, -71);
+
+		Surface * const zsurf = zbuf.Get_Surface();
+		auto * const zraw = static_cast<unsigned short *>(zsurf->Lock());
+		int const zstride = zsurf->Stride() / static_cast<int>(sizeof(unsigned short));
+		unsigned short const zvals[8] = { 0x0000, 0x0001, 0x3FFF, 0x7FFF, 0x8000, 0x8001, 0xFFFE, 0xFFFF };
+		for (int zy = 0; zy < zsurf->Get_Height(); ++zy) {
+			for (int zx = 0; zx < zsurf->Get_Width(); ++zx) {
+				zraw[zy * zstride + zx] = zvals[(zy * 5 + zx) & 7];
+			}
+		}
+		zsurf->Unlock();
+
+		if (enable_mt) {
+			MTRenderQueue::Begin_Pass(&target, view_rect);
+		}
+
+		int const z_offsets[] = { -70000, -32768, -100, 0, 100, 32768, 65535, 70000 };
+		for (std::size_t si = 0; si < sprites.size(); ++si) {
+			StaticBufferClass::Entry const & ent = *sprites[si];
+			Rect const src(0, 0, ent.Width, ent.Height);
+			for (int zi = 0; zi < 8; ++zi) {
+				int const px = ((static_cast<int>(si) * 31 + zi * 47) % (W + 24)) - 12;
+				int const py = (static_cast<int>(si * 7 + zi * 19)) % (view_rect.Height - 10);
+				Rect const dst(px, py, ent.Width, ent.Height);
+				int const zadj = z_offsets[zi];
+				if (enable_mt) {
+					TEST_CHECK(MTRenderQueue::Try_Enqueue_Rle_Blit(
+						target, view_rect, dst, ent.Data, src, src,
+						*shadow_blit, zadj, ZGRAD_GROUND, NORMAL_LIGHT, 0, false, true, &drawer),
+						"SSE2 shadow sprite enqueued without serial fallback");
+				} else {
+					BSurface bsurf(ent.Width, ent.Height, 1, ent.Data);
+					RLE_Blit(target, view_rect, dst, bsurf, src, src, *shadow_blit, zadj, ZGRAD_GROUND, NORMAL_LIGHT, 0);
+				}
+			}
+		}
+
+		if (enable_mt) {
+			MTRenderQueue::End_Pass();
+			TEST_CHECK(MTRenderQueue::Stat_Enqueued_Commands() > 200, "Visible SSE2 shadow commands queued and executed");
+			TEST_CHECK(MTRenderQueue::Stat_Mid_Pass_Flush_Count() == 0, "Zero mid-pass flushes in SSE2 shadow test");
+		}
+		Copy_Surface_Bytes(target, snap.Color);
+		Copy_Surface_Bytes(*zbuf.Get_Surface(), snap.Depth);
+		Copy_Surface_Bytes(*abuf.Get_Surface(), snap.Alpha);
+		DepthBuffer = nullptr;
+		AlphaBuffer = nullptr;
+		return true;
+	};
+
+	RenderSnapshot s_ref, m1, m4, m8;
+	TEST_CHECK(run(false, 1, 32, s_ref), "Serial shadow reference");
+	TEST_CHECK(run(true, 1, 32, m1), "1w SSE2 shadow");
+	TEST_CHECK(run(true, 4, 32, m4), "4w SSE2 shadow");
+	TEST_CHECK(run(true, 8, 17, m8), "8w SSE2 shadow");
+	TEST_CHECK(Verify_Zero_Byte_Diff("Sse2DarkenShadow", W, s_ref, m1, m4, m8), "SSE2 RLEBlitTransDarkenZRead 0-byte diff");
+	std::printf("  PASS (run lengths 1..37, unsigned Z boundaries 0..0xFFFF, mid-row wrap: 0-byte diff)\n");
+	return true;
+}
+
+bool Test_Persistent_Pose_Cache_And_Epoch_Invalidation(PaletteClass const & pal)
+{
+	std::printf("[EXT] Persistent pose cache cross-pass reuse + StaticBufferClass::Reset epoch invalidation...\n");
+	int const W = 128;
+	int const H = 128;
+	Rect const view_rect(0, 0, W, H);
+	BSurface scratch8(256, 256, 1);
+	ConvertClass eight_bit_conv(pal, pal, scratch8);
+	MemDSurface typical(16, 16);
+	LightConvertClass drawer(pal, pal, typical);
+	RLEBlitter const * const blitter = drawer.RLEBlitter_From_Flags(static_cast<ShapeFlags_Type>(SHAPE_ALPHA | SHAPE_ZGRAD));
+	Blitter const * const comp_blitter = drawer.Blitter_From_Flags(static_cast<ShapeFlags_Type>(SHAPE_ALPHA | SHAPE_ZGRAD));
+	TEST_CHECK(blitter != nullptr && comp_blitter != nullptr, "Resolved RLE and composite blitters");
+
+	MTRuntime::Configure(4, true, false);
+	auto make_sprite = [](BSurface & s, unsigned char val) {
+		auto * p = static_cast<unsigned char *>(s.Lock());
+		for (int i = 0; i < s.Get_Width() * s.Get_Height(); ++i) {
+			p[i] = ((i % 4) == 0) ? 0u : val;
+		}
+		s.Unlock();
+	};
+
+	std::uint64_t const epoch_before = Current_Voxel_Buffer_Reset_Epoch();
+	{
+		StaticBufferClass buf(8192);
+		BSurface sprite(24, 24, 1);
+		make_sprite(sprite, 45);
+		StaticBufferClass::Entry * const ent1 = buf.Add(sprite, sprite.Get_Rect(), -12, -12);
+		TEST_CHECK(ent1 != nullptr, "Added first sprite");
+		void const * const data_addr_1 = ent1->Data;
+		Rect const src(0, 0, ent1->Width, ent1->Height);
+		Rect const comp_dirty(128 + ent1->X, 128 + ent1->Y, ent1->Width, ent1->Height);
+		StaticBufferClass::Entry const * parts1[1] = { ent1 };
+
+		MemDSurface t_pass1(W, H), t_pass2(W, H), t_after_reset(W, H), t_ref(W, H);
+		ZBuffer zbuf(view_rect);
+		ABuffer abuf(view_rect);
+
+		Init_Buffers(t_pass1, zbuf, abuf, view_rect, 0, 0);
+		MTRenderQueue::Reset_Stats();
+		MTRenderQueue::Begin_Pass(&t_pass1, view_rect);
+		TEST_CHECK(MTRenderQueue::Try_Enqueue_Rle_Blit(t_pass1, view_rect, Rect(16, 16, 24, 24),
+			ent1->Data, src, src, *blitter, -10, ZGRAD_90DEG, NORMAL_LIGHT, 0, false, true, &drawer),
+			"Pass 1 RLE enqueued");
+		TEST_CHECK(MTRenderQueue::Try_Enqueue_Voxel_Composite(t_pass1, view_rect, Rect(56, 16, 24, 24),
+			comp_dirty, parts1, 1, eight_bit_conv, drawer, *comp_blitter, -10, ZGRAD_90DEG, NORMAL_LIGHT, 0, false),
+			"Pass 1 VoxelComposite enqueued");
+		MTRenderQueue::End_Pass();
+		TEST_CHECK(MTRenderQueue::Stat_Pose_Cache_Decodes() == 2, "Pass 1 decoded RLE + VoxelComposite poses once each");
+
+		Init_Buffers(t_pass2, zbuf, abuf, view_rect, 0, 0);
+		MTRenderQueue::Reset_Stats();
+		MTRenderQueue::Begin_Pass(&t_pass2, view_rect);
+		for (int k = 0; k < 5; ++k) {
+			TEST_CHECK(MTRenderQueue::Try_Enqueue_Rle_Blit(t_pass2, view_rect, Rect(8 + k * 12, 16, 24, 24),
+				ent1->Data, src, src, *blitter, -10, ZGRAD_90DEG, NORMAL_LIGHT, 0, false, true, &drawer),
+				"Pass 2 RLE enqueued");
+			TEST_CHECK(MTRenderQueue::Try_Enqueue_Voxel_Composite(t_pass2, view_rect, Rect(8 + k * 12, 56, 24, 24),
+				comp_dirty, parts1, 1, eight_bit_conv, drawer, *comp_blitter, -10, ZGRAD_90DEG, NORMAL_LIGHT, 0, false),
+				"Pass 2 VoxelComposite enqueued");
+		}
+		MTRenderQueue::End_Pass();
+		TEST_CHECK(MTRenderQueue::Stat_Pose_Cache_Decodes() == 0, "Pass 2 reused persistent poses with 0 decodes");
+		TEST_CHECK(MTRenderQueue::Stat_Pose_Cache_Hits() == 10, "Pass 2 hit persistent pose cache 10 times");
+
+		// Reset StaticBufferClass WITHOUT calling Flush_For_Voxel_Cache_Reset and reuse identical Data address.
+		buf.Reset();
+		TEST_CHECK(Current_Voxel_Buffer_Reset_Epoch() > epoch_before, "Reset incremented epoch");
+		make_sprite(sprite, 190);
+		StaticBufferClass::Entry * const ent2 = buf.Add(sprite, sprite.Get_Rect(), -12, -12);
+		TEST_CHECK(ent2 != nullptr && ent2->Data == data_addr_1, "Reused exact same StaticBufferClass Data address");
+		StaticBufferClass::Entry const * parts2[1] = { ent2 };
+
+		Init_Buffers(t_after_reset, zbuf, abuf, view_rect, 0, 0);
+		MTRenderQueue::Reset_Stats();
+		MTRenderQueue::Begin_Pass(&t_after_reset, view_rect);
+		TEST_CHECK(MTRenderQueue::Try_Enqueue_Rle_Blit(t_after_reset, view_rect, Rect(16, 16, 24, 24),
+			ent2->Data, src, src, *blitter, -10, ZGRAD_90DEG, NORMAL_LIGHT, 0, false, true, &drawer),
+			"Post-reset RLE enqueued");
+		TEST_CHECK(MTRenderQueue::Try_Enqueue_Voxel_Composite(t_after_reset, view_rect, Rect(56, 16, 24, 24),
+			comp_dirty, parts2, 1, eight_bit_conv, drawer, *comp_blitter, -10, ZGRAD_90DEG, NORMAL_LIGHT, 0, false),
+			"Post-reset VoxelComposite enqueued");
+		MTRenderQueue::End_Pass();
+		TEST_CHECK(MTRenderQueue::Stat_Pose_Cache_Decodes() == 2, "Epoch change invalidated stale poses and decoded fresh entries");
+
+		Init_Buffers(t_ref, zbuf, abuf, view_rect, 0, 0);
+		BSurface bsurf(ent2->Width, ent2->Height, 1, ent2->Data);
+		RLE_Blit(t_ref, view_rect, Rect(16, 16, 24, 24), bsurf, src, src, *blitter, -10, ZGRAD_90DEG, NORMAL_LIGHT, 0);
+		scratch8.Fill(0);
+		RLEBlitter const * const rle8 = eight_bit_conv.RLEBlitter_From_Flags(SHAPE_NORMAL);
+		RLE_Blit(scratch8, scratch8.Get_Rect(), comp_dirty, bsurf, src, src, *rle8, 0, ZGRAD_90DEG, NORMAL_LIGHT, 0);
+		Bit_Blit(t_ref, view_rect, Rect(56, 16, 24, 24), scratch8, scratch8.Get_Rect(), comp_dirty,
+			*comp_blitter, -10, ZGRAD_90DEG, NORMAL_LIGHT, 0, 0);
+		TEST_CHECK(t_after_reset.Pixels == t_ref.Pixels, "Post-reset RLE + VoxelComposite pixels match fresh sprite 0-byte diff");
+
+		// Mid-pass StaticBufferClass::Reset() WITHOUT calling Flush_For_Voxel_Cache_Reset must auto-flush safely.
+		MemDSurface t_mid(W, H), t_mid_ref(W, H);
+		Init_Buffers(t_mid, zbuf, abuf, view_rect, 0, 0);
+		MTRenderQueue::Begin_Pass(&t_mid, view_rect);
+		TEST_CHECK(MTRenderQueue::Try_Enqueue_Rle_Blit(t_mid, view_rect, Rect(12, 64, 24, 24),
+			ent2->Data, src, src, *blitter, -10, ZGRAD_90DEG, NORMAL_LIGHT, 0, false, true, &drawer),
+			"Mid-pass pre-reset RLE enqueued");
+		buf.Reset();
+		std::memset(buf.Reserve(0), 0xCC, 8192);
+		buf.Reset();
+		make_sprite(sprite, 73);
+		StaticBufferClass::Entry * const ent3 = buf.Add(sprite, sprite.Get_Rect(), -12, -12);
+		TEST_CHECK(ent3 != nullptr && ent3->Data == data_addr_1, "Mid-pass reused exact same Data address after poison");
+		TEST_CHECK(MTRenderQueue::Try_Enqueue_Rle_Blit(t_mid, view_rect, Rect(52, 64, 24, 24),
+			ent3->Data, src, src, *blitter, -10, ZGRAD_90DEG, NORMAL_LIGHT, 0, false, true, &drawer),
+			"Mid-pass post-reset RLE enqueued");
+		MTRenderQueue::End_Pass();
+
+		Init_Buffers(t_mid_ref, zbuf, abuf, view_rect, 0, 0);
+		make_sprite(sprite, 190);
+		StaticBufferClass ref_buf(8192);
+		StaticBufferClass::Entry * const ref_e2 = ref_buf.Add(sprite, sprite.Get_Rect(), -12, -12);
+		make_sprite(sprite, 73);
+		StaticBufferClass::Entry * const ref_e3 = ref_buf.Add(sprite, sprite.Get_Rect(), -12, -12);
+		BSurface b2(ref_e2->Width, ref_e2->Height, 1, ref_e2->Data);
+		BSurface b3(ref_e3->Width, ref_e3->Height, 1, ref_e3->Data);
+		RLE_Blit(t_mid_ref, view_rect, Rect(12, 64, 24, 24), b2, src, src, *blitter, -10, ZGRAD_90DEG, NORMAL_LIGHT, 0);
+		RLE_Blit(t_mid_ref, view_rect, Rect(52, 64, 24, 24), b3, src, src, *blitter, -10, ZGRAD_90DEG, NORMAL_LIGHT, 0);
+		TEST_CHECK(t_mid.Pixels == t_mid_ref.Pixels, "Mid-pass unguarded Reset auto-flushed and matched 0-byte diff");
+
+		// Multipart 3,071 -> 3,072 rollover boundary regression test (verifies body pose is never invalidated by turret/barrel).
+		StaticBufferClass rollover_buf(1024 * 1024);
+		rollover_buf.Reset();
+		std::vector<StaticBufferClass::Entry *> many_entries;
+		many_entries.reserve(3074);
+		BSurface mini(8, 8, 1);
+		for (int m = 0; m < 3074; ++m) {
+			make_sprite(mini, static_cast<unsigned char>(1 + (m % 240)));
+			StaticBufferClass::Entry * const me = rollover_buf.Add(mini, mini.Get_Rect(), -4, -4);
+			TEST_CHECK(me != nullptr, "Added rollover sprite");
+			many_entries.push_back(me);
+		}
+		MemDSurface t_roll(W, H), t_roll_ref(W, H);
+		Init_Buffers(t_roll, zbuf, abuf, view_rect, 0, 0);
+		MTRenderQueue::Reset_Stats();
+		MTRenderQueue::Begin_Pass(&t_roll, view_rect);
+		Rect const mini_dirty(124, 124, 8, 8);
+		for (int m = 0; m < 3071; ++m) {
+			StaticBufferClass::Entry const * p1[1] = { many_entries[static_cast<std::size_t>(m)] };
+			TEST_CHECK(MTRenderQueue::Try_Enqueue_Voxel_Composite(t_roll, view_rect, Rect(8, 8, 8, 8),
+				mini_dirty, p1, 1, eight_bit_conv, drawer, *comp_blitter, -10, ZGRAD_90DEG, NORMAL_LIGHT, 0, false),
+				"Seeded persistent pose slot");
+		}
+		MTRenderQueue::End_Pass();
+		TEST_CHECK(MTRenderQueue::Stat_Pose_Cache_Decodes() == 3071, "Seeded exact 3,071 persistent poses");
+
+		// Start a new pass (empty command queue) and enqueue a 3-part composite with 3 brand-new poses crossing 3,072.
+		Init_Buffers(t_roll, zbuf, abuf, view_rect, 0, 0);
+		MTRenderQueue::Begin_Pass(&t_roll, view_rect);
+		TEST_CHECK(!MTRenderQueue::Try_Enqueue_Shape(t_roll, drawer, view_rect, Rect(4, 4, 8, 8),
+			Rect(0, 0, 8, 8), Rect(0, 0, 8, 8), many_entries[0]->Data, true, SHAPE_NORMAL,
+			nullptr, 0, ZGRAD_NONE, NORMAL_LIGHT, 0, nullptr, RECT_NONE, Point2D(0, 0)),
+			"Try_Enqueue_Shape rejects ZGRAD_NONE safely");
+		TEST_CHECK(!MTRenderQueue::Try_Enqueue_Bit_Blit(t_roll, view_rect, Rect(4, 4, 8, 8),
+			scratch8, scratch8.Get_Rect(), mini_dirty, *comp_blitter, 0, ZGRAD_NONE, NORMAL_LIGHT, 0, false),
+			"Try_Enqueue_Bit_Blit rejects ZGRAD_NONE safely");
+		StaticBufferClass::Entry const * boundary_parts[3] = {
+			many_entries[3071],
+			many_entries[3072],
+			many_entries[3073],
+		};
+		TEST_CHECK(MTRenderQueue::Try_Enqueue_Voxel_Composite(t_roll, view_rect, Rect(32, 32, 8, 8),
+			mini_dirty, boundary_parts, 3, eight_bit_conv, drawer, *comp_blitter, -12, ZGRAD_90DEG, NORMAL_LIGHT, 0, false),
+			"3-part VoxelComposite across 3,071->3,072 rollover enqueued");
+		MTRenderCheckpoint const cp = MTRenderQueue::Save_Checkpoint();
+		TEST_CHECK(MTRenderQueue::Try_Enqueue_Fill_Rect(t_roll, Rect(96, 96, 12, 12), 0xF800), "Checkpoint probe queued");
+		MTRenderQueue::Rollback_Checkpoint(cp);
+		MTRenderQueue::End_Pass();
+
+		Init_Buffers(t_roll_ref, zbuf, abuf, view_rect, 0, 0);
+		scratch8.Fill(0);
+		for (int p = 0; p < 3; ++p) {
+			BSurface bp(8, 8, 1, boundary_parts[p]->Data);
+			RLE_Blit(scratch8, scratch8.Get_Rect(), mini_dirty, bp, Rect(0, 0, 8, 8), Rect(0, 0, 8, 8),
+				*rle8, 0, ZGRAD_90DEG, NORMAL_LIGHT, 0);
+		}
+		Bit_Blit(t_roll_ref, view_rect, Rect(32, 32, 8, 8), scratch8, scratch8.Get_Rect(), mini_dirty,
+			*comp_blitter, -12, ZGRAD_90DEG, NORMAL_LIGHT, 0, 0);
+		TEST_CHECK(t_roll.Pixels == t_roll_ref.Pixels, "3,071->3,072 multipart rollover + checkpoint rollback 0-byte diff");
+
+		// PreparedGroundUnitDraw stale-epoch guard test (verifies commit aborts before touching reset/dangling pointers).
+		std::uint64_t const stale_prep_epoch = Current_Voxel_Buffer_Reset_Epoch();
+		rollover_buf.Reset();
+		PreparedGroundUnitDraw stale_prep{};
+		stale_prep.State = GroundUnitPrepState::ReadyVoxel;
+		stale_prep.PartCount = 2;
+		stale_prep.Parts[0] = reinterpret_cast<StaticBufferClass::Entry const *>(static_cast<std::uintptr_t>(0xDEADBEEFu));
+		stale_prep.ShadowEntry = reinterpret_cast<StaticBufferClass::Entry const *>(static_cast<std::uintptr_t>(0xFEEDFACEu));
+		Init_Buffers(t_roll, zbuf, abuf, view_rect, 0, 0);
+		MTRenderQueue::Begin_Pass(&t_roll, view_rect);
+		TEST_CHECK(!MT_Commit_Prepared_Ground_Unit(stale_prep, t_roll, view_rect, stale_prep_epoch),
+			"MT_Commit_Prepared_Ground_Unit rejects stale epoch before dereferencing prepared pointers");
+		MTRenderQueue::End_Pass();
+
+		DepthBuffer = nullptr;
+		AlphaBuffer = nullptr;
+	}
+	std::uint64_t const epoch_after_dtor = Current_Voxel_Buffer_Reset_Epoch();
+	TEST_CHECK(epoch_after_dtor > epoch_before + 1, "~StaticBufferClass also increments reset epoch");
+	std::printf("  PASS (cross-pass 0-decode hits verified; Reset & dtor epoch invalidation verified)\n");
+	return true;
+}
+
+bool Test_Index_Const_Lookup_And_Command_Size()
+{
+	std::printf("[EXT] RenderCommand <= 64B + IndexClass::Find_Sorted_Const concurrent thread safety...\n");
+	TEST_CHECK(MTRenderQueue::Command_Byte_Size() <= 64, "sizeof(RenderCommand) <= 64 bytes");
+
+	IndexClass<int, StaticBufferClass::Entry *> idx;
+	std::vector<StaticBufferClass::Entry> dummy_entries(512);
+	int const keys_order[] = { 105, -2147483600, 0, 42, 99999, -50, 7, 65537 };
+	for (int i = 0; i < 8; ++i) {
+		TEST_CHECK(idx.Add_Index(keys_order[i], &dummy_entries[static_cast<std::size_t>(i)]), "Added out-of-order key");
+	}
+	for (int i = 8; i < 512; ++i) {
+		int const k = (i % 2 == 0) ? (1000 + (512 - i) * 7) : static_cast<int>(0x80000000u | static_cast<unsigned>(i * 3));
+		TEST_CHECK(idx.Add_Index(k, &dummy_entries[static_cast<std::size_t>(i)]), "Added bulk key");
+	}
+	TEST_CHECK(!idx.Is_Sorted(), "Index initially unsorted");
+	idx.Ensure_Sorted();
+	TEST_CHECK(idx.Is_Sorted(), "Ensure_Sorted sorted index");
+
+	std::atomic<int> failures{0};
+	std::vector<std::thread> readers;
+	for (int t = 0; t < 8; ++t) {
+		readers.emplace_back([&, t]() {
+			for (int iter = 0; iter < 500; ++iter) {
+				int const slot = (iter * 13 + t * 37) % 512;
+				int const expected_key = (slot < 8)
+					? keys_order[slot]
+					: ((slot % 2 == 0)
+						? (1000 + (512 - slot) * 7)
+						: static_cast<int>(0x80000000u | static_cast<unsigned>(slot * 3)));
+				if (idx.Find_Sorted_Const(expected_key) != &dummy_entries[static_cast<std::size_t>(slot)]) {
+					failures.fetch_add(1, std::memory_order_relaxed);
+				}
+				if (idx.Find_Sorted_Const(expected_key + 1) != nullptr) {
+					failures.fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+		});
+	}
+	for (auto & th : readers) {
+		th.join();
+	}
+	TEST_CHECK(failures.load() == 0, "8 concurrent Find_Sorted_Const threads observed 0 mismatches");
+	std::printf("  PASS (sizeof(RenderCommand)=%zu B <= 64 B, 8-thread Find_Sorted_Const 0 mismatches)\n",
+		MTRenderQueue::Command_Byte_Size());
+	return true;
+}
+#endif
+
 } // namespace
 
 int main(void)
@@ -1465,6 +1992,12 @@ int main(void)
 	ok = ok && Test_House_Neutral_Pose(pal);
 	ok = ok && Test_Shape_Predator_Causality(conv);
 	ok = ok && Test_Batched_Draw_Objects_Primitives_And_Waves(conv);
+#ifdef RA2_MODERN_BUILD
+	ok = ok && Test_Voxel_Composite_Direct_Parity(pal);
+	ok = ok && Test_Sse2_Darken_Shadow_Edge_Cases(pal);
+	ok = ok && Test_Persistent_Pose_Cache_And_Epoch_Invalidation(pal);
+	ok = ok && Test_Index_Const_Lookup_And_Command_Size();
+#endif
 
 	MTRuntime::Shutdown();
 	if (!ok) {

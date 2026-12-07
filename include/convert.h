@@ -18,6 +18,9 @@ template<class T> class DynamicVectorClass;
 class ConvertClass
 {
 		friend class IsometricTileTypeClass;
+#ifdef RA2_MODERN_BUILD
+		friend class MTRenderQueue;
+#endif
 	public:
 		ConvertClass(PaletteClass const & artpalette, PaletteClass const & screenpalette, Surface const & typicalsurface, int intensity_levels = 1, bool quick_init = false);
 		ConvertClass(NoInitClass const &) {}
@@ -41,6 +44,13 @@ class ConvertClass
 				blitter == BlitTransLucent50AlphaZReadWarpPtr ||
 				blitter == BlitTransLucent25AlphaZReadWarpPtr));
 		}
+
+		bool Has_Blitters(void) const {return(PlainBlitter != NULL);}
+		bool Is_Normal_RLE_Blitter(RLEBlitter const * blitter) const {return(blitter != NULL && blitter == RLETransBlitter);}
+		bool Is_Trans_Xlat_Alpha_ZRead_16(Blitter const * blitter) const {return(BBP == 2 && blitter != NULL && blitter == BlitTransXlatAlphaZReadPtr);}
+		bool Is_RLE_Darken_ZRead_16(RLEBlitter const * blitter) const {return(BBP == 2 && blitter != NULL && blitter == RLEBlitTransDarkenZReadPtr);}
+		bool Is_RLE_Trans_Xlat_Alpha_ZRead_16(RLEBlitter const * blitter) const {return(BBP == 2 && blitter != NULL && blitter == RLEBlitTransXlatAlphaZReadPtr);}
+		bool Is_RLE_Trans_ZRemap_Xlat_Alpha_ZRead_16(RLEBlitter const * blitter) const {return(BBP == 2 && blitter != NULL && blitter == RLEBlitTransZRemapXlatAlphaZReadPtr);}
 #endif
 
 		int Bytes_Per_Pixel(void) const {return(BBP);}

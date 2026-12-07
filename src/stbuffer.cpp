@@ -9,6 +9,28 @@
 #include "surface.h"
 #include <cstring>
 #include "win.h"
+#ifdef RA2_MODERN_BUILD
+#include "mt_render.h"
+#include <atomic>
+
+namespace {
+std::atomic<std::uint64_t> g_VoxelBufferResetEpoch{1};
+}
+
+void Notify_Voxel_Buffer_Reset(void) noexcept
+{
+	g_VoxelBufferResetEpoch.fetch_add(1, std::memory_order_release);
+	try {
+		MTRenderQueue::Flush_For_Voxel_Cache_Reset();
+	} catch (...) {
+	}
+}
+
+std::uint64_t Current_Voxel_Buffer_Reset_Epoch(void) noexcept
+{
+	return g_VoxelBufferResetEpoch.load(std::memory_order_acquire);
+}
+#endif
 
 // SYNTHETIC: GAMEMD 0x006C8990 SYMBOL
 // _$E2
@@ -24,6 +46,9 @@ StaticBufferClass::StaticBufferClass(int size)
 // FUNCTION: GAMEMD 0x006C89D0
 StaticBufferClass::~StaticBufferClass(void)
 {
+#ifdef RA2_MODERN_BUILD
+	Notify_Voxel_Buffer_Reset();
+#endif
 	if (Buffer != NULL) {
 		delete [] Buffer;
 	}
