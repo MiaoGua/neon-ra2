@@ -52,6 +52,7 @@
 #include "drive.h"
 #include "infantry.h"
 #include "infatype.h"
+#include "overtype.h"
 #include "ship.h"
 #include "tactical.h"
 #include "terrain.h"
@@ -1010,13 +1011,15 @@ bool Test_Moving_Chain_Wave(std::vector<SyntheticPathUnit *> const & units, Cell
 	neighbor->PositionCoord = Coord(start + Cell(0, 1));
 	neighbor->CurrentMission = MISSION_MOVE;
 	neighbor->Assign_Destination(&Map[goal]);
-	enum ChainCase { DepthLimit, ClearTail, Cycle, IgnoreMover, StopFifth, RedirectFifth, NewNavCom };
-	for (auto kind : {DepthLimit, ClearTail, Cycle, IgnoreMover, StopFifth, RedirectFifth, NewNavCom}) {
+	enum ChainCase { DepthLimit, ClearTail, Cycle, IgnoreMover, SubCellMotion, CrossCellMotion, StopFifth, RedirectFifth, NewNavCom };
+	for (auto kind : {DepthLimit, ClearTail, Cycle, IgnoreMover, SubCellMotion, CrossCellMotion, StopFifth, RedirectFifth, NewNavCom}) {
 		TestPath serial(nullptr);
 		Random2Class serial_rng(1);
 		for (int workers : {1, 8}) {
 			mover->Path[0] = FACING_NONE;
-			for (auto * link : chain) {
+			for (size_t idx = 0; idx < chain.size(); ++idx) {
+				auto * link = chain[idx];
+				link->PositionCoord = Coord(front + Cell(0, static_cast<int>(idx)));
 				link->Path[0] = FACING_S;
 				link->NavCom = &Map[goal];
 			}
@@ -1102,6 +1105,14 @@ bool Test_Moving_Chain_Wave(std::vector<SyntheticPathUnit *> const & units, Cell
 				TEST_CHECK(replay_state.load() == 2, "Changing the ignored foot bypasses a replayed result in the same request");
 			}
 			TEST_CHECK(dispatched == (workers == 8), "Only the eight-worker wave precomputes the chain route");
+			if (kind == SubCellMotion) {
+				chain[2]->PositionCoord = chain[2]->PositionCoord + Coord(14, 0, 0);
+				chain[4]->PositionCoord = chain[4]->PositionCoord + Coord(-11, 9, 0);
+				chain[7]->PositionCoord = chain[7]->PositionCoord + Coord(0, -13, 0);
+			}
+			if (kind == CrossCellMotion) {
+				chain[4]->PositionCoord = chain[4]->PositionCoord + Coord(CELL_LEPTON_W, 0, 0);
+			}
 			if (kind == StopFifth) chain[4]->Path[0] = FACING_NONE;
 			if (kind == RedirectFifth) chain[4]->Path[0] = FACING_E;
 			if (kind == NewNavCom) chain[4]->NavCom = &Map[start];
@@ -1110,7 +1121,7 @@ bool Test_Moving_Chain_Wave(std::vector<SyntheticPathUnit *> const & units, Cell
 				serial = mover->CapturedPath;
 				serial_rng = Scen->RandomNumber;
 			} else {
-				bool const changed = kind >= StopFifth;
+				bool const changed = kind >= CrossCellMotion;
 				TEST_CHECK(MTPathfinder::Stat_Cache_Hit_Count() == (changed ? 0 : 1)
 					&& MTPathfinder::Stat_Invalidated_Count() == (changed ? 1 : 0), "A changed fifth link invalidates the pending route");
 				TEST_CHECK(serial == mover->CapturedPath && PathRNG::Same(serial_rng, Scen->RandomNumber),
@@ -1462,6 +1473,645 @@ bool Test_Hunt_Path_Wave(SyntheticPathUnit * leader, std::vector<Cell> const & c
 	Scen->RandomNumber = old_rng;
 	return true;
 }
+
+bool Test_Pruned_Cell_Tiered_Dependencies(std::vector<SyntheticPathUnit *> const & units, Cell origin, Cell leader_cell)
+{
+	HuntFixtureStorage storage;
+	auto * mover = storage.Make<UnitClass>();
+	mover->Class = units[8]->Class;
+	mover->House = units[8]->House;
+	mover->ID = 7180;
+	mover->AbstractFlags = 7;
+	mover->Strength = 400;
+	mover->IsActive = mover->IsInPlayfield = mover->IsDown = mover->IsOccupyingCell = true;
+	mover->Layer = LAYER_GROUND;
+	mover->CurrentMission = MISSION_MOVE;
+	mover->MissionQueue = MISSION_NONE;
+	mover->CurrentTube = mover->DeathCounter = mover->FiringSyncDelay = mover->Ammo = -1;
+	std::fill(std::begin(mover->Path), std::end(mover->Path), FACING_NONE);
+	auto * mover_drive = new DriveLocomotionClass;
+	mover_drive->Link_To_Object(mover);
+	mover->Locomotion = static_cast<ILocomotion *>(mover_drive);
+	mover->SetLinkCount(1);
+
+	auto * flank = units[9];
+	auto * leader = units.back();
+	Cell const start((origin.X + 3) / 4 * 4 + 1, (origin.Y + 3) / 4 * 4 + 1);
+	Cell const goal = start + Cell(10, 0);
+	mover->Position = Coord(start);
+	mover->LastPathingCell = start;
+	mover->PrimaryFacing.Set(DirType(FACING_E));
+	mover->PathDelay = 0;
+	mover->NavCom = &Map[goal];
+	mover->Locomotion->Move_To(Coord(goal));
+
+	AStarMTContext ctx;
+	MTPathDependencies deps;
+	ctx.Begin_Search(mover, &deps);
+	Search.Set_MT_Context(&ctx);
+	auto const baseline = Serial_Test_Path(mover, start, goal, AStarClass::AVOIDANCE_NONE);
+	Search.Set_MT_Context(nullptr);
+	TEST_CHECK(baseline.Found && !deps.PrunedCells.empty() && deps.WallOnlyOverlayData,
+		"Native UnitClass hierarchical corridor search records pruned flank cells and wall-gated OverlayData");
+
+	int pruned_index = -1;
+	for (auto const & p : deps.PrunedCells) {
+		bool const in_full = std::any_of(deps.Cells.begin(), deps.Cells.end(),
+			[&](MTCellDependency const & c) { return c.CellIndex == p.CellIndex; });
+		if (!in_full && Map.Array[p.CellIndex] != nullptr) {
+			pruned_index = p.CellIndex;
+			break;
+		}
+	}
+	TEST_CHECK(pruned_index >= 0, "At least one flank cell was pruned without full occupier recording");
+	CellClass & pruned_cell = *Map.Array[pruned_index];
+	CellClass & corridor_cell = *Map.Array[deps.Cells.front().CellIndex];
+
+	leader->PositionCoord = Coord(leader_cell);
+	leader->IsInPlayfield = true;
+	leader->CurrentMission = MISSION_MOVE;
+	leader->PathDelay = 0;
+	Logic.Clear();
+	Logic.Add(leader);
+	Logic.Add(mover);
+	MTRuntime::Configure(8, false, true);
+	MTRuntime::Set_Force_Parallel_For_Test(false);
+
+	auto precompute = [&]() {
+		mover->Path[0] = FACING_NONE;
+		mover->IsDown = true;
+		Map[start].OccupierPtr = mover;
+		Map[start].Flag.Occupy.Vehicle = true;
+		MTPathfinder::Reset_Stats();
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		FacingType moves[2000];
+		PathStruct * path = nullptr;
+		return MTPathfinder::Try_Wavefront_Path(leader, leader_cell, leader_cell + Cell(3, 0),
+			moves, 2000, 0, AStarClass::AVOIDANCE_NONE, path);
+	};
+	auto consume_native = [&](bool expect_hit) {
+		Map[start].OccupierPtr = nullptr;
+		Map[start].Flag.Occupy.Vehicle = false;
+		mover->IsDown = false;
+		bool const ok = Check_Path_Query(mover, goal, 0, AStarClass::AVOIDANCE_NONE, expect_hit, 2000, false);
+		mover->IsDown = true;
+		Map[start].OccupierPtr = mover;
+		Map[start].Flag.Occupy.Vehicle = true;
+		return ok;
+	};
+
+	// Flank tank moving onto a pruned cell and non-wall OverlayData changes preserve the cached corridor path.
+	TEST_CHECK(precompute(), "Wavefront precomputes corridor path");
+	flank->PositionCoord = Coord(pruned_cell.CellID);
+	flank->NavCom = &Map[goal];
+	flank->Path[0] = FACING_E;
+	pruned_cell.OccupierPtr = flank;
+	pruned_cell.Flag.Occupy.Vehicle = true;
+	auto const saved_overlay_data = corridor_cell.OverlayData;
+	corridor_cell.OverlayData = static_cast<unsigned char>(saved_overlay_data ^ 5u);
+	TEST_CHECK(consume_native(true),
+		"Flank tank movement in pruned subzone and non-wall OverlayData preserve cached path");
+	corridor_cell.OverlayData = saved_overlay_data;
+	pruned_cell.OccupierPtr = nullptr;
+	pruned_cell.Flag.Occupy.Vehicle = false;
+	MTPathfinder::End_Tick();
+
+	// Mutating Height, IsUnderBridge, AdjacentObjectCount, or SubzoneID on the pruned cell invalidates.
+	TEST_CHECK(precompute(), "Wavefront precomputes before pruned height change");
+	auto const saved_h = pruned_cell.Height;
+	pruned_cell.Height = static_cast<char>(saved_h + 2);
+	TEST_CHECK(consume_native(false), "Pruned cell height change invalidates cached path");
+	pruned_cell.Height = saved_h;
+	MTPathfinder::End_Tick();
+
+	TEST_CHECK(precompute(), "Wavefront precomputes before pruned bridge change");
+	pruned_cell.IsUnderBridge = true;
+	TEST_CHECK(consume_native(false), "Pruned cell bridge flag change invalidates cached path");
+	pruned_cell.IsUnderBridge = false;
+	MTPathfinder::End_Tick();
+
+	TEST_CHECK(precompute(), "Wavefront precomputes before pruned adjacent object change");
+	auto const saved_adj = pruned_cell.AdjacentObjectCount;
+	pruned_cell.AdjacentObjectCount = static_cast<unsigned short>(saved_adj + 1);
+	TEST_CHECK(consume_native(false), "Pruned cell AdjacentObjectCount change invalidates cached path");
+	pruned_cell.AdjacentObjectCount = saved_adj;
+	MTPathfinder::End_Tick();
+
+	TEST_CHECK(precompute(), "Wavefront precomputes before pruned subzone change");
+	short & pruned_subzone = Map.CellSubzones[Map.Get_Cell_Zone_Index(pruned_cell.CellID)].SubzoneID[SUBZONE_FINE];
+	short const saved_sz = pruned_subzone;
+	pruned_subzone = Map.CellSubzones[Map.Get_Cell_Zone_Index(start)].SubzoneID[SUBZONE_FINE];
+	TEST_CHECK(consume_native(false), "Pruned cell fine subzone change invalidates cached path");
+	pruned_subzone = saved_sz;
+	MTPathfinder::End_Tick();
+
+	Map[start].OccupierPtr = nullptr;
+	Map[start].Flag.Occupy.Vehicle = false;
+	Technos.Delete(mover);
+	mover->Locomotion = nullptr;
+	mover->RadioLinks.Clear();
+
+	// Derived UnitClass subclasses retain full OverlayData and neighborhood recording.
+	class SubclassOverlayNeighborUnit final : public SyntheticPathUnit {
+	public:
+		explicit SubclassOverlayNeighborUnit(NoInitClass const & x) : SyntheticPathUnit(x) {}
+		MoveType Can_Enter_Cell(CellClass const * cellptr, FacingType dir, int cell_height,
+			CellClass const * cellptr2, bool use_loco) const override
+		{
+			if ((cellptr->OverlayData & 4u) != 0 || cellptr->Adjacent_Cell(FACING_S).Flag.Occupy.Vehicle) {
+				return MOVE_NO;
+			}
+			return SyntheticPathUnit::Can_Enter_Cell(cellptr, dir, cell_height, cellptr2, use_loco);
+		}
+	};
+	alignas(SubclassOverlayNeighborUnit) unsigned char sub_bytes[sizeof(SubclassOverlayNeighborUnit)]{};
+	auto * sub_mover = ::new (sub_bytes) SubclassOverlayNeighborUnit(NoInitClass{});
+	sub_mover->ID = 7181;
+	sub_mover->AbstractFlags = 7;
+	sub_mover->Strength = 400;
+	sub_mover->IsActive = sub_mover->IsInPlayfield = sub_mover->IsDown = sub_mover->IsOccupyingCell = true;
+	sub_mover->Layer = LAYER_GROUND;
+	sub_mover->Class = units[8]->Class;
+	sub_mover->House = units[8]->House;
+	sub_mover->CurrentMission = MISSION_MOVE;
+	sub_mover->MissionQueue = MISSION_NONE;
+	sub_mover->CurrentTube = sub_mover->DeathCounter = sub_mover->FiringSyncDelay = sub_mover->Ammo = -1;
+	std::fill(std::begin(sub_mover->Path), std::end(sub_mover->Path), FACING_NONE);
+	auto * sub_drive = new DriveLocomotionClass;
+	sub_drive->Link_To_Object(sub_mover);
+	sub_mover->Locomotion = static_cast<ILocomotion *>(sub_drive);
+	sub_mover->SetLinkCount(1);
+	sub_mover->Position = Coord(start);
+	sub_mover->LastPathingCell = start;
+	sub_mover->PrimaryFacing.Set(DirType(FACING_E));
+	sub_mover->PathDelay = 0;
+	sub_mover->NavCom = &Map[goal];
+	sub_mover->Locomotion->Move_To(Coord(goal));
+	TEST_CHECK(Classify_MT_Native_Foot(sub_mover) == MTNativeFootKind::None,
+		"Derived UnitClass with stock DriveLocomotionClass is excluded from native tiered shortcuts");
+
+	Logic.Clear();
+	Logic.Add(leader);
+	Logic.Add(sub_mover);
+	auto precompute_sub = [&]() {
+		sub_mover->Path[0] = FACING_NONE;
+		sub_mover->Mark(MARK_DOWN);
+		MTPathfinder::Reset_Stats();
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		FacingType moves[2000];
+		PathStruct * path = nullptr;
+		return MTPathfinder::Try_Wavefront_Path(leader, leader_cell, leader_cell + Cell(3, 0),
+			moves, 2000, 0, AStarClass::AVOIDANCE_NONE, path);
+	};
+
+	CellClass & step_cell = Map[start + Cell(1, 0)];
+	auto const saved_step_ovd = step_cell.OverlayData;
+	TEST_CHECK(precompute_sub(), "Wavefront precomputes derived UnitClass route");
+	step_cell.OverlayData = static_cast<unsigned char>(saved_step_ovd ^ 4u);
+	TEST_CHECK(Check_Path_Query(sub_mover, goal, 0, AStarClass::AVOIDANCE_NONE, false),
+		"Derived UnitClass invalidates on non-wall OverlayData mutation");
+	step_cell.OverlayData = saved_step_ovd;
+	MTPathfinder::End_Tick();
+
+	TEST_CHECK(precompute_sub(), "Wavefront precomputes derived UnitClass route before neighbor change");
+	pruned_cell.OccupierPtr = flank;
+	pruned_cell.Flag.Occupy.Vehicle = true;
+	TEST_CHECK(Check_Path_Query(sub_mover, goal, 0, AStarClass::AVOIDANCE_NONE, false),
+		"Derived UnitClass invalidates on adjacent flank cell mutation");
+	pruned_cell.OccupierPtr = nullptr;
+	pruned_cell.Flag.Occupy.Vehicle = false;
+	MTPathfinder::End_Tick();
+
+	sub_mover->Mark(MARK_UP);
+	Technos.Delete(sub_mover);
+	sub_mover->Locomotion = nullptr;
+	sub_mover->RadioLinks.Clear();
+	sub_mover->CapturedPath.~TestPath();
+	flank->NavCom = nullptr;
+	flank->Path[0] = FACING_NONE;
+	Logic.Clear();
+	return true;
+}
+
+bool Test_Restore_Lifted_Leader_Wavefront(Cell origin)
+{
+	HuntFixtureStorage storage;
+	auto * type = storage.Make<UnitTypeClass>();
+	type->MaxStrength = 400;
+	type->Speed = SPEED_TRACK;
+	type->MZone = MZONE_NORMAL;
+	type->MovementRestrictedTo = LAND_NONE;
+	type->MaxSpeed = static_cast<MPHType>(24);
+	auto * house = storage.Make<HouseClass>();
+	house->Class = storage.Make<HouseTypeClass>();
+	house->HeapID = static_cast<HousesType>(0);
+	auto * enemy_house = storage.Make<HouseClass>();
+	enemy_house->Class = storage.Make<HouseTypeClass>();
+	enemy_house->HeapID = static_cast<HousesType>(1);
+
+	std::array<UnitClass *, 4> tanks{};
+	for (int i = 0; i < 4; ++i) {
+		auto * u = storage.Make<UnitClass>();
+		u->Class = type;
+		u->House = (i == 2) ? enemy_house : house;
+		u->ID = 7200 + i;
+		u->AbstractFlags = 7;
+		u->Strength = type->MaxStrength;
+		u->IsActive = u->IsInPlayfield = u->IsDown = u->IsOccupyingCell = true;
+		u->Layer = LAYER_GROUND;
+		u->CurrentMission = MISSION_MOVE;
+		u->MissionQueue = MISSION_NONE;
+		u->CurrentTube = u->DeathCounter = u->FiringSyncDelay = u->Ammo = -1;
+		std::fill(std::begin(u->Path), std::end(u->Path), FACING_NONE);
+		auto * drive = new DriveLocomotionClass;
+		drive->Link_To_Object(u);
+		u->Locomotion = static_cast<ILocomotion *>(drive);
+		u->SetLinkCount(1);
+		tanks[i] = u;
+	}
+
+	Cell const leader_pos = origin + Cell(4, 4);
+	Cell const f1_pos = leader_pos + Cell(0, 1);
+	Cell const f2_pos = leader_pos + Cell(-1, 0);
+	Cell const f3_pos = leader_pos + Cell(0, 3);
+	Cell const leader_goal = leader_pos + Cell(7, 0);
+	Cell const f1_goal = f1_pos + Cell(7, 0);
+	Cell const f2_goal = leader_pos + Cell(4, 0);
+
+	Cell const starts[4] = {leader_pos, f1_pos, f2_pos, f3_pos};
+	Cell const goals[4] = {leader_goal, f1_goal, f2_goal, leader_pos};
+	Logic.Clear();
+	for (int i = 0; i < 4; ++i) {
+		tanks[i]->Position = Coord(starts[i]);
+		tanks[i]->LastPathingCell = starts[i];
+		tanks[i]->PrimaryFacing.Set(DirType(FACING_E));
+		tanks[i]->PathDelay = 0;
+		tanks[i]->NavCom = &Map[goals[i]];
+		tanks[i]->Locomotion->Move_To(Coord(goals[i]));
+		Map[starts[i]].OccupierPtr = tanks[i];
+		Map[starts[i]].Flag.Occupy.Vehicle = true;
+		Logic.Add(tanks[i]);
+	}
+
+	MTRuntime::Configure(8, false, true);
+	MTRuntime::Set_Force_Parallel_For_Test(false);
+	MTPathfinder::Reset_Stats();
+	MTPathfinder::Precompute_Tick_Paths(Logic);
+
+	// Simulate Basic_Path lifting leader_unit before calling Find_Path.
+	Map[leader_pos].OccupierPtr = nullptr;
+	Map[leader_pos].Flag.Occupy.Vehicle = false;
+	tanks[0]->IsDown = false;
+	TestPath const expected_leader = Serial_Test_Path(tanks[0], leader_pos, leader_goal, AStarClass::AVOIDANCE_NONE);
+	FacingType moves[2000];
+	PathStruct * out_path = nullptr;
+	bool const direct_ok = MTPathfinder::Try_Find_Path(tanks[0], leader_pos, leader_goal,
+		moves, 2000, 0, AStarClass::AVOIDANCE_NONE, out_path);
+	TEST_CHECK(direct_ok && TestPath(out_path) == expected_leader,
+		"Lifted native UnitClass leader gets bit-exact direct path via Worker 0 IgnoreFoot");
+	TEST_CHECK(!tanks[0]->IsDown && Map[leader_pos].OccupierPtr == nullptr && !Map[leader_pos].Flag.Occupy.Vehicle,
+		"RestoreLiftedLeaderScope restores IsDown and Map[leader] cleanly on scope exit");
+
+	// Basic_Path puts leader back down before returning to Logic.AI().
+	tanks[0]->IsDown = true;
+	Map[leader_pos].OccupierPtr = tanks[0];
+	Map[leader_pos].Flag.Occupy.Vehicle = true;
+	TEST_CHECK(MTPathfinder::Stat_Precomputed_Count() == 3,
+		"Adjacent and crossing followers batch in parallel while dest==leader follower is deferred");
+
+	for (int i : {1, 2}) {
+		Map[starts[i]].OccupierPtr = nullptr;
+		Map[starts[i]].Flag.Occupy.Vehicle = false;
+		tanks[i]->IsDown = false;
+		TestPath const serial = Serial_Test_Path(tanks[i], starts[i], goals[i], AStarClass::AVOIDANCE_NONE);
+		PathStruct * cached = nullptr;
+		bool const hit = MTPathfinder::Try_Consume_Cached_Path(tanks[i], starts[i], goals[i],
+			moves, 2000, 0, AStarClass::AVOIDANCE_NONE, cached);
+		TEST_CHECK(hit && TestPath(cached) == serial,
+			"Follower near lifted leader consumes valid cached path matching post-MARK_DOWN world");
+		tanks[i]->IsDown = true;
+		Map[starts[i]].OccupierPtr = tanks[i];
+		Map[starts[i]].Flag.Occupy.Vehicle = true;
+	}
+
+	MTPathfinder::End_Tick();
+	TEST_CHECK(MTPathfinder::Stat_Cache_Hit_Count() == 2 && MTPathfinder::Stat_Invalidated_Count() == 0
+		&& MTPathfinder::Stat_Unused_Count() == 0, "Zero invalidations or unused predictions for restored-leader batch");
+
+	// Concurrent workers reaching a shared derived building never invoke virtual Class_Of() concurrently.
+	{
+		class ConcurrentGuardBuilding final : public BuildingClass {
+		public:
+			explicit ConcurrentGuardBuilding(NoInitClass const & init) : BuildingClass(init) {}
+			mutable std::atomic<int> ActiveReaders{0};
+			mutable std::atomic<bool> Raced{false};
+			mutable int TotalReads{0};
+			ObjectTypeClass const * Class_Of(void) const override
+			{
+				if (ActiveReaders.fetch_add(1, std::memory_order_acq_rel) != 0) {
+					Raced.store(true, std::memory_order_relaxed);
+				}
+				++TotalReads;
+				ActiveReaders.fetch_sub(1, std::memory_order_acq_rel);
+				return Class;
+			}
+		};
+		auto * btype = storage.Make<BuildingTypeClass>();
+		alignas(ConcurrentGuardBuilding) unsigned char b_bytes[sizeof(ConcurrentGuardBuilding)]{};
+		auto * derived_bldg = ::new (b_bytes) ConcurrentGuardBuilding(NoInitClass{});
+		Cell const b_cell = leader_pos + Cell(2, 0);
+		derived_bldg->ID = 7299;
+		derived_bldg->AbstractFlags = 3;
+		derived_bldg->House = enemy_house;
+		derived_bldg->Class = btype;
+		derived_bldg->IsActive = derived_bldg->IsDown = true;
+		derived_bldg->PositionCoord = Coord(b_cell);
+		derived_bldg->Next = nullptr;
+		Map[b_cell].OccupierPtr = derived_bldg;
+
+		for (int i = 0; i < 3; ++i) {
+			tanks[i]->Path[0] = FACING_NONE;
+			tanks[i]->PathDelay = 0;
+			tanks[i]->NavCom = &Map[goals[i]];
+			tanks[i]->Locomotion->Move_To(Coord(goals[i]));
+		}
+		MTPathfinder::Reset_Stats();
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		Map[leader_pos].OccupierPtr = nullptr;
+		Map[leader_pos].Flag.Occupy.Vehicle = false;
+		tanks[0]->IsDown = false;
+		PathStruct * b_out = nullptr;
+		MTPathfinder::Try_Find_Path(tanks[0], leader_pos, leader_goal, moves, 2000, 0, AStarClass::AVOIDANCE_NONE, b_out);
+		tanks[0]->IsDown = true;
+		Map[leader_pos].OccupierPtr = tanks[0];
+		Map[leader_pos].Flag.Occupy.Vehicle = true;
+		TEST_CHECK(!derived_bldg->Raced.load(), "Derived building Class_Of() is never called concurrently across workers");
+		MTPathfinder::End_Tick();
+		Map[b_cell].OccupierPtr = nullptr;
+	}
+
+	Logic.Clear();
+	for (int i = 0; i < 4; ++i) {
+		Map[starts[i]].OccupierPtr = nullptr;
+		Map[starts[i]].Flag.Occupy.Vehicle = false;
+		Technos.Delete(tanks[i]);
+		tanks[i]->Locomotion = nullptr;
+		tanks[i]->RadioLinks.Clear();
+	}
+	return true;
+}
+
+bool Test_Native_Unit_Fast_Path_And_Inline_Heap_Parity(
+	std::vector<SyntheticPathUnit *> const & units, std::vector<Cell> const & valid_cells, Cell origin)
+{
+	HuntFixtureStorage storage;
+	auto * house = units[1]->House;
+	auto * utype = units[1]->Class;
+
+	auto * fast_unit = storage.Make<UnitClass>();
+	fast_unit->Class = utype;
+	fast_unit->House = house;
+	fast_unit->ID = 7300;
+	fast_unit->AbstractFlags = 7;
+	fast_unit->Strength = 400;
+	fast_unit->IsActive = fast_unit->IsOccupyingCell = true;
+	fast_unit->IsInLimbo = false;
+	fast_unit->Layer = LAYER_GROUND;
+	fast_unit->CurrentMission = MISSION_MOVE;
+	fast_unit->MissionQueue = MISSION_NONE;
+	fast_unit->CurrentTube = fast_unit->DeathCounter = fast_unit->FiringSyncDelay = fast_unit->Ammo = -1;
+	std::fill(std::begin(fast_unit->Path), std::end(fast_unit->Path), FACING_NONE);
+	auto * drive = new DriveLocomotionClass;
+	drive->Link_To_Object(fast_unit);
+	fast_unit->Locomotion = static_cast<ILocomotion *>(drive);
+	fast_unit->SetLinkCount(1);
+
+	SyntheticPathUnit * oracle_unit = units[1];
+	TEST_CHECK(Classify_MT_Native_Foot(fast_unit) == MTNativeFootKind::NativeUnit
+		&& Classify_MT_Native_Foot(oracle_unit) == MTNativeFootKind::None,
+		"Native UnitClass takes fast path while SyntheticPathUnit exercises full virtual Can_Enter_Cell");
+
+	float const saved_water_cost = Ground[LAND_WATER].Cost[SPEED_TRACK];
+	float const saved_wall_cost = Ground[LAND_WALL].Cost[SPEED_TRACK];
+	Ground[LAND_WATER].Cost[SPEED_TRACK] = 0.0f;
+	Ground[LAND_WALL].Cost[SPEED_TRACK] = 0.0f;
+
+	auto * wall_type = storage.Make<OverlayTypeClass>();
+	wall_type->IsWall = true;
+	wall_type->IsCrushable = false;
+	wall_type->DamageLevels = 2;
+	int const saved_overlay_count = OverlayTypes.Count();
+	OverlayTypes.Add(wall_type);
+	OverlayType const wall_id = static_cast<OverlayType>(OverlayTypes.Count() - 1);
+
+	struct SavedCellState {
+		Cell Pos;
+		LandType Land;
+		char Height;
+		unsigned char Ramp;
+		OverlayType Overlay;
+		unsigned char OverlayData;
+		unsigned char Flags;
+		HousesType InfType;
+		bool UnderBridge;
+		bool BridgeTraversable;
+		ObjectClass * Occupier;
+	};
+	std::vector<SavedCellState> saved_cells;
+	auto save_and_get = [&](Cell c) -> CellClass & {
+		CellClass & cell = Map[c];
+		if (std::none_of(saved_cells.begin(), saved_cells.end(), [&](SavedCellState const & s) { return s.Pos == c; })) {
+			saved_cells.push_back({c, cell.Land, cell.Height, cell.Ramp, cell.Overlay, cell.OverlayData,
+				cell.Flag.Composite, cell.InfType, cell.IsUnderBridge != 0, cell.IsBridgeTraversable != 0, cell.OccupierPtr});
+		}
+		return cell;
+	};
+
+	for (int y = 0; y < 10; ++y) {
+		for (int x = 0; x < 14; ++x) {
+			save_and_get(origin + Cell(x, y));
+		}
+	}
+	// Plateau at x=4..6, y=1..4 with ramps only at y=2 and cliffs elsewhere.
+	for (int y = 1; y <= 4; ++y) {
+		for (int x = 4; x <= 6; ++x) {
+			CellClass & c = save_and_get(origin + Cell(x, y));
+			c.Height = 1;
+			c.Ramp = 0;
+		}
+	}
+	save_and_get(origin + Cell(3, 2)).Ramp = 1;
+	save_and_get(origin + Cell(4, 2)).Ramp = 1;
+	save_and_get(origin + Cell(6, 2)).Ramp = 1;
+	save_and_get(origin + Cell(7, 2)).Ramp = 1;
+	save_and_get(origin + Cell(5, 1)).Height = 2;
+
+	// Water channel at x=8, y=0..9 with a traversable bridge at y=5 and wall at y=8.
+	for (int y = 0; y <= 9; ++y) {
+		save_and_get(origin + Cell(8, y)).Land = LAND_WATER;
+	}
+	{
+		CellClass & b = save_and_get(origin + Cell(8, 5));
+		b.IsUnderBridge = true;
+		b.IsBridgeTraversable = true;
+		b.Height = static_cast<char>(b.Height - BRIDGE_CELL_HEIGHT);
+	}
+	{
+		CellClass & w = save_and_get(origin + Cell(8, 8));
+		w.Overlay = wall_id;
+		w.Land = LAND_WALL;
+	}
+
+	{
+		CellClass & inf_c = save_and_get(origin + Cell(2, 5));
+		inf_c.Flag.Composite |= 0x04u;
+		inf_c.InfType = house->HeapID;
+	}
+	save_and_get(origin + Cell(3, 5)).Flag.Occupy.Vehicle = true;
+
+	SyntheticPathUnit * stationary_ally = units[2];
+	stationary_ally->PositionCoord = Coord(origin + Cell(5, 6));
+	stationary_ally->NavCom = nullptr;
+	stationary_ally->Speed = 0.0;
+	stationary_ally->Path[0] = FACING_NONE;
+	save_and_get(origin + Cell(5, 6)).OccupierPtr = stationary_ally;
+	save_and_get(origin + Cell(5, 6)).Flag.Occupy.Vehicle = true;
+
+	SyntheticPathUnit * moving_ally = units[3];
+	moving_ally->PositionCoord = Coord(origin + Cell(6, 6));
+	moving_ally->NavCom = &Map[origin + Cell(12, 6)];
+	moving_ally->Speed = 0.5;
+	moving_ally->Path[0] = FACING_E;
+	moving_ally->Path[1] = FACING_E;
+	moving_ally->Path[2] = FACING_NONE;
+	moving_ally->LastPathingCell = origin + Cell(6, 6);
+	save_and_get(origin + Cell(6, 6)).OccupierPtr = moving_ally;
+	save_and_get(origin + Cell(6, 6)).Flag.Occupy.Vehicle = true;
+
+	Cell edge_inside = origin + Cell(1, 1);
+	for (Cell const & c : valid_cells) {
+		if (!Map.In_Local_Radar(c + Cell(0, -1), true) && Map.In_Local_Radar(c + Cell(0, 3), true)) {
+			edge_inside = c + Cell(0, 1);
+			CellClass & ec = save_and_get(c);
+			ec.Height = 1;
+			ec.Ramp = 1;
+			break;
+		}
+	}
+
+	{
+		save_and_get(origin + Cell(1, 8));
+		save_and_get(origin + Cell(11, 8));
+		TubeClass tunnel_in(origin + Cell(1, 8), FACING_E);
+		tunnel_in.Exit = origin + Cell(11, 8);
+		TubeClass tunnel_out(origin + Cell(11, 8), FACING_W);
+		tunnel_out.Exit = origin + Cell(1, 8);
+
+		Map.Zone_Reset();
+		for (int sz = SUBZONE_COUNT - 1; sz >= 0; --sz) {
+			Map.SubzoneTracking[sz].Clear();
+			Map.Reset_Subzone(sz);
+		}
+		Search.Reset();
+
+		struct QuerySpec {
+			Cell From;
+			Cell To;
+			AStarClass::ObstacleAvoidanceType Avoidance;
+			bool Playfield;
+		};
+		QuerySpec const queries[] = {
+			{origin + Cell(1, 2), origin + Cell(12, 5), AStarClass::AVOIDANCE_NONE, true},
+			{origin + Cell(1, 2), origin + Cell(12, 5), AStarClass::AVOIDANCE_NONE, false},
+			{origin + Cell(1, 1), origin + Cell(7, 4), AStarClass::AVOIDANCE_NONE, true},
+			{origin + Cell(1, 5), origin + Cell(12, 6), AStarClass::AVOIDANCE_SOFT, true},
+			{origin + Cell(5, 5), origin + Cell(12, 6), AStarClass::AVOIDANCE_HARD, true},
+			{origin + Cell(0, 8), origin + Cell(13, 8), AStarClass::AVOIDANCE_NONE, false},
+			{origin + Cell(0, 8), origin + Cell(13, 8), AStarClass::AVOIDANCE_NONE, true},
+			{origin + Cell(2, 9), origin + Cell(12, 5), AStarClass::AVOIDANCE_NONE, true},
+			{edge_inside, origin + Cell(10, 5), AStarClass::AVOIDANCE_NONE, true},
+		};
+
+		bool exercised_tunnel = false;
+		for (auto const & q : queries) {
+			for (FootClass * f : {static_cast<FootClass *>(fast_unit), static_cast<FootClass *>(oracle_unit)}) {
+				f->PositionCoord = Coord(q.From);
+				f->LastPathingCell = q.From;
+				f->IsInPlayfield = q.Playfield;
+				f->PrimaryFacing.Set(DirType(FACING_E));
+			}
+			TestPath const fast_path = Serial_Test_Path(fast_unit, q.From, q.To, q.Avoidance);
+			TestPath const oracle_path = Serial_Test_Path(oracle_unit, q.From, q.To, q.Avoidance);
+			TEST_CHECK(fast_path == oracle_path,
+				"Native UnitClass fast path + inline heap matches full virtual Can_Enter_Cell bit-for-bit");
+			if (std::find(fast_path.Moves.begin(), fast_path.Moves.end(), FACING_COUNT) != fast_path.Moves.end()) {
+				exercised_tunnel = true;
+			}
+		}
+		TEST_CHECK(exercised_tunnel, "Bidirectional tunnel fixture exercises FACING_COUNT in fast-path and oracle routes");
+
+		for (int workers : {1, 4, 8}) {
+			MTRuntime::Configure(workers, false, true);
+			std::vector<MTPathfinder::RawBatchRequest> fast_batch(ARRAY_SIZE(queries));
+			std::vector<MTPathfinder::RawBatchRequest> oracle_batch(ARRAY_SIZE(queries));
+			fast_unit->IsInPlayfield = true;
+			oracle_unit->IsInPlayfield = true;
+			fast_unit->PositionCoord = Coord(queries[0].From);
+			oracle_unit->PositionCoord = Coord(queries[0].From);
+			for (std::size_t i = 0; i < ARRAY_SIZE(queries); ++i) {
+				fast_batch[i].From = oracle_batch[i].From = queries[i].From;
+				fast_batch[i].To = oracle_batch[i].To = queries[i].To;
+				fast_batch[i].Foot = fast_unit;
+				oracle_batch[i].Foot = oracle_unit;
+				fast_batch[i].MZone = oracle_batch[i].MZone = MZONE_NORMAL;
+				fast_batch[i].Avoidance = oracle_batch[i].Avoidance = queries[i].Avoidance;
+			}
+			TEST_CHECK(MTPathfinder::Execute_Parallel_Batch_For_Test(fast_batch)
+				&& MTPathfinder::Execute_Parallel_Batch_For_Test(oracle_batch),
+				"Parallel batch runs on both native fast-path unit and virtual oracle");
+			for (std::size_t i = 0; i < ARRAY_SIZE(queries); ++i) {
+				TEST_CHECK(fast_batch[i].Found == oracle_batch[i].Found
+					&& TestPath(fast_batch[i].Found ? &fast_batch[i].ResultPath : nullptr)
+						== TestPath(oracle_batch[i].Found ? &oracle_batch[i].ResultPath : nullptr),
+					"Parallel worker batch fast path matches virtual oracle across 1/4/8 workers");
+			}
+		}
+	}
+
+	for (auto const & s : saved_cells) {
+		CellClass & cell = Map[s.Pos];
+		cell.Land = s.Land;
+		cell.Height = s.Height;
+		cell.Ramp = s.Ramp;
+		cell.Overlay = s.Overlay;
+		cell.OverlayData = s.OverlayData;
+		cell.Flag.Composite = s.Flags;
+		cell.InfType = s.InfType;
+		cell.IsUnderBridge = s.UnderBridge;
+		cell.IsBridgeTraversable = s.BridgeTraversable;
+		cell.OccupierPtr = s.Occupier;
+	}
+	while (OverlayTypes.Count() > saved_overlay_count) {
+		OverlayTypes.Delete_Index(OverlayTypes.Count() - 1);
+	}
+	Ground[LAND_WATER].Cost[SPEED_TRACK] = saved_water_cost;
+	Ground[LAND_WALL].Cost[SPEED_TRACK] = saved_wall_cost;
+	stationary_ally->NavCom = nullptr;
+	moving_ally->NavCom = nullptr;
+	moving_ally->Speed = 0.0;
+	moving_ally->Path[0] = FACING_NONE;
+	Technos.Delete(fast_unit);
+	fast_unit->Locomotion = nullptr;
+	fast_unit->RadioLinks.Clear();
+
+	Map.Zone_Reset();
+	for (int sz = SUBZONE_COUNT - 1; sz >= 0; --sz) {
+		Map.SubzoneTracking[sz].Clear();
+		Map.Reset_Subzone(sz);
+	}
+	Search.Reset();
+	return true;
+}
 #endif
 
 // Verifies 1 vs 4 vs 8 thread A* bit-exactness, overlay isolation, and dependency invalidation.
@@ -1773,6 +2423,9 @@ bool Test_Multithreaded_Pathfinding_Determinism(void)
 	Cell const late_cell = clear_lane(16);
 	TEST_CHECK(anchor_cell != CELL_NONE && late_cell != CELL_NONE, "Separate clear lanes exist for the demands");
 	TEST_CHECK(Test_Moving_Chain_Wave(units, origin, anchor_cell), "Moving-chain outcome, mutation and wave parity");
+	TEST_CHECK(Test_Pruned_Cell_Tiered_Dependencies(units, origin, anchor_cell), "Pruned-cell flank isolation and corridor invalidation");
+	TEST_CHECK(Test_Restore_Lifted_Leader_Wavefront(origin), "RestoreLiftedLeaderScope nearby follower batch hits");
+	TEST_CHECK(Test_Native_Unit_Fast_Path_And_Inline_Heap_Parity(units, valid_cells, origin), "Native UnitClass empty-cell fast path and inline heap parity");
 	Cell const anchor_goal = anchor_cell + Cell(4, 0);
 	anchor->PositionCoord = Coord(anchor_cell);
 	anchor->IsInPlayfield = true;

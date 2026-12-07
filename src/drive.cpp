@@ -2433,7 +2433,7 @@ DriveLocomotionClass::TurnTrackType const DriveLocomotionClass::TrackControl[72]
 };
 
 #ifdef RA2_MODERN_BUILD
-static bool Finishes_Drive_Track(FootClass * foot, int track)
+static bool Finishes_Drive_Track(FootClass * foot, int track, Coord const & destination, Coord const & head_to)
 {
 	if (track < 0 || track >= FACING_COUNT * FACING_COUNT || foot->PrimaryFacing.Is_Rotating()
 		|| foot->RTTI != RTTI_UNIT || static_cast<UnitClass *>(foot)->IsDumping) return false;
@@ -2452,13 +2452,64 @@ static bool Finishes_Drive_Track(FootClass * foot, int track)
 	int const needed = remaining * quantum - foot->Locomotion->Get_Speed_Accum();
 	int speed = foot->Current_Speed();
 	if (foot->TClass->IsAccelerates && !static_cast<UnitClass *>(foot)->Class->Passive) {
-		// The next speed can fall by one deceleration step before While_Moving advances the track.
-		if (foot->Speed <= 0 || foot->IsCrushing || foot->TClass->AccelerationFactor < 0) return false;
-		double const lower = foot->Speed - foot->Get_Max_Speed() * MAX(0.0, foot->TClass->DeaccelerationFactor);
-		if (lower <= 0) return false;
-		speed = static_cast<int>(speed * (lower / foot->Speed));
+		if (Rule == nullptr || foot->Speed <= 0 || foot->IsCrushing || foot->IsSinking || foot->TClass->AccelerationFactor < 0) return false;
+		TechnoTypeClass const * const tclass = foot->TClass;
+		int const maxspeed = foot->Get_Max_Speed();
+		if (maxspeed <= 0) return false;
+		Cell const dest_cell = destination.As_Cell();
+		Cell const head_cell = head_to.As_Cell();
+		Cell const cur_cell = foot->Get_Cell();
+		if (dest_cell.X < 0 || dest_cell.X >= MAP_CELL_W || dest_cell.Y < 0 || dest_cell.Y >= MAP_CELL_H
+			|| head_cell.X < 0 || head_cell.X >= MAP_CELL_W || head_cell.Y < 0 || head_cell.Y >= MAP_CELL_H
+			|| cur_cell.X < 0 || cur_cell.X >= MAP_CELL_W || cur_cell.Y < 0 || cur_cell.Y >= MAP_CELL_H) return false;
+		CellClass const * const dest_ptr = Map.Array[dest_cell.X + dest_cell.Y * MAP_CELL_W];
+		CellClass const * const head_ptr = Map.Array[head_cell.X + head_cell.Y * MAP_CELL_W];
+		CellClass const * const cur_ptr = Map.Array[cur_cell.X + cur_cell.Y * MAP_CELL_W];
+		if (dest_ptr == nullptr || head_ptr == nullptr || cur_ptr == nullptr) return false;
+
+		Coord dest_coord = destination;
+		dest_coord.Z = Map.Get_Height_GL(dest_coord) + (dest_ptr->IsUnderBridge ? BRIDGE_LEPTON_HEIGHT : 0);
+		int const distance = (foot->PositionCoord - dest_coord).Length();
+		double next_speed = foot->Speed;
+		if (distance < tclass->SlowdownDistance) {
+			next_speed = MAX(_deaccel, next_speed - maxspeed * MAX(0.0, tclass->DeaccelerationFactor));
+		} else {
+			double target_speed = Ground[head_ptr->IsUnderBridge ? LAND_ROAD : head_ptr->Land_Type()].Cost[tclass->Speed];
+			if (target_speed > 1.0) target_speed = 1.0;
+			if (head_ptr->Ramp != 0 || cur_ptr->Ramp != 0 || head_ptr->Height != cur_ptr->Height) {
+				double const slope_min = (tclass->Speed == SPEED_TRACK)
+					? MIN(Rule->TrackedUphill, Rule->TrackedDownhill)
+					: MIN(Rule->WheeledUphill, Rule->WheeledDownhill);
+				if (slope_min > 0.0 && slope_min < 1.0) target_speed *= slope_min;
+			}
+			if (target_speed == 0.0) target_speed = 0.5;
+			if (Rule->ConditionYellow > 0.0 && tclass->MaxStrength > 0 && foot->Get_Health_Ratio() <= Rule->ConditionYellow) {
+				target_speed *= 0.75;
+			}
+			if (next_speed < target_speed) {
+				next_speed = MIN(target_speed, next_speed + tclass->AccelerationFactor);
+			} else if (next_speed > target_speed) {
+				next_speed = MAX(target_speed, next_speed - maxspeed * MAX(0.0, tclass->DeaccelerationFactor));
+			}
+		}
+		if (next_speed <= 0.0) return false;
+		speed = static_cast<int>(speed * (next_speed / foot->Speed));
 	}
 	return remaining > 0 && speed > needed;
+}
+
+void MT_Drive_Capture_Foot_State(FootClass const * foot, bool & out_moving, bool & out_will_jump)
+{
+	ILocomotion * const raw = foot->Locomotion.GetInterfacePtr();
+	if (raw == nullptr) {
+		out_moving = false;
+		out_will_jump = false;
+		return;
+	}
+	auto * const drive = static_cast<DriveLocomotionClass *>(raw);
+	out_moving = drive->DriveLocomotionClass::Is_Moving() != 0;
+	out_will_jump = drive->DriveLocomotionClass::Get_Track_Number() >= 0
+		&& drive->DriveLocomotionClass::Will_Jump_Tracks() != 0;
 }
 
 bool MT_Drive_Reaches_Start_Of_Move(FootClass * foot)
@@ -2479,8 +2530,8 @@ bool MT_Drive_Reaches_Start_Of_Move(FootClass * foot)
 			return false;
 		}
 	} else {
-		if (!Finishes_Drive_Track(foot, track)) return false;
 		origin = Coord(drive->Head_To_Coord());
+		if (!Finishes_Drive_Track(foot, track, destination, origin)) return false;
 		if (!foot->NavCom || origin.As_Cell() == foot->NavCom->Destination_Coord(foot).As_Cell()) {
 			return false;
 		}

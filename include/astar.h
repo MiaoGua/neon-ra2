@@ -19,6 +19,7 @@ class CellClass;
 class FootClass;
 class TechnoClass;
 #ifdef RA2_MODERN_BUILD
+#include <cstdint>
 class ObjectClass;
 struct AStarMTContext;
 #endif
@@ -188,11 +189,47 @@ class AStarClass
 		int HierSubzonePathCount[SUBZONE_COUNT];
 
 #ifdef RA2_MODERN_BUILD
-		RegularOpenNode * Take_Next_Open_Node(RegularOpenNode * candidate);
+		struct alignas(32) ModernRegularNode {
+			CellClass ** CellSlot;
+			int ParentIndex;
+			int CellHeight;
+			int PathLength;
+			float MovementCost;
+			float Score;
+		};
+
+		struct ModernRegularNodePool {
+			ModernRegularNode Nodes[65536];
+			int ActiveCount;
+			ModernRegularNodePool(void) : ActiveCount(0) {}
+		};
+
+		struct ModernHeapEntry {
+			float Score;
+			std::uint32_t Index;
+		};
+
+		struct ModernHierState {
+			int Opened;
+			float Cost;
+		};
+
+		static void Insert_Modern_Heap(ModernHeapEntry * heap, int & active_count, int max_size, float score, std::uint32_t node_index);
+		static void Sift_Down_Modern_Heap(ModernHeapEntry * heap, int size, ModernHeapEntry candidate);
+		int Create_Modern_Node(int parent_index, CellClass ** cell, Cell const & to, float movement_cost);
+		int Take_Next_Regular_Node(int candidate_index);
+		int Extract_Min_Hier_Node(void);
+		PathStruct * Build_Final_Modern_Path(int final_index, FacingType * moves);
 		bool Is_Cell_Predicted_Path(CellClass const * cell) const;
 		ObjectClass * First_Cell_Occupier(CellClass const * cell, bool bridge) const;
 		ObjectClass * Next_Cell_Occupier(ObjectClass const * object) const;
 
+		ModernRegularNodePool * ModernRegularNodes;
+		ModernHeapEntry * ModernRegularHeap;
+		ModernHeapEntry * ModernHierHeap;
+		ModernHierState * ModernHierStates[SUBZONE_COUNT];
+		int ModernRegularHeapCount;
+		int ModernHierHeapCount;
 		AStarMTContext * MTContext;
 		int OutMovesCap;
 		PathStruct OutPath;

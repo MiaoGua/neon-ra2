@@ -25,6 +25,8 @@
 #include "tube.hh"
 #ifdef RA2_MODERN_BUILD
 #include "mt_pathfind.h"
+#include <array>
+#include <bit>
 #include <cstring>
 #endif
 #define	END			FACING_NONE
@@ -99,38 +101,201 @@ static Cell Follow_Path2(Cell const & cell, int count, FacingType const * path)
 
 
 #ifdef RA2_MODERN_BUILD
-AStarClass::RegularOpenNode * AStarClass::Take_Next_Open_Node(RegularOpenNode * candidate)
-{
-	int & count = RegularQueue->ActiveCount;
-	if (count == 0) return candidate;
-	RegularOpenNode ** heap = RegularQueue->Heap;
-	RegularOpenNode * root = heap[1];
-	if (candidate != nullptr) {
-		if (candidate->Score < root->Score) return candidate;
-	} else {
-		candidate = heap[count--];
-		if (count == 0) return root;
-	}
+extern "C" int const * __cdecl RA2_FastMath_Sqrt_Table(void);
 
-	// A strictly cheaper child displaces the incumbent. Equal children retain their original left-first ordering.
-	int const size = count;
-	float const threshold = candidate->Score;
-	int index = 1;
-	for (int child = 2; child <= size; child = index * 2) {
-		auto * winner = heap[child];
-		float const left_score = winner->Score;
-		auto * right = child < size ? heap[child + 1] : nullptr;
-		if (right && right->Score < threshold && !(left_score <= right->Score)) {
-			winner = right;
-			++child;
-		} else if (!(left_score < threshold)) {
+namespace {
+
+inline float Inline_Fast_Sqrt_From_Float(float f, int const * tab)
+{
+	if (f == 0.0f) {
+		return 0.0f;
+	}
+	std::uint32_t bits = std::bit_cast<std::uint32_t>(f);
+	short expo = static_cast<short>((bits >> 23) - 127);
+	bits &= 0x007FFFFFu;
+	if (expo & 1) {
+		bits |= 0x00800000u;
+	}
+	expo >>= 1;
+	bits = static_cast<std::uint32_t>(tab[bits >> 10])
+		+ (static_cast<std::uint32_t>(static_cast<int>(expo) + 127) << 23);
+	return std::bit_cast<float>(bits);
+}
+
+inline float Inline_Fast_Sqrt_Int(int d2)
+{
+	static int const * const sqrt_table = RA2_FastMath_Sqrt_Table();
+	static std::array<float, 4096> const small_table = [] {
+		int const * const tab = RA2_FastMath_Sqrt_Table();
+		std::array<float, 4096> out{};
+		for (int i = 1; i < 4096; ++i) {
+			out[static_cast<std::size_t>(i)] = Inline_Fast_Sqrt_From_Float(static_cast<float>(i), tab);
+		}
+		return out;
+	}();
+	if (static_cast<unsigned int>(d2) < 4096u) {
+		return small_table[static_cast<std::size_t>(d2)];
+	}
+	return Inline_Fast_Sqrt_From_Float(static_cast<float>(static_cast<double>(d2)), sqrt_table);
+}
+
+} // namespace
+
+FacingType Facing_Between(Cell const & cell1, Cell const & cell2);
+
+void AStarClass::Insert_Modern_Heap(
+	ModernHeapEntry * heap, int & active_count, int max_size, float score, std::uint32_t node_index)
+{
+	unsigned int index = static_cast<unsigned int>(active_count) + 1u;
+	if (index >= static_cast<unsigned int>(max_size)) {
+		return;
+	}
+	while (index > 1u) {
+		unsigned int const parent = index >> 1;
+		if (heap[parent].Score <= score) {
 			break;
 		}
-		heap[index] = winner;
+		heap[index] = heap[parent];
+		index = parent;
+	}
+	heap[index] = {score, node_index};
+	++active_count;
+}
+
+// A strictly cheaper child displaces the incumbent; equal children preserve left-first ordering.
+void AStarClass::Sift_Down_Modern_Heap(
+	ModernHeapEntry * heap, int size, ModernHeapEntry candidate)
+{
+	float const threshold = candidate.Score;
+	int index = 1;
+	for (int child = 2; child <= size; child = index * 2) {
+		auto const left = heap[child];
+		float const left_score = left.Score;
+		if (child < size) {
+			auto const right = heap[child + 1];
+			if (right.Score < threshold && !(left_score <= right.Score)) {
+				heap[index] = right;
+				index = child + 1;
+				continue;
+			}
+		}
+		if (!(left_score < threshold)) {
+			break;
+		}
+		heap[index] = left;
 		index = child;
 	}
 	heap[index] = candidate;
-	return root;
+}
+
+int AStarClass::Take_Next_Regular_Node(int candidate_index)
+{
+	int & count = ModernRegularHeapCount;
+	if (count == 0) return candidate_index;
+	ModernHeapEntry * const heap = ModernRegularHeap;
+	ModernHeapEntry const root = heap[1];
+	ModernHeapEntry candidate;
+	if (candidate_index >= 0) {
+		float const score = ModernRegularNodes->Nodes[candidate_index].Score;
+		if (score < root.Score) return candidate_index;
+		candidate = {score, static_cast<std::uint32_t>(candidate_index)};
+	} else {
+		candidate = heap[count--];
+		if (count == 0) return static_cast<int>(root.Index);
+	}
+	Sift_Down_Modern_Heap(heap, count, candidate);
+	return static_cast<int>(root.Index);
+}
+
+int AStarClass::Extract_Min_Hier_Node(void)
+{
+	int & count = ModernHierHeapCount;
+	if (count == 0) return -1;
+	ModernHeapEntry * const heap = ModernHierHeap;
+	ModernHeapEntry const root = heap[1];
+	ModernHeapEntry const candidate = heap[count--];
+	if (count > 0) {
+		Sift_Down_Modern_Heap(heap, count, candidate);
+	}
+	return static_cast<int>(root.Index);
+}
+
+int AStarClass::Create_Modern_Node(int parent_index, CellClass ** cell, Cell const & to, float movement_cost)
+{
+	int const node_index = ModernRegularNodes->ActiveCount++;
+	ModernRegularNode & node = ModernRegularNodes->Nodes[node_index];
+	node.CellSlot = cell;
+	node.ParentIndex = parent_index;
+
+	CellClass * const current_cell = *cell;
+	if (parent_index >= 0) {
+		ModernRegularNode const & parent = ModernRegularNodes->Nodes[parent_index];
+		CellClass const * const parent_cell = *parent.CellSlot;
+		int height = current_cell->Height;
+		if (current_cell->IsUnderBridge) {
+			if (parent_cell->IsUnderBridge && (parent.CellHeight == parent_cell->Height + BRIDGE_CELL_HEIGHT)) {
+				height += BRIDGE_CELL_HEIGHT;
+			} else if (!parent_cell->IsUnderBridge && abs((current_cell->Height - parent.CellHeight) + BRIDGE_CELL_HEIGHT - 1) <= 1) {
+				height += BRIDGE_CELL_HEIGHT;
+			}
+		}
+		node.CellHeight = height;
+		node.PathLength = parent.PathLength + 1;
+		node.MovementCost = movement_cost + parent.MovementCost;
+	} else {
+		node.CellHeight = CurrentCellHeight;
+		node.PathLength = 1;
+		node.MovementCost = 0.0f;
+	}
+
+	Cell const & cell_id = current_cell->CellID;
+	int const dx = abs(cell_id.X - to.X);
+	int const dy = abs(cell_id.Y - to.Y);
+	float const h = Inline_Fast_Sqrt_Int(dx * dx + dy * dy);
+	node.Score = static_cast<float>(static_cast<double>(node.MovementCost) + static_cast<double>(h));
+	return node_index;
+}
+
+PathStruct * AStarClass::Build_Final_Modern_Path(int final_index, FacingType * moves)
+{
+	ModernRegularNode const * const pool = ModernRegularNodes->Nodes;
+	ModernRegularNode const & final_node = pool[final_index];
+	PathStruct & path = OutPath;
+
+	path.Cost = int(final_node.Score);
+	path.Length = final_node.PathLength;
+	path.Overlap = 0;
+	path.LastOverlap.X = 0;
+	path.LastOverlap.Y = 0;
+	path.Command = moves;
+	path.Height = OutCellHeights;
+
+	int current_idx = final_index;
+	int parent_idx = final_node.ParentIndex;
+
+	for (int i = (final_node.PathLength - 2); i >= 0; i--) {
+		if (parent_idx >= 0) {
+			ModernRegularNode const & current = pool[current_idx];
+			ModernRegularNode const & parent = pool[parent_idx];
+			if (i < (int)ARRAY_SIZE(OutCellHeights)) {
+				OutCellHeights[i] = parent.CellHeight;
+			}
+			moves[i] = Facing_Between((*current.CellSlot)->CellID, (*parent.CellSlot)->CellID);
+		}
+		current_idx = parent_idx;
+		parent_idx = current_idx >= 0 ? pool[current_idx].ParentIndex : -1;
+	}
+
+	if (final_node.PathLength > 0 && final_node.PathLength - 1 < (int)ARRAY_SIZE(OutCellHeights)) {
+		OutCellHeights[final_node.PathLength - 1] = 0;
+	}
+	moves[final_node.PathLength - 1] = FACING_NONE;
+	path.Start = (*pool[current_idx].CellSlot)->CellID;
+
+	if (path.Cost == 0) {
+		path.Cost = 1;
+	}
+	return(&path);
 }
 
 bool AStarClass::Is_Cell_Predicted_Path(CellClass const * cell) const
@@ -195,15 +360,12 @@ void AStarClass::Sync_Worker_Buffers(unsigned int stride, int const subzone_coun
 	for (int i = 0; i < SUBZONE_COUNT; i++) {
 		delete [] HierOnPath[i];
 		HierOnPath[i] = NULL;
-		delete [] HierOpened[i];
-		HierOpened[i] = NULL;
-		delete [] HierCosts[i];
-		HierCosts[i] = NULL;
+		delete [] ModernHierStates[i];
+		ModernHierStates[i] = NULL;
 
 		int const entry_count = subzone_counts[i] > 0 ? subzone_counts[i] : 1;
 		HierOnPath[i] = new int[entry_count]();
-		HierOpened[i] = new int[entry_count]();
-		HierCosts[i] = new float[entry_count]();
+		ModernHierStates[i] = new ModernHierState[entry_count]();
 	}
 	UniqueID = 1;
 }
@@ -329,6 +491,12 @@ double AStarClass::Get_Movement_Cost(CellClass **from, CellClass **to, bool brid
 		} else if (cell2->IsUnderBridge) {
 			multiplier = 2.0f;
 		}
+#ifdef RA2_MODERN_BUILD
+		if (MTContext != NULL) {
+			MTContext->Record_Cell(cell1);
+			MTContext->Record_Cell(cell2);
+		}
+#endif
 
 		float result = cost * multiplier;
 		return(result);
@@ -355,7 +523,6 @@ PathStruct * AStarClass::Find_Path_Regular(Cell const & from, Cell const & to, F
 {
 #ifdef RA2_MODERN_BUILD
 	MTPathfinder::MovingChainScope chain_scope(foot);
-#endif
 	FacingType face;
 
 	static float _facing_costs[FACING_COUNT] = {
@@ -380,12 +547,388 @@ PathStruct * AStarClass::Find_Path_Regular(Cell const & from, Cell const & to, F
 	if (!from_ptr || !to_ptr) {
 		return(NULL);
 	}
-#ifdef RA2_MODERN_BUILD
-	if (MTContext != NULL) {
-		MTContext->Record_Cell_And_Neighbors(from_ptr);
-		MTContext->Record_Cell_And_Neighbors(to_ptr);
+	AStarMTContext * const mt_ctx = MTContext;
+	MTNativeFootKind const native_kind = Classify_MT_Native_Foot(foot);
+	bool const fast_native_foot = (native_kind != MTNativeFootKind::None);
+	bool const tiered_recording = fast_native_foot && (mt_ctx == NULL || mt_ctx->Recorded == NULL || mt_ctx->WallOnlyOverlayData);
+	if (mt_ctx != NULL) {
+		if (tiered_recording) {
+			mt_ctx->Record_Cell(from_ptr);
+			mt_ctx->Record_Cell(to_ptr);
+			Cell const foot_cell = foot->Get_Cell();
+			int const foot_idx = foot_cell.X + foot_cell.Y * MAP_CELL_W;
+			if (foot_idx >= 0 && foot_idx < MAP_CELL_TOTAL && Map.Array[foot_idx] != NULL) {
+				mt_ctx->Record_Cell(Map.Array[foot_idx]);
+			}
+		} else {
+			mt_ctx->Record_Cell_And_Neighbors(from_ptr);
+			mt_ctx->Record_Cell_And_Neighbors(to_ptr);
+		}
 	}
-#endif
+
+	DestCellHeight = (foot->RTTI == RTTI_AIRCRAFT || !to_ptr->IsUnderBridge) ? to_ptr->Height : to_ptr->Height + BRIDGE_CELL_HEIGHT;
+	CurrentCellHeight = (foot->RTTI == RTTI_AIRCRAFT || !foot->IsOnBridge) ? from_ptr->Height : from_ptr->Height + BRIDGE_CELL_HEIGHT;
+
+	if (foot->TClass->IsTrain) {
+		if (from_ptr->IsUnderBridge) {
+			if (abs(foot->PositionCoord.Z / LEVEL_LEPTON_H - CurrentCellHeight) > 2) {
+				CurrentCellHeight += BRIDGE_CELL_HEIGHT;
+			}
+		}
+	}
+
+	ObjectSpeed = foot->TClass->Speed;
+	HierNodeIndex = 0;
+	HierLastNodeCell = from;
+	int * const fine_final_ids = HierOnPath[0];
+	int working_index = Create_Modern_Node(-1, from_pptr, to, 0.0f);
+
+	if (from == to && CurrentCellHeight == DestCellHeight) {
+		return(NULL);
+	}
+
+	if (Avoidance != AVOIDANCE_NONE) {
+		Apply_Path_Collision_Avoidance(foot);
+	}
+	int start_index = from_ptr->CellID.X + MapCellStride * from_ptr->CellID.Y;
+	if (CurrentCellHeight > from_ptr->Height) {
+		RegularBridgeVisited[start_index] = UniqueID;
+		RegularBridgeMovementCosts[start_index] = 0;
+	} else {
+		RegularVisited[start_index] = UniqueID;
+		RegularMovementCosts[start_index] = 0;
+	}
+
+	static const int _offsets[FACING_COUNT] = {
+		-MAP_CELL_W,
+		-MAP_CELL_W + 1,
+		1,
+		MAP_CELL_W + 1,
+		MAP_CELL_W,
+		MAP_CELL_W - 1,
+		-1,
+		-MAP_CELL_W - 1
+	};
+
+	bool is_train = false;
+	if (foot->TClass->IsTrain) {
+		is_train = true;
+		for (face = FACING_FIRST; face <= FACING_COUNT; face++) {
+			int facing_diff = foot->PrimaryFacing.Current().As_Dir8() - face;
+			int abs_diff = abs(facing_diff);
+			if (abs_diff > FACING_E && abs_diff < FACING_W && face != FACING_COUNT) {
+				CellClass * & neighbor = from_pptr[_offsets[face]];
+				if (mt_ctx != NULL) {
+					mt_ctx->Record_Cell(neighbor);
+				}
+				int neighbor_index = neighbor->CellID.X + MapCellStride * neighbor->CellID.Y;
+				if (CurrentCellHeight > neighbor->Height + 1) {
+					RegularBridgeVisited[neighbor_index] = UniqueID;
+					RegularBridgeMovementCosts[neighbor_index] = 0;
+				} else {
+					RegularVisited[neighbor_index] = UniqueID;
+					RegularMovementCosts[neighbor_index] = 0;
+				}
+			}
+		}
+	}
+
+	bool const is_passive = foot->RTTI == RTTI_UNIT && ((UnitClass *)foot)->Class->Passive;
+
+	if (max_loops < 0) {
+		max_loops = (USHRT_MAX - 8);
+	}
+
+	UnitClass const * const native_unit = (native_kind == MTNativeFootKind::NativeUnit) ? static_cast<UnitClass const *>(foot) : nullptr;
+	bool const fast_empty_unit = (native_unit != nullptr && native_unit->Class->MovementRestrictedTo == LAND_NONE && !is_train);
+	bool const check_local_radar = fast_empty_unit && !ScenarioInit && foot->IsInPlayfield && !foot->Is_Allowed_To_Leave_Map();
+	int const radar_sum_min = Map.PlayRect.Width + 2 * Map.LocalRect.Y;
+	int const radar_sum_max = Map.PlayRect.Width + 2 * (Map.LocalRect.Y + Map.LocalRect.Height + 1);
+	int const radar_xmy_max = 2 * (Map.LocalRect.X + Map.LocalRect.Width) - Map.PlayRect.Width;
+	int const radar_ymx_max = Map.PlayRect.Width - 2 * Map.LocalRect.X;
+	bool const has_toggled_predicted = (mt_ctx != NULL && !mt_ctx->ToggledPredictedCells.empty());
+
+	unsigned int const zone_stride = static_cast<unsigned int>(Map.PlayRect.Height + Map.PlayRect.Width + 1);
+	int const cell_zone_count = Map.CellZoneCount;
+	bool const fast_zone_index = (MapCellStride == zone_stride) && (cell_zone_count > 0);
+	AStarMTContext * const zone_ctx = mt_ctx != NULL ? mt_ctx : AStarMTContext::Current();
+	bool const record_zones = (zone_ctx != NULL && zone_ctx->Recorded != NULL);
+
+	ModernRegularNode * const node_pool = ModernRegularNodes->Nodes;
+	int const unique_id = UniqueID;
+	int const fine_path_count = HierSubzonePathCount[SUBZONE_FINE];
+	unsigned short const * const fine_path = HierSubzonePath[SUBZONE_FINE];
+
+	while (working_index >= 0 && tries < max_loops) {
+		ModernRegularNode const & working_node = node_pool[working_index];
+		CellClass ** const working_from = working_node.CellSlot;
+		if (working_from == to_pptr && working_node.CellHeight == DestCellHeight) {
+			break;
+		}
+
+		CellClass * const from_cell = working_from[0];
+		if (!tiered_recording && mt_ctx != NULL) {
+			mt_ctx->Record_Cell_And_Neighbors(from_cell);
+		}
+		Cell const & from_id = from_cell->CellID;
+		int const from_index = from_id.X + MapCellStride * from_id.Y;
+		float const parent_cost = working_node.MovementCost;
+		int const from_tube = from_cell->Tube;
+		bool const fast_from_ground = fast_empty_unit && from_tube < 0 && !from_cell->IsUnderBridge
+			&& CurrentCellHeight >= 0 && CurrentCellHeight == from_cell->Height
+			&& from_id.X > 0 && from_id.X < (MAP_CELL_W - 1);
+		int temp_index = -1;
+
+		auto expand_step = [&](FacingType step_face, CellClass ** neighbor_slot, int node_index, bool is_tunnel) -> bool {
+			CellClass * const neighbor_cell = *neighbor_slot;
+			CellClass ** const working_to = neighbor_slot;
+
+			if (neighbor_cell == NULL) {
+				if (tiered_recording && !is_tunnel && mt_ctx != NULL && mt_ctx->Recorded != NULL) {
+					Cell const adj = from_id + AdjacentCell[step_face];
+					int const missing_idx = adj.X + adj.Y * MAP_CELL_W;
+					if (missing_idx >= 0 && missing_idx < MAP_CELL_TOTAL && Map.Array[missing_idx] == NULL) {
+						mt_ctx->Record_Missing_Cell(missing_idx);
+					}
+				}
+				return true;
+			}
+
+			bool const base_level = !neighbor_cell->IsUnderBridge || abs(CurrentCellHeight - neighbor_cell->Height) <= 1;
+			int & visited = (base_level ? RegularVisited : RegularBridgeVisited)[node_index];
+			if (visited == unique_id) {
+				if (fast_native_foot && (working_to != to_pptr || is_passive)) {
+					return true;
+				}
+				float const best_cost = (base_level ? RegularMovementCosts : RegularBridgeMovementCosts)[node_index];
+				if ((parent_cost + 1.009) > best_cost) {
+					return true;
+				}
+			}
+
+			Cell const & neighbor_id = neighbor_cell->CellID;
+			short subzone_id = 0;
+			if (with_hs) {
+				int zone_index;
+				if (fast_zone_index) {
+					zone_index = node_index;
+					if (zone_index < 0) {
+						zone_index = 0;
+					} else if (zone_index >= cell_zone_count) {
+						zone_index = cell_zone_count - 1;
+					}
+					if (record_zones && zone_ctx->SeenZoneStamps[zone_index] != zone_ctx->CurrentStamp) {
+						zone_ctx->Record_Zone(zone_index);
+					}
+				} else {
+					zone_index = Map.Get_Cell_Zone_Index(neighbor_id);
+				}
+				subzone_id = Map.CellSubzones[zone_index].SubzoneID[SUBZONE_FINE];
+				if (fine_final_ids[subzone_id] != unique_id && base_level && !neighbor_cell->AdjacentObjectCount) {
+					if (tiered_recording && mt_ctx != NULL) {
+						mt_ctx->Record_Pruned_Cell(neighbor_cell);
+					}
+					return true;
+				}
+			}
+
+			if (mt_ctx != NULL) {
+				if (tiered_recording) {
+					mt_ctx->Record_Cell(neighbor_cell);
+				} else if (is_tunnel) {
+					mt_ctx->Record_Cell_And_Neighbors(neighbor_cell);
+				}
+			}
+			if (chain_scope.Local_Cache_Active()) {
+				auto * first = neighbor_cell->OccupierPtr;
+				if (neighbor_cell->BridgeOccupierPtr || (first && (first->Next || !chain_scope.Matches_Native_Mover(first)))) {
+					chain_scope.Check_Serial_Occupiers(neighbor_cell);
+				}
+			}
+
+			MoveType move;
+			if (!is_tunnel && fast_from_ground && neighbor_cell->Tube < 0 && !neighbor_cell->IsUnderBridge
+				&& neighbor_cell->Overlay == OVERLAY_NONE && neighbor_cell->OccupierPtr == NULL
+				&& (neighbor_cell->Flag.Composite & 0x1Fu) == 0) {
+				move = MOVE_OK;
+				int const hdiff = CurrentCellHeight - neighbor_cell->Height;
+				if (hdiff != 0) {
+					if (hdiff == 1) {
+						if (neighbor_cell->Ramp == 0) move = MOVE_NO;
+					} else if (hdiff == -1) {
+						if (from_cell->Ramp == 0) move = MOVE_NO;
+					} else {
+						move = MOVE_NO;
+					}
+				}
+				if (move == MOVE_OK && check_local_radar) {
+					int const x = neighbor_id.X;
+					int const y = neighbor_id.Y;
+					int const sum = x + y;
+					int rh = neighbor_cell->Height;
+					if (neighbor_cell->Ramp && sum < radar_sum_min + 4 + rh) {
+						++rh;
+					}
+					if (!(sum > radar_sum_min + rh && sum <= radar_sum_max + rh
+						&& (x - y) < radar_xmy_max && (y - x) < radar_ymx_max)) {
+						move = MOVE_NO;
+					}
+				}
+				if (move == MOVE_OK) {
+					if (Ground[neighbor_cell->Land_Type()].Cost[ObjectSpeed] == 0.0f) {
+						move = MOVE_NO;
+					} else if ((neighbor_cell->Flag.Composite & 0x20u) != 0) {
+						move = MOVE_MOVING_BLOCK;
+					}
+				}
+			} else {
+				move = foot->Can_Enter_Cell(neighbor_cell, step_face, CurrentCellHeight, from_cell, UseLocomotorEnterCheck);
+				if (is_train && move < MOVE_NO) {
+					move = MOVE_OK;
+				}
+			}
+
+			if (move < MOVE_NO) {
+				float movement_cost;
+				if (!is_tunnel) {
+					double step_cost;
+					if (move == MOVE_OK && base_level) {
+						bool const predicted = has_toggled_predicted
+							? ((neighbor_cell->IsPredictedPath != 0) != mt_ctx->Is_Predicted_Toggled(neighbor_cell))
+							: (neighbor_cell->IsPredictedPath != 0);
+						step_cost = predicted ? 4.0 : 1.0;
+					} else {
+						step_cost = Get_Movement_Cost(working_from, working_to, base_level == 0, move, foot);
+					}
+					movement_cost = static_cast<float>(step_cost * MovementCostMultiplier + _facing_costs[step_face]);
+				} else {
+					int const dx = from_id.X - neighbor_id.X;
+					int const dy = from_id.Y - neighbor_id.Y;
+					movement_cost = static_cast<float>(max(abs(dx), abs(dy)));
+				}
+
+				if (visited == unique_id) {
+					return true;
+				}
+				if (ModernRegularNodes->ActiveCount >= 65536) {
+					return false;
+				}
+
+				int const new_index = Create_Modern_Node(working_index, working_to, to, movement_cost);
+				float const new_score = node_pool[new_index].Score;
+				if (temp_index < 0) {
+					temp_index = new_index;
+				} else {
+					float const temp_score = node_pool[temp_index].Score;
+					if (new_score < temp_score) {
+						Insert_Modern_Heap(ModernRegularHeap, ModernRegularHeapCount, 65536, temp_score, static_cast<std::uint32_t>(temp_index));
+						temp_index = new_index;
+					} else {
+						Insert_Modern_Heap(ModernRegularHeap, ModernRegularHeapCount, 65536, new_score, static_cast<std::uint32_t>(new_index));
+					}
+				}
+
+				visited = unique_id;
+				if (!fast_native_foot || working_to == to_pptr) {
+					(base_level ? RegularMovementCosts : RegularBridgeMovementCosts)[node_index] = node_pool[new_index].MovementCost;
+				}
+				if (with_hs && (HierNodeIndex + 1) < fine_path_count && subzone_id == fine_path[HierNodeIndex + 1]) {
+					HierNodeIndex++;
+					HierLastNodeCell = neighbor_id;
+				}
+			} else if (working_to == to_pptr && !is_passive) {
+				if (abs(CurrentCellHeight - DestCellHeight) <= 1) {
+					return false;
+				}
+			}
+			return true;
+		};
+
+		for (face = FACING_FIRST; face < FACING_COUNT; face++) {
+			if (!expand_step(face, &working_from[_offsets[face]], from_index + AStarFacingToOffset[face], false)) {
+				goto breakout_modern;
+			}
+		}
+
+		if (from_tube != -1) {
+			Cell const exit_cell = Tubes[from_tube]->Exit;
+			CellClass ** const tunnel_slot = &Map.Array[MAP_CELL_W * exit_cell.Y + exit_cell.X];
+			CellClass * const tunnel_cell = *tunnel_slot;
+			if (tunnel_cell != NULL) {
+				int const tunnel_node_index = tunnel_cell->CellID.X + MapCellStride * tunnel_cell->CellID.Y;
+				if (!expand_step(TUNNEL, tunnel_slot, tunnel_node_index, true)) {
+					goto breakout_modern;
+				}
+			} else if (mt_ctx != NULL && mt_ctx->Recorded != NULL) {
+				int const missing_idx = MAP_CELL_W * exit_cell.Y + exit_cell.X;
+				if (missing_idx >= 0 && missing_idx < MAP_CELL_TOTAL) {
+					mt_ctx->Record_Missing_Cell(missing_idx);
+				}
+			}
+		}
+
+		working_index = Take_Next_Regular_Node(temp_index);
+		if (working_index >= 0) {
+			CurrentCellHeight = node_pool[working_index].CellHeight;
+		}
+		tries++;
+	}
+
+breakout_modern:
+
+	bool const move_cap_exceeded = (working_index >= 0
+		&& (node_pool[working_index].PathLength >= OutMovesCap || node_pool[working_index].PathLength >= MT_OUT_HEIGHTS_CAP));
+	if (move_cap_exceeded && mt_ctx != NULL) {
+		mt_ctx->OverflowedMoveCap = true;
+	}
+	if (tries == 10000 || working_index < 0 || tries == max_loops || node_pool[working_index].PathLength < 2 || move_cap_exceeded) {
+		if (Avoidance != AVOIDANCE_NONE) {
+			if (mt_ctx != NULL) {
+				mt_ctx->Clear_Predicted_Cells();
+			} else {
+				Apply_Path_Collision_Avoidance(foot);
+			}
+		}
+		return(NULL);
+	}
+
+	PathStruct * final_path = Build_Final_Modern_Path(working_index, moves);
+	Cut_Corners(final_path, foot);
+	Optimize_Moves(final_path, foot);
+
+	if (Avoidance != AVOIDANCE_NONE) {
+		if (mt_ctx != NULL) {
+			mt_ctx->Clear_Predicted_Cells();
+		} else {
+			Apply_Path_Collision_Avoidance(foot);
+		}
+	}
+	return(final_path);
+#else
+	FacingType face;
+
+	static float _facing_costs[FACING_COUNT] = {
+		0.001f,
+		0.005f,
+		0.002f,
+		0.006f,
+		0.003f,
+		0.007f,
+		0.004f,
+		0.008f,
+	};
+
+	int tries = 0;
+
+	CellClass ** to_pptr = &Map.Array[MAP_CELL_W * to.Y + to.X];
+	CellClass ** from_pptr = &Map.Array[MAP_CELL_W * from.Y + from.X];
+
+	CellClass * to_ptr = *to_pptr;
+	CellClass * from_ptr = *from_pptr;
+
+	if (!from_ptr || !to_ptr) {
+		return(NULL);
+	}
 
 	DestCellHeight = (foot->RTTI == RTTI_AIRCRAFT || !to_ptr->IsUnderBridge) ? to_ptr->Height : to_ptr->Height + BRIDGE_CELL_HEIGHT;
 
@@ -463,11 +1006,6 @@ PathStruct * AStarClass::Find_Path_Regular(Cell const & from, Cell const & to, F
 		if (working_from == to_pptr && working_node->Node->CellHeight == DestCellHeight) {
 			break;
 		}
-#ifdef RA2_MODERN_BUILD
-		if (MTContext != NULL) {
-			MTContext->Record_Cell_And_Neighbors(working_from[0]);
-		}
-#endif
 		Cell & from_id = working_from[0]->CellID;
 		RegularOpenNode * temp_node = NULL;
 		int from_index = from_id.X + MapCellStride * from_id.Y;
@@ -494,11 +1032,6 @@ PathStruct * AStarClass::Find_Path_Regular(Cell const & from, Cell const & to, F
 			if (neighbor_cell == NULL) {
 				continue;
 			}
-#ifdef RA2_MODERN_BUILD
-			if (MTContext != NULL && face == TUNNEL) {
-				MTContext->Record_Cell_And_Neighbors(neighbor_cell);
-			}
-#endif
 
 			Cell & neighbor_id = neighbor_cell->CellID;
 			int node_index;
@@ -510,20 +1043,6 @@ PathStruct * AStarClass::Find_Path_Regular(Cell const & from, Cell const & to, F
 
 			bool base_level = !neighbor_cell->IsUnderBridge || abs(CurrentCellHeight - neighbor_cell->Height) <= 1;
 
-#ifdef RA2_MODERN_BUILD
-			int & visited = (base_level ? RegularVisited : RegularBridgeVisited)[node_index];
-			float & best_cost = (base_level ? RegularMovementCosts : RegularBridgeMovementCosts)[node_index];
-			if (visited == UniqueID && (working_node->MovementCost + 1.009) > best_cost) {
-				continue;
-			}
-			short subzone_id = 0;
-			if (with_hs) {
-				subzone_id = Map.CellSubzones[Map.Get_Cell_Zone_Index(neighbor_id)].SubzoneID[SUBZONE_FINE];
-				if (fine_final_ids[subzone_id] != UniqueID && base_level && !neighbor_cell->AdjacentObjectCount) {
-					continue;
-				}
-			}
-#else
 			CellSubzoneStruct * subzone = &Map.CellSubzones[Map.Get_Cell_Zone_Index(neighbor_id)];
 			short subzone_id = subzone->SubzoneID[SUBZONE_FINE];
 			if (fine_final_ids[subzone_id] != UniqueID && base_level && !neighbor_cell->AdjacentObjectCount && with_hs) {
@@ -537,15 +1056,6 @@ PathStruct * AStarClass::Find_Path_Regular(Cell const & from, Cell const & to, F
 			if (!base_level && Is_Visited(0, false, node_index) && (working_node->MovementCost + 1.009) > RegularBridgeMovementCosts[node_index]) {
 				continue;
 			}
-#endif
-#ifdef RA2_MODERN_BUILD
-			if (chain_scope.Local_Cache_Active()) {
-				auto * first = neighbor_cell->OccupierPtr;
-				if (neighbor_cell->BridgeOccupierPtr || (first && (first->Next || !chain_scope.Matches_Native_Mover(first)))) {
-					chain_scope.Check_Serial_Occupiers(neighbor_cell);
-				}
-			}
-#endif
 			MoveType move = foot->Can_Enter_Cell(neighbor_cell, face, CurrentCellHeight, *working_from, UseLocomotorEnterCheck);
 			if (is_train && move < MOVE_NO) {
 				move = MOVE_OK;
@@ -562,18 +1072,9 @@ PathStruct * AStarClass::Find_Path_Regular(Cell const & from, Cell const & to, F
 			}
 
 			if (move < MOVE_NO) {
-#ifdef RA2_MODERN_BUILD
-				if (visited == UniqueID) {
-#else
 				if (Is_Visited(0, base_level, node_index)) {
-#endif
 					continue;
 				}
-#ifdef RA2_MODERN_BUILD
-				if (RegularOpenNodes->ActiveCount >= 65536 || RegularNodes->ActiveCount >= 131072) {
-					goto breakout;
-				}
-#endif
 
 				RegularOpenNode * new_node = Create_Node(working_node, working_to, to, movement_cost);
 				if (temp_node == NULL) {
@@ -587,10 +1088,6 @@ PathStruct * AStarClass::Find_Path_Regular(Cell const & from, Cell const & to, F
 					}
 				}
 
-#ifdef RA2_MODERN_BUILD
-				visited = UniqueID;
-				best_cost = new_node->MovementCost;
-#else
 				if (base_level) {
 					RegularVisited[node_index] = UniqueID;
 					RegularMovementCosts[node_index] = new_node->MovementCost;
@@ -598,12 +1095,7 @@ PathStruct * AStarClass::Find_Path_Regular(Cell const & from, Cell const & to, F
 					RegularBridgeVisited[node_index] = UniqueID;
 					RegularBridgeMovementCosts[node_index] = new_node->MovementCost;
 				}
-#endif
-#ifdef RA2_MODERN_BUILD
-				if (with_hs && (HierNodeIndex + 1) < HierSubzonePathCount[SUBZONE_FINE] && subzone_id == HierSubzonePath[SUBZONE_FINE][HierNodeIndex + 1]) {
-#else
 				if (subzone_id == HierSubzonePath[SUBZONE_FINE][HierNodeIndex + 1]) {
-#endif
 					HierNodeIndex++;
 					HierLastNodeCell = neighbor_id;
 				}
@@ -614,15 +1106,11 @@ PathStruct * AStarClass::Find_Path_Regular(Cell const & from, Cell const & to, F
 			}
 		}
 
-#ifdef RA2_MODERN_BUILD
-		working_node = Take_Next_Open_Node(temp_node);
-#else
 		if (temp_node) {
 			working_node = RegularQueue->Replace_Root(*temp_node);
 		} else {
 			working_node = RegularQueue->Extract_Min();
 		}
-#endif
 
 		if (working_node) {
 			CurrentCellHeight = working_node->Node->CellHeight;
@@ -632,26 +1120,9 @@ PathStruct * AStarClass::Find_Path_Regular(Cell const & from, Cell const & to, F
 
 breakout:
 
-#ifdef RA2_MODERN_BUILD
-	bool const move_cap_exceeded = (working_node != NULL
-		&& (working_node->PathLength >= OutMovesCap || working_node->PathLength >= MT_OUT_HEIGHTS_CAP));
-	if (move_cap_exceeded && MTContext != NULL) {
-		MTContext->OverflowedMoveCap = true;
-	}
-	if (tries == 10000 || working_node == NULL || tries == max_loops || working_node->PathLength < 2 || move_cap_exceeded) {
-#else
 	if (tries == 10000 || working_node == NULL || tries == max_loops || working_node->PathLength < 2) {
-#endif
 		if (Avoidance != AVOIDANCE_NONE) {
-#ifdef RA2_MODERN_BUILD
-			if (MTContext != NULL) {
-				MTContext->Clear_Predicted_Cells();
-			} else {
-				Apply_Path_Collision_Avoidance(foot);
-			}
-#else
 			Apply_Path_Collision_Avoidance(foot);
-#endif
 		}
 		return(NULL);
 	}
@@ -661,17 +1132,10 @@ breakout:
 	Optimize_Moves(final_path, foot);
 
 	if (Avoidance != AVOIDANCE_NONE) {
-#ifdef RA2_MODERN_BUILD
-		if (MTContext != NULL) {
-			MTContext->Clear_Predicted_Cells();
-		} else {
-			Apply_Path_Collision_Avoidance(foot);
-		}
-#else
 		Apply_Path_Collision_Avoidance(foot);
-#endif
 	}
 	return(final_path);
+#endif
 }
 
 // FUNCTION: GAMEMD 0x0042A460
@@ -720,16 +1184,41 @@ AStarClass::RegularOpenNode * AStarClass::Create_Node(RegularOpenNode * parent, 
 void AStarClass::Clear(void)
 {
 	int i;
+#ifdef RA2_MODERN_BUILD
+	ModernRegularNodes->ActiveCount = 0;
+	ModernRegularHeapCount = 0;
+	ModernHierHeapCount = 0;
+
+	UniqueID = (UniqueID == INT_MAX) ? 0 : (UniqueID + 1);
+
+	if (UniqueID == 0) {
+		if (RegularVisited != NULL && RegularBridgeVisited != NULL) {
+			for (i = MapCellStride * MapCellStride - 1; i >= 0; i--) {
+				RegularVisited[i] = NULL;
+				RegularBridgeVisited[i] = NULL;
+			}
+		}
+
+		for (i = 0; i < ARRAY_SIZE(HierOnPath); i++) {
+			int * final_ids = HierOnPath[i];
+			ModernHierState * states = ModernHierStates[i];
+			if (final_ids != NULL && states != NULL) {
+				int count = Map.SubzoneTrackingEntryCount[i];
+				for (int j = count - 1; j >= 0; j--) {
+					final_ids[j] = 0;
+					states[j] = {0, 0.0f};
+				}
+			}
+		}
+
+		UniqueID = 1;
+	}
+#else
 	RegularNodes->ActiveCount = 0;
 	RegularOpenNodes->ActiveCount = 0;
-#ifdef RA2_MODERN_BUILD
-	RegularQueue->ActiveCount = 0;
-	HierQueue->ActiveCount = 0;
-#else
 	RegularQueue->Clear();
 
 	HierQueue->Clear();
-#endif
 
 	UniqueID++;
 
@@ -753,6 +1242,7 @@ void AStarClass::Clear(void)
 
 		UniqueID++;
 	}
+#endif
 }
 
 // FUNCTION: GAMEMD 0x0042A690
@@ -789,6 +1279,11 @@ AStarClass::AStarClass(void) :
 	HierNodeIndex(-1),
 	HierLastNodeCell(0,0)
 #ifdef RA2_MODERN_BUILD
+	, ModernRegularNodes(NULL)
+	, ModernRegularHeap(NULL)
+	, ModernHierHeap(NULL)
+	, ModernRegularHeapCount(0)
+	, ModernHierHeapCount(0)
 	, MTContext(NULL)
 	, OutMovesCap(2000)
 #endif
@@ -796,7 +1291,25 @@ AStarClass::AStarClass(void) :
 #ifdef RA2_MODERN_BUILD
 	memset(&OutPath, 0, sizeof(OutPath));
 	memset(OutCellHeights, 0, sizeof(OutCellHeights));
-#endif
+	RegularQueue = NULL;
+	HierQueue = NULL;
+	RegularOpenNodes = NULL;
+	RegularNodes = NULL;
+	ModernRegularNodes = new ModernRegularNodePool;
+	ModernRegularHeap = new ModernHeapEntry[65537];
+	ModernHierHeap = new ModernHeapEntry[10001];
+
+	for (int i = 0; i < 3; i++) {
+		HierOnPath[i] = NULL;
+		HierOpened[i] = NULL;
+		HierCosts[i] = NULL;
+		ModernHierStates[i] = NULL;
+		HierBannedEdges[i].Clear();
+		memset(HierSubzonePath[i], 0, sizeof(HierSubzonePath[i]));
+		HierSubzonePathCount[i] = 0;
+	}
+	HierNodePool = new AStarHierarchicalNode[10000];
+#else
 	RegularQueue = new PriorityQueueClass<RegularOpenNode>(65536);
 	HierQueue = new PriorityQueueClass<AStarHierarchicalNode>(10000);
 	RegularOpenNodes = new RegularOpenNodePool;
@@ -816,11 +1329,36 @@ AStarClass::AStarClass(void) :
 		HierSubzonePathCount[i] = 0;
 	}
 	HierNodePool = new AStarHierarchicalNode[10000];
+#endif
 }
 
 // FUNCTION: GAMEMD 0x0042A900
 AStarClass::~AStarClass(void)
 {
+#ifdef RA2_MODERN_BUILD
+	delete [] ModernRegularHeap;
+	ModernRegularHeap = NULL;
+	delete [] ModernHierHeap;
+	ModernHierHeap = NULL;
+	delete ModernRegularNodes;
+	ModernRegularNodes = NULL;
+
+	delete [] RegularVisited;
+	RegularVisited = NULL;
+	delete [] RegularBridgeVisited;
+	RegularBridgeVisited = NULL;
+	delete [] RegularMovementCosts;
+	RegularMovementCosts = NULL;
+	delete [] RegularBridgeMovementCosts;
+	RegularBridgeMovementCosts = NULL;
+
+	for (int i = 0; i < 3; i++) {
+		delete [] HierOnPath[i];
+		HierOnPath[i] = NULL;
+		delete [] ModernHierStates[i];
+		ModernHierStates[i] = NULL;
+	}
+#else
 	delete RegularQueue;
 	RegularQueue = NULL;
 
@@ -837,25 +1375,6 @@ AStarClass::~AStarClass(void)
 	}
 	RegularNodes = NULL;
 
-#ifdef RA2_MODERN_BUILD
-	delete [] RegularVisited;
-	RegularVisited = NULL;
-	delete [] RegularBridgeVisited;
-	RegularBridgeVisited = NULL;
-	delete [] RegularMovementCosts;
-	RegularMovementCosts = NULL;
-	delete [] RegularBridgeMovementCosts;
-	RegularBridgeMovementCosts = NULL;
-
-	for (int i = 0; i < 3; i++) {
-		delete [] HierOnPath[i];
-		HierOnPath[i] = NULL;
-		delete [] HierOpened[i];
-		HierOpened[i] = NULL;
-		delete [] HierCosts[i];
-		HierCosts[i] = NULL;
-	}
-#else
 	if (RegularVisited != NULL) {
 		delete RegularVisited;
 		RegularVisited = NULL;
@@ -1016,8 +1535,13 @@ void AStarClass::Update_Map_Dimensions(Rect const & dimensions)
 
 	MapCellStride = dimensions.Height + dimensions.Width + 1;
 	int count = MapCellStride * MapCellStride;
+#ifdef RA2_MODERN_BUILD
+	RegularBridgeVisited = new int[count]();
+	RegularVisited = new int[count]();
+#else
 	RegularBridgeVisited = new int[count];
 	RegularVisited = new int[count];
+#endif
 	RegularMovementCosts = new float[count];
 	RegularBridgeMovementCosts = new float[count];
 
@@ -1327,10 +1851,19 @@ int AStarClass::Try_Diagonal_Shortcut(FootClass * foot, FacingType * moves, unsi
 
 	double threat_avoidance = foot->Threat_Avoidance_Value();
 	HouseClass * house = foot->House;
+#ifdef RA2_MODERN_BUILD
+	bool const tiered_recording = (Classify_MT_Native_Foot(foot) != MTNativeFootKind::None)
+		&& (MTContext == NULL || MTContext->Recorded == NULL || MTContext->WallOnlyOverlayData);
+#endif
 
 	while (second_leg_length > 0) {
 		int moves_remaining = second_leg_length * 2;
 		is_blocked = false;
+#ifdef RA2_MODERN_BUILD
+		if (MTContext != NULL && tiered_recording) {
+			MTContext->Record_Cell(&Map[diagonal_start_cell]);
+		}
+#endif
 		Cell scan_cell = Adjacent_Cell(diagonal_start_cell, diagonal_direction);
 		int leg_total = first_leg_length + second_leg_length;
 		int scan_height = heights[leg_total - moves_remaining];
@@ -1339,7 +1872,11 @@ int AStarClass::Try_Diagonal_Shortcut(FootClass * foot, FacingType * moves, unsi
 		while (!is_blocked && moves_remaining > 0) {
 #ifdef RA2_MODERN_BUILD
 			if (MTContext != NULL) {
-				MTContext->Record_Cell_And_Neighbors(scan_cell_ptr);
+				if (tiered_recording) {
+					MTContext->Record_Cell(scan_cell_ptr);
+				} else {
+					MTContext->Record_Cell_And_Neighbors(scan_cell_ptr);
+				}
 			}
 			is_blocked = foot->Can_Enter_Cell(scan_cell_ptr, diagonal_direction, scan_height) != MOVE_OK
 			|| Is_Cell_Predicted_Path(scan_cell_ptr)
@@ -1577,6 +2114,10 @@ bool AStarClass::Plot_Straight_Line(FacingType * moves, int move_count, Cell con
 	bool avoid_threats = avoidance > 0.00001;
 
 	bool blocked = false;
+#ifdef RA2_MODERN_BUILD
+	bool const tiered_recording = (Classify_MT_Native_Foot(foot) != MTNativeFootKind::None)
+		&& (MTContext == NULL || MTContext->Recorded == NULL || MTContext->WallOnlyOverlayData);
+#endif
 
 	while (tries < 2) {
 
@@ -1587,6 +2128,11 @@ bool AStarClass::Plot_Straight_Line(FacingType * moves, int move_count, Cell con
 
 			blocked = false;
 			Cell current = from;
+#ifdef RA2_MODERN_BUILD
+			if (MTContext != NULL && tiered_recording) {
+				MTContext->Record_Cell(&Map[from]);
+			}
+#endif
 			int count1 = first_dist;
 			int count2 = second_dist;
 
@@ -1596,7 +2142,11 @@ bool AStarClass::Plot_Straight_Line(FacingType * moves, int move_count, Cell con
 				CellClass * cellptr = &Map[current];
 #ifdef RA2_MODERN_BUILD
 				if (MTContext != NULL) {
-					MTContext->Record_Cell_And_Neighbors(cellptr);
+					if (tiered_recording) {
+						MTContext->Record_Cell(cellptr);
+					} else {
+						MTContext->Record_Cell_And_Neighbors(cellptr);
+					}
 				}
 #endif
 
@@ -1629,7 +2179,11 @@ bool AStarClass::Plot_Straight_Line(FacingType * moves, int move_count, Cell con
 				CellClass * cellptr = &Map[current];
 #ifdef RA2_MODERN_BUILD
 				if (MTContext != NULL) {
-					MTContext->Record_Cell_And_Neighbors(cellptr);
+					if (tiered_recording) {
+						MTContext->Record_Cell(cellptr);
+					} else {
+						MTContext->Record_Cell_And_Neighbors(cellptr);
+					}
 				}
 #endif
 
@@ -1681,6 +2235,18 @@ bool AStarClass::Plot_Straight_Line(FacingType * moves, int move_count, Cell con
 // FUNCTION: GAMEMD 0x0042C1C0
 void AStarClass::Reset(void)
 {
+#ifdef RA2_MODERN_BUILD
+	for (int i = 0; i < ARRAY_SIZE(HierOnPath); i++) {
+		delete[] HierOnPath[i];
+		delete[] ModernHierStates[i];
+		int const count = Map.SubzoneTrackingEntryCount[i] > 0 ? Map.SubzoneTrackingEntryCount[i] : 1;
+		HierOnPath[i] = new int[count]();
+		ModernHierStates[i] = new ModernHierState[count]();
+	}
+	if (this == &Search) {
+		MTPathfinder::Notify_Map_Reset();
+	}
+#else
 	int j;
 
 	for (int i = 0; i < ARRAY_SIZE(HierOnPath); i++) {
@@ -1711,16 +2277,137 @@ void AStarClass::Reset(void)
 			costs[j] = 0;
 		}
 	}
-#ifdef RA2_MODERN_BUILD
-	if (this == &Search) {
-		MTPathfinder::Notify_Map_Reset();
-	}
 #endif
 }
 
 // FUNCTION: GAMEMD 0x0042C290
 bool AStarClass::Find_Path_Hierarchical(Cell const & from, Cell const & to, MZoneType mzone, FootClass const * foot)
 {
+#ifdef RA2_MODERN_BUILD
+	int const * const pass_table = (int const *)MZonePassability[mzone];
+	double const threat_avoidance = foot != NULL ? foot->Threat_Avoidance_Value() : 0.0;
+	HouseClass * const house = foot != NULL ? foot->House : NULL;
+	bool const avoid_threats = threat_avoidance > 0.00001;
+
+	CellSubzoneStruct const & start_cell_subzones = Map.CellSubzones[Map.Get_Cell_Zone_Index(from)];
+	CellSubzoneStruct const & end_cell_subzones = Map.CellSubzones[Map.Get_Cell_Zone_Index(to)];
+	int const unique_id = UniqueID;
+
+	for (int subzone_level = SUBZONE_COARSE; subzone_level >= SUBZONE_FINE; subzone_level--) {
+		ModernHierHeapCount = 0;
+
+		int const start_subzone = start_cell_subzones.SubzoneID[subzone_level];
+		int const end_subzone = end_cell_subzones.SubzoneID[subzone_level];
+
+		bool const is_coarse = subzone_level == SUBZONE_COARSE;
+		int const * const coarser_final_ids = !is_coarse ? HierOnPath[subzone_level + 1] : NULL;
+
+		int * const final_ids = HierOnPath[subzone_level];
+		ModernHierState * const states = ModernHierStates[subzone_level];
+		final_ids[start_subzone] = unique_id;
+		final_ids[end_subzone] = unique_id;
+
+		if (start_subzone == end_subzone) {
+			if (subzone_level == SUBZONE_FINE) {
+				AStarHierarchicalNode * node = &HierNodePool[0];
+				node->Depth = 0;
+				node->SubzoneID = start_subzone;
+			}
+			HierSubzonePath[subzone_level][0] = start_subzone;
+			HierSubzonePathCount[subzone_level] = 1;
+		} else {
+			int node_count = 0;
+			AStarHierarchicalNode * start_node = &HierNodePool[0];
+			start_node->ParentIndex = -1;
+			start_node->SubzoneID = start_subzone;
+			start_node->Score = 0.0f;
+			start_node->Depth = 0;
+
+			Insert_Modern_Heap(ModernHierHeap, ModernHierHeapCount, 10000, 0.0f, 0u);
+			node_count++;
+			states[start_subzone] = {unique_id, 0.0f};
+
+			int best_index = Extract_Min_Hier_Node();
+			bool const no_banned_edges = HierBannedEdges[subzone_level].Count() == 0;
+			SubzoneTrackingStruct * const level_tracking = &Map.SubzoneTracking[subzone_level][0];
+
+			while (best_index >= 0) {
+				AStarHierarchicalNode const & best_node = HierNodePool[best_index];
+				int const from_subzone = best_node.SubzoneID;
+				if (from_subzone == end_subzone) {
+					break;
+				}
+
+				float const base_score = best_node.Score;
+				int const next_depth = best_node.Depth + 1;
+				SubzoneConnectionStruct const * const connection = &level_tracking[from_subzone].Connections[0];
+				int const conn_count = level_tracking[from_subzone].Connections.Count();
+				for (int conn_idx = 0; conn_idx < conn_count; conn_idx++) {
+					int threat = 0;
+					int const to_subzone = connection[conn_idx].SubzoneID;
+					bool const is_cross_block = connection[conn_idx].IsCrossBlock;
+					SubzoneTrackingStruct const & to_track = level_tracking[to_subzone];
+					PassabilityType const passability = to_track.Passability;
+					int const to_coarser_subzone = to_track.ParentSubzoneID;
+
+					if (avoid_threats) {
+						threat = Map.Region_Threat(house, subzone_level, from_subzone, to_subzone) * threat_avoidance;
+					}
+
+					double const extra_score = is_cross_block ? 0.001 : 0.0;
+					static const float _passability_scores[PASSABLE_COUNT] = {1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0};
+					float const score = _passability_scores[passability] + base_score + (double)threat + extra_score;
+
+					ModernHierState & to_state = states[to_subzone];
+					if ((to_state.Opened != unique_id || to_state.Cost > score)
+						&& (is_coarse || coarser_final_ids[to_coarser_subzone] == unique_id || passability == PASSABLE_CRUSH)
+						&& pass_table[passability] == TRAVERSAL_PASSABLE) {
+						if (no_banned_edges || !Subzone_Edge_Banned(from_subzone, to_subzone, subzone_level)) {
+							if (node_count >= 10000) {
+								break;
+							}
+							AStarHierarchicalNode * new_node = &HierNodePool[node_count];
+							new_node->ParentIndex = best_index;
+							new_node->SubzoneID = to_subzone;
+							new_node->Score = score;
+							new_node->Depth = next_depth;
+							Insert_Modern_Heap(ModernHierHeap, ModernHierHeapCount, 10000, score, static_cast<std::uint32_t>(node_count));
+							to_state = {unique_id, score};
+							node_count++;
+						}
+					}
+				}
+				best_index = Extract_Min_Hier_Node();
+			}
+
+			if (best_index < 0) {
+				return(false);
+			}
+
+			AStarHierarchicalNode const * best_node = &HierNodePool[best_index];
+			AStarHierarchicalNode const * tail_node = best_node;
+			while (best_node->ParentIndex != -1) {
+				final_ids[best_node->SubzoneID] = unique_id;
+				best_node = &HierNodePool[best_node->ParentIndex];
+			}
+
+			int path_count = tail_node->Depth + 1;
+			if (path_count > (int)ARRAY_SIZE(HierSubzonePath[0])) {
+				return(false);
+			}
+			HierSubzonePathCount[subzone_level] = path_count;
+			path_count--;
+			while (path_count > 0) {
+				HierSubzonePath[subzone_level][path_count] = tail_node->SubzoneID;
+				tail_node = &HierNodePool[tail_node->ParentIndex];
+				path_count--;
+			}
+
+			HierSubzonePath[subzone_level][0] = tail_node->SubzoneID;
+		}
+	}
+	return(true);
+#else
 	int *pass_table = (int *)MZonePassability[mzone];
 
 	double threat_avoidance = foot != NULL ? foot->Threat_Avoidance_Value() : threat_avoidance = 0.0;
@@ -1730,11 +2417,7 @@ bool AStarClass::Find_Path_Hierarchical(Cell const & from, Cell const & to, MZon
 	bool avoid_threats = threat_avoidance > 0.00001;
 
 	for (int subzone_level = SUBZONE_COARSE; subzone_level >= SUBZONE_FINE; subzone_level--) {
-#ifdef RA2_MODERN_BUILD
-		HierQueue->ActiveCount = 0;
-#else
 		HierQueue->Clear();
-#endif
 
 		CellSubzoneStruct & start_cell_subzones = Map.CellSubzones[Map.Get_Cell_Zone_Index(from)];
 		int start_subzone = start_cell_subzones.SubzoneID[subzone_level];
@@ -1806,11 +2489,6 @@ bool AStarClass::Find_Path_Hierarchical(Cell const & from, Cell const & to, MZon
 
 					if ((working_ids[to_subzone] != UniqueID || costs[to_subzone] > score) && (is_coarse || coarser_final_ids[to_coarser_subzone] == UniqueID || passability == PASSABLE_CRUSH) && pass_table[passability] == TRAVERSAL_PASSABLE) {
 						if (no_banned_edges || !Subzone_Edge_Banned(from_subzone, to_subzone, subzone_level)) {
-#ifdef RA2_MODERN_BUILD
-							if (node_count >= 10000) {
-								break;
-							}
-#endif
 							AStarHierarchicalNode * new_node = &HierNodePool[node_count];
 							new_node->ParentIndex = best_node - HierNodePool;
 							new_node->SubzoneID = to_subzone;
@@ -1837,11 +2515,6 @@ bool AStarClass::Find_Path_Hierarchical(Cell const & from, Cell const & to, MZon
 			}
 
 			int path_count = tail_node->Depth + 1;
-#ifdef RA2_MODERN_BUILD
-			if (path_count > (int)ARRAY_SIZE(HierSubzonePath[0])) {
-				return(false);
-			}
-#endif
 			HierSubzonePathCount[subzone_level] = path_count;
 			path_count--;
 			while (path_count > 0) {
@@ -1854,6 +2527,7 @@ bool AStarClass::Find_Path_Hierarchical(Cell const & from, Cell const & to, MZon
 		}
 	}
 	return(true);
+#endif
 }
 
 // FUNCTION: GAMEMD 0x0042C900
@@ -1869,7 +2543,13 @@ PathStruct * AStarClass::Find_Path(Cell const & from, Cell const & to, FootClass
 	Clear();
 
 	for (i = 0; i < ARRAY_SIZE(HierBannedEdges); i++) {
+#ifdef RA2_MODERN_BUILD
+		if (HierBannedEdges[i].Count() != 0) {
+			HierBannedEdges[i].Clear();
+		}
+#else
 		HierBannedEdges[i].Clear();
+#endif
 	}
 
 	Avoidance = avoidance;
@@ -2088,7 +2768,13 @@ int AStarClass::Test_Cell_Walk(Cell const & from, Cell const & to, FootClass con
 	Clear();
 
 	for (int i = 0; i < ARRAY_SIZE(HierBannedEdges); i++) {
+#ifdef RA2_MODERN_BUILD
+		if (HierBannedEdges[i].Count() != 0) {
+			HierBannedEdges[i].Clear();
+		}
+#else
 		HierBannedEdges[i].Clear();
+#endif
 	}
 
 	CellClass * from_ptr = &Map[from];

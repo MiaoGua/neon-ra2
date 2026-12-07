@@ -10,6 +10,7 @@
 #include "facing.hh"
 #include "mission.hh"
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -57,6 +58,13 @@ struct MTCellDependency {
 	std::size_t OccupierEnd[2]{};
 };
 
+// Records only the fields inspected before hierarchical subzone pruning rejects a cell.
+struct MTPrunedCellDependency {
+	int CellIndex{0};
+	char Height{0};
+	unsigned char Flags{0};
+};
+
 // Stores only blocker properties that can affect this mover's entry or movement cost.
 struct MTObjectSnapshot {
 	ObjectTypeClass const * Type{nullptr};
@@ -64,6 +72,8 @@ struct MTObjectSnapshot {
 	Cell PositionCell{0, 0};
 	Cell CenterCell{0, 0};
 	int Rtti{0};
+	bool IsDown{false};
+	bool OnGround{false};
 	bool IsBeingWarpedOut{false};
 	bool IsIronCurtained{false};
 	bool IsAllied{false};
@@ -88,11 +98,10 @@ struct MTObjectSnapshot {
 struct MTObjectDependency {
 	struct ChainState {
 		AbstractClass const * NavCom;
-		Coord Position;
+		Cell FootCell;
 		FacingType Facing;
 		bool Stopped;
 		bool OnBridge;
-		bool LocomotorMoving;
 		bool operator==(ChainState const &) const = default;
 	};
 	std::uintptr_t Address{0};
@@ -114,11 +123,13 @@ struct MTThreatDependency {
 
 struct MTPathDependencies {
 	std::vector<MTCellDependency> Cells;
+	std::vector<MTPrunedCellDependency> PrunedCells;
 	std::vector<MTObjectDependency> Objects;
 	std::vector<int> OccupierIndices;
 	std::vector<MTZoneDependency> Zones;
 	std::vector<int> MissingCells;
 	std::vector<MTThreatDependency> Threats;
+	bool WallOnlyOverlayData{false};
 };
 
 // Per-worker context isolating predicted-path flags, ignored self-occupier, and dependencies.
@@ -138,12 +149,16 @@ struct AStarMTContext {
 	std::vector<std::uint64_t> PredictedWords;
 	std::vector<int> ToggledPredictedCells;
 	std::vector<std::uint32_t> SeenCellStamps;
+	std::vector<std::uint32_t> SeenPrunedStamps;
 	std::vector<int> SeenObjects;
 	std::vector<std::uint32_t> SeenZoneStamps;
 	std::vector<std::uint32_t> SeenThreatStamps;
 	unsigned int GraphLevels{0};
 	bool RecordThreats{false};
 	bool UsedInvalidCell{false};
+	bool WallOnlyOverlayData{false};
+	int ActiveWorkerIndex{-1};
+	std::atomic<int> * NonNativeWorker{nullptr};
 	std::size_t SpeculativeCellBudget{};
 
 	AStarMTContext(void);
@@ -154,13 +169,23 @@ struct AStarMTContext {
 	void Clear_Predicted_Cells(void);
 	int Record_Object(ObjectClass const * object);
 	void Record_Cell(CellClass const * cell);
+	void Record_Pruned_Cell(CellClass const * cell);
+	void Record_Missing_Cell(int index);
 	void Record_Cell_And_Neighbors(CellClass const * cell);
 	void Record_Zone(int index);
 	void Record_Threat(int region);
 };
 
-MTCellSnapshot Capture_MT_Cell_Snapshot(CellClass const * cell, FootClass const * ignore_foot);
+enum class MTNativeFootKind : unsigned char {
+	None = 0,
+	NativeFoot = 1,
+	NativeUnit = 2,
+};
+
+MTNativeFootKind Classify_MT_Native_Foot(FootClass const * foot);
+MTCellSnapshot Capture_MT_Cell_Snapshot(CellClass const * cell, FootClass const * ignore_foot, bool wall_only_overlay_data = false);
 bool MT_Drive_Reaches_Start_Of_Move(FootClass * foot);
+void MT_Drive_Capture_Foot_State(FootClass const * foot, bool & out_moving, bool & out_will_jump);
 
 // Speculative parallel A* batch scheduler with exact dependency validation on consumption.
 class MTPathfinder
@@ -207,6 +232,10 @@ public:
 	static void Precompute_Tick_Paths(LogicClass & logic);
 	static void End_Tick(void);
 	static Cell Nearby_Path_Destination(FootClass const * foot, Cell const & dest, bool & burrow);
+
+	static bool Try_Find_Path(
+		FootClass * foot, Cell const & source, Cell const & dest, FacingType * final_moves, int maxlen,
+		int path_offset, AStarClass::ObstacleAvoidanceType avoidance, PathStruct *& out_path);
 
 	static bool Try_Consume_Cached_Path(
 		FootClass * foot,
