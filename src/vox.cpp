@@ -60,6 +60,10 @@ DynamicVectorClass<VoxClass *> VoxArray;
 extern int Audio_Device_Available(void);
 extern AudioDevice * AudioGetDevice(void);
 extern unsigned __int64 __fastcall AudioGetTime(void);
+#ifdef RA2_MODERN_BUILD
+extern bool __fastcall AudioStreamerIsBusy(AudioStreamer * as);
+extern bool __fastcall AudioStreamerIsLocked(AudioStreamer const * as);
+#endif
 
 #ifdef RA2_MODERN_BUILD
 struct VoxNode : ListNode
@@ -253,7 +257,13 @@ void VoxClass::PlayIndex(int index, int a, int b)
 			if (!found || found->Type != a) {
 				Speech_Enqueue(vox, a, b);
 			}
+#ifdef RA2_MODERN_BUILD
+			if (!AudioStreamerIsBusy(Vox_SpeechStreamer)) {
+				Speak_AI();
+			}
+#else
 			Speak_AI();
+#endif
 		}
 	}
 }
@@ -262,6 +272,14 @@ void VoxClass::PlayIndex(int index, int a, int b)
 void __fastcall Speech_Enqueue(VoxClass * vox, int type, int priority)
 {
 #ifdef RA2_MODERN_BUILD
+	if (!vox) {
+		return;
+	}
+	if (priority < 0) {
+		priority = 0;
+	} else if (priority > 3) {
+		priority = 3;
+	}
 	VoxNode * node = new VoxNode;
 	ListNodeInit(node);
 #else
@@ -304,6 +322,12 @@ void __fastcall Speech_Enqueue(VoxClass * vox, int type, int priority)
 	if (Vox_QueuedInterrupts.Prev == &Vox_QueuedInterrupts && Vox_CriticalSpeechQueue.Prev == &Vox_CriticalSpeechQueue) {
 #endif
 		if (!Vox_PendingSpeech || Vox_PendingSpeech->Priority < priority) {
+#ifdef RA2_MODERN_BUILD
+			if (Vox_PendingSpeech) {
+				Release_Vox_Node(Vox_PendingSpeech, true);
+			}
+			vox->State = 1;
+#endif
 			Vox_PendingSpeech = node;
 			return;
 		}
@@ -373,7 +397,8 @@ void VoxClass::Play(char const * name, int a, int b)
 void Speak_AI(void)
 {
 #ifdef RA2_MODERN_BUILD
-	if (Debug_Quiet || !Audio_Device_Available() || !Vox_SpeechStreamer || AudioStreamerIsPlaying(Vox_SpeechStreamer)) {
+	if (Debug_Quiet || !Audio_Device_Available() || !Vox_SpeechStreamer ||
+		AudioStreamerIsLocked(Vox_SpeechStreamer) || AudioStreamerIsPlaying(Vox_SpeechStreamer)) {
 #else
 	if (Init_DebugQuietByte || !Audio_Device_Available() || !Vox_SpeechStreamer || AudioStreamerIsPlaying(Vox_SpeechStreamer)) {
 #endif
@@ -400,7 +425,11 @@ void Speak_AI(void)
 		node->ListNodeRemove();
 #endif
 		if (Vox_PendingSpeech) {
+#ifdef RA2_MODERN_BUILD
+			Release_Vox_Node(Vox_PendingSpeech, true);
+#else
 			delete Vox_PendingSpeech;
+#endif
 			Vox_PendingSpeech = NULL;
 		}
 	} else {
@@ -416,7 +445,11 @@ void Speak_AI(void)
 			node->ListNodeRemove();
 #endif
 			if (Vox_PendingSpeech) {
+#ifdef RA2_MODERN_BUILD
+				Release_Vox_Node(Vox_PendingSpeech, true);
+#else
 				delete Vox_PendingSpeech;
+#endif
 				Vox_PendingSpeech = NULL;
 			}
 		} else if (Vox_PendingSpeech) {
@@ -550,8 +583,13 @@ int Aux_Stream_Init(void)
 		}
 	}
 	AudioStreamerSetName(Vox_TauntStreamer, "Taunt Stream");
+#ifdef RA2_MODERN_BUILD
+	AudioStreamerSetAttribs(Vox_TauntStreamer, AudioVoiceAttribs);
+	AudioStreamerSetFadeAttribs(Vox_TauntStreamer, AudioGroupAttribs2);
+#else
 	AudioStreamerSetAttribs(Vox_SpeechStreamer, AudioVoiceAttribs);
 	AudioStreamerSetFadeAttribs(Vox_SpeechStreamer, AudioGroupAttribs2);
+#endif
 	Vox_TauntHoldCount = 0;
 	return 1;
 }
@@ -625,7 +663,16 @@ void StopTaunt(void)
 VoxClass::VoxClass(char const * name)
 {
 	Volume = 1.0f;
+#ifdef RA2_MODERN_BUILD
+	if (name != NULL) {
+		strncpy(Name, name, sizeof(Name) - 1);
+		Name[sizeof(Name) - 1] = '\0';
+	} else {
+		Name[0] = '\0';
+	}
+#else
 	strcpy(Name, name);
+#endif
 	Files[0][0] = '\0';
 	Files[1][0] = '\0';
 	Files[2][0] = '\0';
@@ -768,7 +815,11 @@ VoxClass * VoxClass_From_Name(char const * name)
 // FUNCTION: GAMEMD 0x00753330
 char const * Vox_Name(VoxType vox)
 {
+#ifdef RA2_MODERN_BUILD
+	if (vox >= VOX_FIRST && vox < VoxArray.Count()) {
+#else
 	if (vox != VOX_NONE && vox < VoxArray.Count()) {
+#endif
 		return((char const *)VoxArray[vox]);
 	}
 	return("<none>");

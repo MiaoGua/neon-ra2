@@ -5,6 +5,7 @@
 
 #include "always.h"
 #ifdef RA2_MODERN_BUILD
+#include "auddsnd.h"
 #include "audmem.h"
 #endif
 #include "geometry.h"
@@ -257,6 +258,9 @@ void * VocClass::PlayGlobal(int voc, float volume, int panning, AudioController 
 	}
 
 	AudioEvent * event = NULL;
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+#endif
 	if (controller != NULL) {
 		event = controller->GetEvent();
 		if (event != NULL && AudioController::GetTypeForEvent(event) != type) {
@@ -270,10 +274,14 @@ void * VocClass::PlayGlobal(int voc, float volume, int panning, AudioController 
 	}
 
 	if (type != NULL) {
+#ifdef RA2_MODERN_BUILD
+		unsigned level = volume <= 0.0f ? 0u : (volume >= 1.0f ? 0x4000u : static_cast<unsigned>(volume * 16384.0f));
+#else
 		unsigned level = (unsigned)(volume * 16384.0f);
 		if (level >= 0x4000) {
 			level = 0x4000;
 		}
+#endif
 		if (event == NULL) {
 #ifdef RA2_MODERN_BUILD
 			event = AudioEventCreate(type);
@@ -306,6 +314,40 @@ void * VocClass::PlayAt(int voc, Coord const & coord, AudioController * controll
 		type = VocArray[voc]->Voc;
 	}
 
+#ifdef RA2_MODERN_BUILD
+	int panning = 0;
+	float volume = 0.0f;
+	if (type != NULL) {
+		volume = Volume_At(coord, &panning, type);
+	}
+	AudioServiceGuard guard;
+	if (controller != NULL) {
+		event = controller->GetEvent();
+		if (event != NULL && AudioController::GetTypeForEvent(event) != type) {
+			AudioEventKill(event);
+			event = NULL;
+		}
+	}
+	if (type != NULL) {
+		if (volume > 0.0f) {
+			unsigned level = volume >= 1.0f ? 0x4000u : static_cast<unsigned>(volume * 16384.0f);
+			if (event == NULL) {
+				event = AudioEventCreate(type);
+			}
+			if (event != NULL) {
+				AudioController::AdjustAudioEventVolume(event, level);
+				AudioController::AdjustAudioEventPanning(event, panning);
+			}
+		} else if (event != NULL) {
+			AudioEventKill(event);
+			event = NULL;
+		}
+	}
+	if (controller != NULL) {
+		controller->SetEvent(event, type);
+	}
+	return event;
+#else
 	if (controller != NULL) {
 		event = controller->GetEvent();
 		if (event != NULL && AudioController::GetTypeForEvent(event) != type) {
@@ -351,6 +393,7 @@ void * VocClass::PlayAt(int voc, Coord const & coord, AudioController * controll
 		controller->SetEvent(event, type);
 	}
 	return event;
+#endif
 }
 
 // FUNCTION: GAMEMD 0x00750AC0
@@ -420,6 +463,36 @@ AudioEvent * __fastcall UpdatePositionalSound(Coord const & coord, AudioControll
 {
 	AudioEvent * event = NULL;
 	if (controller != NULL) {
+#ifdef RA2_MODERN_BUILD
+		AudioEventClass * type = controller->GetEventType();
+		int panning = 0;
+		float volume = 0.0f;
+		if (type != NULL) {
+			volume = Volume_At(coord, &panning, type);
+		}
+		AudioServiceGuard guard;
+		event = controller->GetEvent();
+		type = controller->GetEventType();
+		if (type != NULL) {
+			if (volume > 0.0f) {
+				if (event == NULL && type->Audio_Event_Type_Loops_Forever() && Voc_VoicesEnabled) {
+					event = AudioEventCreate(type);
+					if (event != NULL) {
+						event->Audio_Event_Set_Flag_8();
+					}
+				}
+				if (event != NULL) {
+					unsigned level = volume >= 1.0f ? 0x4000u : static_cast<unsigned>(volume * 16384.0f);
+					AudioController::AdjustAudioEventVolume(event, level);
+					AudioController::AdjustAudioEventPanning(event, panning);
+				}
+			} else if (event != NULL) {
+				AudioEventKill(event);
+				event = NULL;
+			}
+		}
+		controller->SetEvent(event, type);
+#else
 		event = controller->GetEvent();
 		AudioEventClass * type = controller->GetEventType();
 		if (type != NULL) {
@@ -454,6 +527,7 @@ AudioEvent * __fastcall UpdatePositionalSound(Coord const & coord, AudioControll
 			}
 		}
 		controller->SetEvent(event, type);
+#endif
 	}
 	return event;
 }
@@ -466,6 +540,9 @@ void * VocClass::PlayIndexAtPos(int voc, Coord const & coord, int flag)
 	}
 
 #ifdef RA2_MODERN_BUILD
+	if (Voc_StaticSoundNodes == NULL) {
+		return NULL;
+	}
 	SoundNode * node = static_cast<SoundNode *>(MemoryPoolGetItem(Voc_StaticSoundNodes));
 #else
 	SoundNode * node = Voc_StaticSoundNodes->MemoryPoolGetItem();
@@ -500,6 +577,9 @@ void * VocClass::PlayIndexAtPos(int voc, Coord const & coord, int flag)
 void Sound_Service(void)
 {
 #ifdef RA2_MODERN_BUILD
+	if (!Voc_StaticSoundListHead.next) {
+		return;
+	}
 	SoundNode * node = (SoundNode *)ListFirstItem(&Voc_StaticSoundListHead);
 #else
 	SoundNode * node = (SoundNode *)Voc_StaticSoundListHead.ListFirstItem();
@@ -518,7 +598,9 @@ void Sound_Service(void)
 			if (type == NULL || !type->Audio_Event_Type_Loops_Forever()) {
 #ifdef RA2_MODERN_BUILD
 				ListNodeRemove(node);
-				MemoryPoolReturnItem(Voc_StaticSoundNodes, node);
+				if (Voc_StaticSoundNodes) {
+					MemoryPoolReturnItem(Voc_StaticSoundNodes, node);
+				}
 #else
 				node->ListNodeRemove();
 				Voc_StaticSoundNodes->MemoryPoolReturnItem(node);
@@ -534,6 +616,9 @@ void Sound_Service(void)
 void __fastcall EndStaticSoundsAt(Coord const * coord, int mask)
 {
 #ifdef RA2_MODERN_BUILD
+	if (!coord || !Voc_StaticSoundListHead.next) {
+		return;
+	}
 	SoundNode * node = (SoundNode *)ListFirstItem(&Voc_StaticSoundListHead);
 #else
 	SoundNode * node = (SoundNode *)Voc_StaticSoundListHead.ListFirstItem();
@@ -554,6 +639,9 @@ void __fastcall EndStaticSoundsAt(Coord const * coord, int mask)
 void Sound_Clear_Static(void)
 {
 #ifdef RA2_MODERN_BUILD
+	if (!Voc_StaticSoundListHead.next) {
+		return;
+	}
 	SoundNode * node = (SoundNode *)ListFirstItem(&Voc_StaticSoundListHead);
 #else
 	SoundNode * node = (SoundNode *)Voc_StaticSoundListHead.ListFirstItem();
@@ -567,7 +655,9 @@ void Sound_Clear_Static(void)
 		node->Controller.Stop();
 #ifdef RA2_MODERN_BUILD
 		ListNodeRemove(node);
-		MemoryPoolReturnItem(Voc_StaticSoundNodes, node);
+		if (Voc_StaticSoundNodes) {
+			MemoryPoolReturnItem(Voc_StaticSoundNodes, node);
+		}
 #else
 		node->ListNodeRemove();
 		Voc_StaticSoundNodes->MemoryPoolReturnItem(node);
@@ -606,6 +696,9 @@ void SoundNode::Resume(void)
 void Sound_Pause_All(void)
 {
 #ifdef RA2_MODERN_BUILD
+	if (!Voc_StaticSoundListHead.next) {
+		return;
+	}
 	SoundNode * node = (SoundNode *)ListFirstItem(&Voc_StaticSoundListHead);
 #else
 	SoundNode * node = (SoundNode *)Voc_StaticSoundListHead.ListFirstItem();
@@ -628,6 +721,9 @@ void Sound_Pause_All(void)
 void Sound_Resume_All(void)
 {
 #ifdef RA2_MODERN_BUILD
+	if (!Voc_StaticSoundListHead.next) {
+		return;
+	}
 	SoundNode * node = (SoundNode *)ListFirstItem(&Voc_StaticSoundListHead);
 #else
 	SoundNode * node = (SoundNode *)Voc_StaticSoundListHead.ListFirstItem();
@@ -649,6 +745,11 @@ void LoadVocDefinitions(INIClass & ini)
 	char name[32];
 
 #ifdef RA2_MODERN_BUILD
+	if (Voc_StaticSoundNodes != NULL) {
+		Sound_Clear_Static();
+		MemoryPoolDestroy(Voc_StaticSoundNodes);
+		Voc_StaticSoundNodes = NULL;
+	}
 	ListInit(&Voc_StaticSoundListHead);
 	Voc_StaticSoundNodes = MemoryPoolCreate(200, sizeof(SoundNode));
 #else
@@ -794,14 +895,14 @@ char const * VocClass::Name(void)
 HRESULT __fastcall Voc_Static_Save(IStream * stream)
 {
 #ifdef RA2_MODERN_BUILD
-	int count = ListCountItems(&Voc_StaticSoundListHead);
+	int count = Voc_StaticSoundListHead.next ? ListCountItems(&Voc_StaticSoundListHead) : 0;
 #else
 	int count = Voc_StaticSoundListHead.ListCountItems();
 #endif
 	HRESULT result = stream->Write(&count, sizeof(count), NULL);
 	if (SUCCEEDED(result)) {
 #ifdef RA2_MODERN_BUILD
-		SoundNode * node = (SoundNode *)ListFirstItem(&Voc_StaticSoundListHead);
+		SoundNode * node = Voc_StaticSoundListHead.next ? (SoundNode *)ListFirstItem(&Voc_StaticSoundListHead) : NULL;
 #else
 		SoundNode * node = (SoundNode *)Voc_StaticSoundListHead.ListFirstItem();
 #endif

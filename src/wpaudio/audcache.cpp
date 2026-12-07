@@ -5,6 +5,97 @@
 #include "always.h"
 #include "audcache.h"
 #include <string.h>
+#ifdef RA2_MODERN_BUILD
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+constexpr uint64_t kAudioCacheIndexMagic = 0x5241324143484958ULL;
+
+struct AudioCacheIndex
+{
+	std::vector<AudioCacheItem *> direct;
+	std::unordered_map<int, AudioCacheItem *> overflow;
+
+	explicit AudioCacheIndex(AudioIDXData * bag)
+	{
+		if (bag && bag->SampleCount > 0 && bag->SampleCount <= 65536) {
+			direct.resize(static_cast<size_t>(bag->SampleCount), nullptr);
+		}
+		overflow.reserve(64);
+	}
+
+	AudioCacheItem * Get(int id) const
+	{
+		if (id >= 0 && static_cast<size_t>(id) < direct.size()) {
+			return direct[static_cast<size_t>(id)];
+		}
+		auto it = overflow.find(id);
+		return it != overflow.end() ? it->second : nullptr;
+	}
+
+	void Set(int id, AudioCacheItem * item)
+	{
+		if (id >= 0 && static_cast<size_t>(id) < direct.size()) {
+			direct[static_cast<size_t>(id)] = item;
+			return;
+		}
+		overflow[id] = item;
+	}
+
+	void Remove(int id, AudioCacheItem * item)
+	{
+		if (id >= 0 && static_cast<size_t>(id) < direct.size()) {
+			if (direct[static_cast<size_t>(id)] == item) {
+				direct[static_cast<size_t>(id)] = nullptr;
+			}
+			return;
+		}
+		auto it = overflow.find(id);
+		if (it != overflow.end() && it->second == item) {
+			overflow.erase(it);
+		}
+	}
+
+	void Clear()
+	{
+		std::fill(direct.begin(), direct.end(), nullptr);
+		overflow.clear();
+	}
+};
+
+struct AudioCacheIndexSlot
+{
+	uint64_t magic;
+	AudioCacheIndex * index;
+};
+
+static_assert(sizeof(AudioCacheIndexSlot) <= sizeof(AudioCache::Reserved));
+
+AudioCacheIndex * GetCacheIndex(AudioCache * cache)
+{
+	if (!cache) {
+		return nullptr;
+	}
+	AudioCacheIndexSlot slot{};
+	memcpy(&slot, cache->Reserved, sizeof(slot));
+	return slot.magic == kAudioCacheIndexMagic ? slot.index : nullptr;
+}
+
+void SetCacheIndex(AudioCache * cache, AudioCacheIndex * index)
+{
+	AudioCacheIndexSlot slot{};
+	if (index) {
+		slot.magic = kAudioCacheIndexMagic;
+		slot.index = index;
+	}
+	memcpy(cache->Reserved, &slot, sizeof(slot));
+}
+
+}
+#endif
 
 // FUNCTION: GAMEMD 0x004019E0
 AudioCache * __fastcall AudioCacheCreate(AudioIDXData * bag, int cacheSize, int maxItems, int frameSize)
@@ -23,6 +114,9 @@ AudioCache * __fastcall AudioCacheCreate(AudioIDXData * bag, int cacheSize, int 
 	cache->framePool = MemoryPoolCreate(pages, frameBytes);
 	cache->itemPool = MemoryPoolCreate(maxItems, sizeof(AudioCacheItem));
 	ListInit(&cache->items);
+#ifdef RA2_MODERN_BUILD
+	SetCacheIndex(cache, new AudioCacheIndex(bag));
+#endif
 
 	if (!cache->framePool || !cache->itemPool) {
 		AudioCacheDestroy(cache);
@@ -45,12 +139,30 @@ void __fastcall AudioCacheDestroy(AudioCache * cache)
 	if (cache->itemPool) {
 		MemoryPoolDestroy(cache->itemPool);
 	}
+#ifdef RA2_MODERN_BUILD
+	if (AudioCacheIndex * index = GetCacheIndex(cache)) {
+		delete index;
+		SetCacheIndex(cache, nullptr);
+	}
+#endif
 	delete cache;
 }
 
 // FUNCTION: GAMEMD 0x00401BB0
 AudioCacheItem * __fastcall AudioCacheGetItem(AudioCache * cache, int id)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!cache) {
+		return nullptr;
+	}
+	if (AudioCacheIndex * index = GetCacheIndex(cache)) {
+		AudioCacheItem * item = index->Get(id);
+		if (item && item->id == id && item->valid) {
+			return item;
+		}
+		return nullptr;
+	}
+#endif
 	AudioCacheItem * item;
 	AudioCacheItem * head;
 
@@ -69,6 +181,14 @@ void __fastcall AudioCacheInvalidate(AudioCache * cache)
 	AudioCacheItem * item;
 	AudioCacheItem * head;
 
+#ifdef RA2_MODERN_BUILD
+	if (!cache) {
+		return;
+	}
+	if (AudioCacheIndex * index = GetCacheIndex(cache)) {
+		index->Clear();
+	}
+#endif
 	item = head = (AudioCacheItem *)&cache->items;
 	while ((item = (AudioCacheItem *)item->nd.next) != head) {
 		item->valid = 0;
@@ -151,9 +271,17 @@ AudioCacheItem * __fastcall AudioCacheLoadItem(AudioCache * cache, int id)
 			cache->bag->GetSampleInformation(item->id, &item->format);
 			ListNodeAppend(&cache->items, &item->nd);
 			item->valid = 1;
+#ifdef RA2_MODERN_BUILD
+			if (AudioCacheIndex * index = GetCacheIndex(cache)) {
+				index->Set(item->id, item);
+			}
+#endif
 			cache->bag->ClearCurrentSample();
 			return item;
 		}
+#ifdef RA2_MODERN_BUILD
+		cache->bag->ClearCurrentSample();
+#endif
 		AudioCacheItemFree(item);
 	}
 	return 0;
@@ -196,6 +324,13 @@ int __fastcall AudioCacheItemInUse(AudioCacheItem * item)
 // FUNCTION: GAMEMD 0x00401FC0
 void __fastcall AudioCacheItemFree(AudioCacheItem * item)
 {
+#ifdef RA2_MODERN_BUILD
+	if (item && item->cache) {
+		if (AudioCacheIndex * index = GetCacheIndex(item->cache)) {
+			index->Remove(item->id, item);
+		}
+	}
+#endif
 	if (ListNodeInList(&item->nd)) {
 		ListNodeRemove(&item->nd);
 	}

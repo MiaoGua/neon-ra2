@@ -98,7 +98,13 @@ bool ThemeControl::Fill_In(CCINIClass & ini)
 		while (*ptr == '$' || *ptr == '#') {
 			ptr++;
 		}
+#ifdef RA2_MODERN_BUILD
+		if (ptr != Sound) {
+			memmove(Sound, ptr, strlen(ptr) + 1);
+		}
+#else
 		strcpy(Sound, ptr);
+#endif
 		Scenario = ini.Get_Int(Name, "Scenario", Scenario);
 		Normal = ini.Get_Bool(Name, "Normal", Normal);
 		Repeat = ini.Get_Bool(Name, "Repeat", Repeat);

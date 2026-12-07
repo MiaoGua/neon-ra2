@@ -5,6 +5,7 @@
 #include "always.h"
 #ifdef RA2_MODERN_BUILD
 #include "audbag.h"
+#include "auddsnd.h"
 #include "audplay.h"
 #include "audevent.h"
 #include "ion.h"
@@ -244,6 +245,13 @@ void Audio_Shutdown(void)
 		ScoresMix = NULL;
 	}
 	if (AudioMainDevice) {
+#ifdef RA2_MODERN_BUILD
+		{
+			AudioServiceGuard guard;
+			AudioMasterData = AudioMainDevice->Attribs;
+			Audio_Global_Levels = &AudioMasterData;
+		}
+#endif
 		AudioDeviceDestroy(AudioMainDevice);
 		AudioMainDevice = NULL;
 	}
@@ -270,6 +278,13 @@ int Audio_Open_Device(void)
 
 	AudioMainDevice = AudioOpenDevice(-1, &format);
 	if (AudioMainDevice && AudioDeviceCreateChannels(AudioMainDevice, 0x10) == 0x10) {
+#ifdef RA2_MODERN_BUILD
+		{
+			AudioServiceGuard guard;
+			AudioMainDevice->Attribs = AudioMasterData;
+			Audio_Global_Levels = &AudioMainDevice->Attribs;
+		}
+#endif
 		return 1;
 	}
 #ifdef RA2_MODERN_BUILD
@@ -285,6 +300,13 @@ int Audio_Open_Device(void)
 void Audio_Close_Device(void)
 {
 	if (AudioMainDevice) {
+#ifdef RA2_MODERN_BUILD
+		{
+			AudioServiceGuard guard;
+			AudioMasterData = AudioMainDevice->Attribs;
+			Audio_Global_Levels = &AudioMasterData;
+		}
+#endif
 		AudioDeviceDestroy(AudioMainDevice);
 		AudioMainDevice = NULL;
 	}
@@ -448,17 +470,39 @@ void AudioLevelFadeTo(AudioLevel * level, int newLevel)
 // FUNCTION: GAMEMD 0x00407090
 int __fastcall AudioLevelIsFading(AudioLevel * level)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!level) {
+		return 0;
+	}
+	AudioServiceGuard guard;
+#endif
 	return level->level != level->newLevel;
 }
 
 // FUNCTION: GAMEMD 0x004070B0
 void __fastcall AudioLevelWaitFade(AudioLevel * level)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!level) {
+		return;
+	}
+	TimeStamp duration;
+	{
+		AudioServiceGuard guard;
+		duration = level->duration;
+	}
+	TimeStamp end = AudioGetTime() + duration;
+
+	while (AudioLevelIsFading(level) && AudioGetTime() < end) {
+		Call_Back();
+	}
+#else
 	TimeStamp end = AudioGetTime() + level->duration;
 
 	while (level->level != level->newLevel && AudioGetTime() < end) {
 		Call_Back();
 	}
+#endif
 }
 
 // Unidentified zero-initialized storage bounded by the neighboring retail symbols.

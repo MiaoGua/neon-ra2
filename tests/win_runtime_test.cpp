@@ -26,13 +26,20 @@ LRESULT CALLBACK Windows_Procedure(HWND, UINT, WPARAM, LPARAM);
 #include "volinfo.h"
 #ifdef RA2_MODERN_BUILD
 #include "_map.h"
+#include "ahandle.h"
+#include "audcache.h"
 #include "auddsnd.h"
 #include "audbag.h"
 #include "audevent.h"
+#include "audstrm.h"
 #include "ccfile.h"
+#include "ccini.h"
+#include "ccrand.h"
 #include "ramfile.h"
+#include "theme.h"
 #include "voc.h"
 #include "vox.h"
+#include "vqaplayp.h"
 #include "_rect.h"
 #include "_rules.h"
 #include "classfactory.h"
@@ -62,9 +69,28 @@ void AudioServiceAllEvents();
 void AudioKillAllEvents();
 void AudioEventCloseDown();
 extern int AudioEventsCount;
+extern ListHead Vox_QueuedInterrupts;
 extern ListHead Vox_CriticalSpeechQueue;
+extern ListHead Vox_SpeechQueuesByPriority[4];
 extern int Vox_NextSpeechId;
+extern int Vox_SpeechQueuesInitialized;
+extern AudioStreamer * Vox_SpeechStreamer;
+extern AudioStreamer * Vox_TauntStreamer;
+extern AudioDevice * AudioMainDevice;
+extern AudioAttribs AudioMasterData;
+namespace Randomizer { extern Random2Class Global; }
 void __fastcall Speech_Enqueue(VoxClass * vox, int type, int priority);
+char const * Vox_Name(VoxType vox);
+void Flush_Speech(void);
+void Aux_Stream_Shutdown(void);
+void Audio_Close_Device(void);
+void AudioLoseFocus(void);
+void AudioRegainFocus(void);
+void __fastcall AUD_service_attribs(AudioDevice * dev);
+int __fastcall audioEventNextSample(AudioChannel * chan);
+void __fastcall RA2_BindChannelTestBuffer(AudioChannel * chan, LPDIRECTSOUNDBUFFER dsbuf);
+AudioChannel * __fastcall AudioDeviceGetChannelForFormat(AudioDevice * dev, int type, AudioFormat const * preferred);
+long __cdecl RA2_VQA_LoadAudioChunk(int kind, VQAHandleP * vqap, unsigned long iffsize);
 #endif
 
 #include <atomic>
@@ -1218,6 +1244,892 @@ bool Test_Packed_Wide_Strings(void)
 	std::printf("  PASS\n");
 	return true;
 }
+
+class MockDirectSoundBuffer final : public IDirectSoundBuffer
+{
+public:
+	LONG lastVolume = 0;
+	LONG lastPan = 0;
+	DWORD lastFreq = 0;
+
+	STDMETHOD(QueryInterface)(REFIID, LPVOID * out) override { if (out) *out = nullptr; return E_NOINTERFACE; }
+	STDMETHOD_(ULONG, AddRef)() override { return 1; }
+	STDMETHOD_(ULONG, Release)() override { return 1; }
+	STDMETHOD(GetCaps)(LPDSBCAPS) override { return DS_OK; }
+	STDMETHOD(GetCurrentPosition)(LPDWORD p, LPDWORD w) override { if (p) *p = 0; if (w) *w = 0; return DS_OK; }
+	STDMETHOD(GetFormat)(LPWAVEFORMATEX, DWORD, LPDWORD) override { return DS_OK; }
+	STDMETHOD(GetVolume)(LPLONG v) override { if (v) *v = lastVolume; return DS_OK; }
+	STDMETHOD(GetPan)(LPLONG p) override { if (p) *p = lastPan; return DS_OK; }
+	STDMETHOD(GetFrequency)(LPDWORD f) override { if (f) *f = lastFreq; return DS_OK; }
+	STDMETHOD(GetStatus)(LPDWORD s) override { if (s) *s = 0; return DS_OK; }
+	STDMETHOD(Initialize)(LPDIRECTSOUND, LPCDSBUFFERDESC) override { return DS_OK; }
+	STDMETHOD(Lock)(DWORD, DWORD, LPVOID *, LPDWORD, LPVOID *, LPDWORD, DWORD) override { return DSERR_GENERIC; }
+	STDMETHOD(Play)(DWORD, DWORD, DWORD) override { return DS_OK; }
+	STDMETHOD(SetCurrentPosition)(DWORD) override { return DS_OK; }
+	STDMETHOD(SetFormat)(LPCWAVEFORMATEX) override { return DS_OK; }
+	STDMETHOD(SetVolume)(LONG v) override { lastVolume = v; return DS_OK; }
+	STDMETHOD(SetPan)(LONG p) override { lastPan = p; return DS_OK; }
+	STDMETHOD(SetFrequency)(DWORD f) override { lastFreq = f; return DS_OK; }
+	STDMETHOD(Stop)() override { return DS_OK; }
+	STDMETHOD(Unlock)(LPVOID, DWORD, LPVOID, DWORD) override { return DS_OK; }
+	STDMETHOD(Restore)() override { return DS_OK; }
+};
+
+bool Test_Audio_Random_Isolation()
+{
+	std::printf("[TEST 15] AudioRandomPick private PRNG isolation vs Randomizer::Global...\n");
+	struct Random2Probe : Random2Class {
+		using Random2Class::Index1;
+		using Random2Class::Index2;
+		using Random2Class::Table;
+	};
+	struct GlobalRngScope {
+		Random2Class saved = Randomizer::Global;
+		~GlobalRngScope() { Randomizer::Global = saved; }
+	} rngScope;
+
+	Randomizer::Global = Random2Class(0x13579BDFu);
+	Random2Class expected(0x13579BDFu);
+
+	AudioChannelDriver mockDrv{};
+	mockDrv.lock = mockDrv.unlock = [](AudioChannel *) { return vNO_ERROR; };
+	AudioDevice dev{};
+	dev.driver = &mockDrv;
+	ListInit(&dev.channelList);
+	LockInit(&dev.channelAccess);
+
+	AudioCacheItem items[4]{};
+	for (auto & item : items) {
+		AudioSampleInit(&item.sample);
+	}
+	AudioEventClass eclass{};
+	eclass.Control = AUDIO_EVENT_CTRL_RANDOM | AUDIO_EVENT_CTRL_LOOP;
+	eclass.MinDelay = 40;
+	eclass.MaxDelay = 80;
+	eclass.NumSamples = 4;
+	eclass.SamplesOK = 1;
+
+	std::atomic<bool> go{false};
+	std::atomic<bool> workersOk{true};
+	std::vector<std::thread> workers;
+	for (int t = 0; t < 4; ++t) {
+		workers.emplace_back([&]() {
+			AudioEvent ev{};
+			ev.eclass = &eclass;
+			for (int k = 0; k < 4; ++k) {
+				ev.item[k] = &items[k];
+				ev.sequence[k] = k;
+			}
+			ev.numItems = 4;
+			ev.numSequence = 4;
+			AudioChannel ch{};
+			ch.Device = &dev;
+			ch.driver = &mockDrv;
+			ch.Data = &ev;
+			while (!go.load(std::memory_order_acquire)) {
+			}
+			for (int i = 0; i < 4000; ++i) {
+				AudioServiceGuard guard;
+				if (audioEventNextSample(&ch) != vNO_ERROR) {
+					workersOk.store(false, std::memory_order_relaxed);
+				}
+				if (ev.delay < 40u || ev.delay > 80u) {
+					workersOk.store(false, std::memory_order_relaxed);
+				}
+			}
+		});
+	}
+	go.store(true, std::memory_order_release);
+
+	auto const & globalProbe = static_cast<Random2Probe const &>(Randomizer::Global);
+	auto const & expectedProbe = static_cast<Random2Probe const &>(expected);
+	bool sequenceExact = true;
+	for (int i = 0; i < 10000; ++i) {
+		int const actual = Randomizer::Global(-500, 500);
+		int const ref = expected(-500, 500);
+		if (actual != ref ||
+			globalProbe.Index1 < 0 || globalProbe.Index1 >= 250 ||
+			globalProbe.Index2 < 0 || globalProbe.Index2 >= 250) {
+			sequenceExact = false;
+			break;
+		}
+	}
+	for (auto & th : workers) {
+		th.join();
+	}
+
+	TEST_CHECK(workersOk.load() && sequenceExact, "Concurrent audioEventNextSample raced or perturbed Randomizer::Global");
+	TEST_CHECK(globalProbe.Index1 == expectedProbe.Index1 &&
+		globalProbe.Index2 == expectedProbe.Index2 &&
+		std::memcmp(globalProbe.Table, expectedProbe.Table, sizeof(expectedProbe.Table)) == 0,
+		"Randomizer::Global internal state diverged under audio PRNG load");
+	TEST_CHECK(_CrtCheckMemory(), "Heap valid after concurrent AudioRandomPick stress");
+	std::printf("  PASS\n");
+	return true;
+}
+
+bool Test_VQA_Audio_X64_And_Timer_Sync()
+{
+	std::printf("[TEST 16] VQA Open_Audio_Handler native param size, TIME_KILL_SYNCHRONOUS & SND bounds...\n");
+	TEST_CHECK(sizeof(AhandleInitParams) == (sizeof(void *) == 8 ? 24u : 16u),
+		"Unexpected AhandleInitParams size");
+
+	struct MainDeviceScope {
+		AudioDevice * saved = AudioMainDevice;
+		AudioDevice dummy{};
+		MainDeviceScope() {
+			if (!AudioMainDevice) {
+				ListInit(&dummy.channelList);
+				LockInit(&dummy.channelAccess);
+				LockInit(&dummy.lock);
+				AudioMainDevice = &dummy;
+			}
+		}
+		~MainDeviceScope() { AudioMainDevice = saved; }
+	} devScope;
+
+	for (int iter = 0; iter < 16; ++iter) {
+		auto vqap = std::make_unique<VQAHandleP>();
+		std::memset(vqap.get(), 0, sizeof(VQAHandleP));
+		std::vector<unsigned char> audBuf(8192, 0);
+		std::vector<unsigned char> tempBuf(4096, 0);
+		std::vector<unsigned char> hmiBuf(2048, 0);
+		bool isLoaded[4] = {};
+		short repeats[4] = {};
+
+		vqap->AudioHandleIndex = -1;
+		vqap->SampleRate = 22050;
+		vqap->Channels = 2;
+		vqap->BitsPerSample = 16;
+		vqap->FrameRate = 15;
+		vqap->Config.FrameRate = 15;
+		vqap->Config.AudioRate = -1;
+		vqap->Config.Volume = 0x7FFF;
+		vqap->Config.HMIBufSize = 2048;
+		vqap->Config.AudioBufSize = 8192;
+		vqap->Config.OptionFlags = VQAOPTF_AUDIO;
+		vqap->Config.AudioHandler = Stream_Audio_Handler;
+		vqap->Audio.Buffer = audBuf.data();
+		vqap->Audio.TempBuf = tempBuf.data();
+		vqap->Audio.TempBufSize = static_cast<unsigned long>(tempBuf.size());
+		vqap->Audio.HMIBuffer = hmiBuf.data();
+		vqap->Audio.IsLoaded = isLoaded;
+		vqap->Audio.BlockRepeats = repeats;
+		vqap->Audio.NumAudBlocks = 4;
+
+		TEST_CHECK(VQA_OpenAudio(vqap.get()) == VQAERR_NONE, "VQA_OpenAudio rejected native AhandleInitParams");
+		TEST_CHECK((vqap->Audio.Flags & VQAAUDF_MODLOCKED) != 0, "VQA_OpenAudio must set VQAAUDF_MODLOCKED");
+		Sleep((iter % 4 == 0) ? 18 : 2);
+		VQA_CloseAudio(vqap.get());
+		TEST_CHECK((vqap->Audio.Flags & VQAAUDF_MODLOCKED) == 0, "VQA_CloseAudio must clear VQAAUDF_MODLOCKED");
+		std::memset(vqap.get(), 0xFE, sizeof(VQAHandleP));
+		vqap.reset();
+	}
+	Sleep(25);
+	TEST_CHECK(_CrtCheckMemory(), "Heap valid after rapid VQA timer open/close cycles");
+
+	// Verify second VQA open failure cannot close or touch the first movie's active slot,
+	// and failed VQA_StartAudio does not set VQAAUDF_ISPLAYING.
+	{
+		auto initMovie = [](VQAHandleP & m, unsigned char * ab, unsigned char * tb, unsigned char * hb, bool * il, short * br) {
+			std::memset(&m, 0, sizeof(VQAHandleP));
+			m.SampleRate = 22050;
+			m.Channels = 2;
+			m.BitsPerSample = 16;
+			m.FrameRate = 15;
+			m.Config.FrameRate = 15;
+			m.Config.AudioRate = -1;
+			m.Config.Volume = 0x7FFF;
+			m.Config.HMIBufSize = 2048;
+			m.Config.AudioBufSize = 8192;
+			m.Config.OptionFlags = VQAOPTF_AUDIO;
+			m.Config.AudioHandler = Stream_Audio_Handler;
+			m.Audio.Buffer = ab;
+			m.Audio.TempBuf = tb;
+			m.Audio.TempBufSize = 4096;
+			m.Audio.HMIBuffer = hb;
+			m.Audio.IsLoaded = il;
+			m.Audio.BlockRepeats = br;
+			m.Audio.NumAudBlocks = 4;
+		};
+		std::vector<unsigned char> ab1(8192, 0), tb1(4096, 0), hb1(2048, 0);
+		std::vector<unsigned char> ab2(8192, 0), tb2(4096, 0), hb2(2048, 0);
+		bool il1[4] = {}, il2[4] = {};
+		short br1[4] = {}, br2[4] = {};
+		VQAHandleP movie1{}, movie2{}, movie3{};
+		initMovie(movie1, ab1.data(), tb1.data(), hb1.data(), il1, br1);
+		initMovie(movie2, ab2.data(), tb2.data(), hb2.data(), il2, br2);
+		initMovie(movie3, ab2.data(), tb2.data(), hb2.data(), il2, br2);
+
+		TEST_CHECK(VQA_OpenAudio(&movie1) == VQAERR_NONE && movie1.AudioHandleIndex == 0,
+			"Primary VQA movie must acquire slot 0");
+		TEST_CHECK(movie2.AudioHandleIndex == 0 && VQA_OpenAudio(&movie2) == VQAERR_AUDIO &&
+			movie2.AudioHandleIndex == -1,
+			"Second VQA movie must fail cleanly and mark AudioHandleIndex unowned");
+		movie2.AudioHandleIndex = 0;
+		VQA_StopAudio(&movie2);
+		VQA_CloseAudio(&movie2);
+		TEST_CHECK(VQA_OpenAudio(&movie3) == VQAERR_AUDIO,
+			"Failed second VQA movie cleanup must NOT close primary movie's active slot 0");
+
+		VQA_StartAudio(&movie1);
+		TEST_CHECK((movie1.Audio.Flags & VQAAUDF_ISPLAYING) == 0,
+			"VQA_StartAudio without DirectSound buffer must not set VQAAUDF_ISPLAYING");
+		VQA_CloseAudio(&movie1);
+
+		TEST_CHECK(VQA_OpenAudio(&movie3) == VQAERR_NONE,
+			"Slot 0 must become reusable after actual owner closes");
+		VQA_CloseAudio(&movie3);
+	}
+
+	// Verify Load_SND0/1/2 reject oversized/truncated chunks and overrunning ZAP bitstreams.
+	{
+		VQAHandleP vqap{};
+		std::vector<unsigned char> audBuf(512 + 32, 0xA5);
+		std::vector<unsigned char> tempBuf(256 + 32, 0x5A);
+		bool isLoaded[2] = {};
+		vqap.BitsPerSample = 16;
+		vqap.Channels = 1;
+		vqap.Config.OptionFlags = VQAOPTF_AUDIO;
+		vqap.Config.AudioBufSize = 512;
+		vqap.Config.HMIBufSize = 256;
+		vqap.Audio.Buffer = audBuf.data() + 16;
+		vqap.Audio.TempBuf = tempBuf.data() + 16;
+		vqap.Audio.TempBufSize = 256;
+		vqap.Audio.IsLoaded = isLoaded;
+		vqap.Audio.NumAudBlocks = 2;
+		vqap.Config.StreamHandler = [](VQAHandle *, long action, void * buf, long nbytes) -> long {
+			if (action == VQACMD_READ && buf && nbytes == static_cast<long>(sizeof(ZAPHeader))) {
+				ZAPHeader hdr{4096, 1024};
+				std::memcpy(buf, &hdr, sizeof(hdr));
+				return 0;
+			}
+			return 0;
+		};
+
+		TEST_CHECK(RA2_VQA_LoadAudioChunk(0, &vqap, 2048) == VQAERR_NOBUFFER, "Load_SND0 must reject oversized chunk");
+		TEST_CHECK(RA2_VQA_LoadAudioChunk(1, &vqap, 2) == VQAERR_READ, "Load_SND1 must reject chunk smaller than ZAPHeader");
+		TEST_CHECK(RA2_VQA_LoadAudioChunk(1, &vqap, 1028) == VQAERR_NOBUFFER, "Load_SND1 must reject oversized ZAP chunk");
+		TEST_CHECK(RA2_VQA_LoadAudioChunk(2, &vqap, 1024) == VQAERR_NOBUFFER, "Load_SND2 must reject oversized ADPCM chunk");
+
+		// Raw SND1 (UnCompSize == CompSize == 64) with iffsize=36 (only 32 payload bytes) must fail.
+		vqap.Config.StreamHandler = [](VQAHandle *, long action, void * buf, long nbytes) -> long {
+			if (action == VQACMD_READ && buf && nbytes == static_cast<long>(sizeof(ZAPHeader))) {
+				ZAPHeader hdr{64, 64};
+				std::memcpy(buf, &hdr, sizeof(hdr));
+				return 0;
+			}
+			if (action == VQACMD_READ && buf && nbytes > 0) {
+				std::memset(buf, 0x80, static_cast<size_t>(nbytes));
+				return 0;
+			}
+			return 0;
+		};
+		TEST_CHECK(RA2_VQA_LoadAudioChunk(1, &vqap, 36) == VQAERR_READ,
+			"Load_SND1 must reject raw ZAP chunk when iffsize payload is smaller than CompSize");
+
+		// Compressed SND1 claiming CompSize=4 whose ZAP opcode requests a 32-byte raw packet must fail bounded decode.
+		vqap.Config.StreamHandler = [](VQAHandle *, long action, void * buf, long nbytes) -> long {
+			if (action == VQACMD_READ && buf && nbytes == static_cast<long>(sizeof(ZAPHeader))) {
+				ZAPHeader hdr{128, 4};
+				std::memcpy(buf, &hdr, sizeof(hdr));
+				return 0;
+			}
+			if (action == VQACMD_READ && buf && nbytes > 0) {
+				std::memset(buf, 0x9F, static_cast<size_t>(nbytes)); // op=2, sub=31 -> 32-byte literal packet > CompSize=4
+				return 0;
+			}
+			return 0;
+		};
+		TEST_CHECK(RA2_VQA_LoadAudioChunk(1, &vqap, 40) == VQAERR_READ,
+			"Load_SND1 must reject ZAP bitstream that reads past CompSize");
+
+		// Valid overlapping SND1 (UnCompSize=512 == AudioBufSize, CompSize=8 -> RLE of 0x81) must decode cleanly.
+		vqap.Audio.AudBufPos = 0;
+		vqap.Config.StreamHandler = [](VQAHandle *, long action, void * buf, long nbytes) -> long {
+			if (action == VQACMD_READ && buf && nbytes == static_cast<long>(sizeof(ZAPHeader))) {
+				ZAPHeader hdr{512, 9};
+				std::memcpy(buf, &hdr, sizeof(hdr));
+				return 0;
+			}
+			if (action == VQACMD_READ && buf && nbytes >= 9) {
+				auto * p = static_cast<unsigned char *>(buf);
+				p[0] = 0xA1; // op=2, small delta +1 -> 0x81 (1 byte output)
+				for (int k = 1; k <= 8; ++k) {
+					p[k] = 0xFF; // op=3, RLE 64 bytes of prev (0x81)
+				}
+				return 0;
+			}
+			return 0;
+		};
+		TEST_CHECK(RA2_VQA_LoadAudioChunk(1, &vqap, 14) == VQAERR_NONE && vqap.Audio.AudBufPos == 512 &&
+			vqap.Audio.Buffer[0] == 0x81 && vqap.Audio.Buffer[511] == 0x81,
+			"Valid overlapping Load_SND1 ZAP chunk failed to decode cleanly");
+
+		for (int g = 0; g < 16; ++g) {
+			TEST_CHECK(audBuf[g] == 0xA5 && audBuf[512 + 16 + g] == 0xA5 &&
+				tempBuf[g] == 0x5A && tempBuf[256 + 16 + g] == 0x5A, "Load_SND guard bytes clobbered");
+		}
+	}
+
+	std::printf("  PASS\n");
+	return true;
+}
+
+bool Test_AudioLevel_Concurrency_And_Update_Clamp()
+{
+	std::printf("[TEST 17] Concurrent AudioLevel/Focus guards & out-of-range audioUpdate clamping...\n");
+	InitAudioTimer();
+
+	AudioDevice dev{};
+	dev.driver = AudioSystemDSD->driver;
+	dev.DefaultFormat.Channels = 2;
+	dev.DefaultFormat.SampleWidth = 2;
+	dev.DefaultFormat.Rate = 22050;
+	ListInit(&dev.channelList);
+	LockInit(&dev.channelAccess);
+	AudioAttribsInit(&dev.Attribs);
+	dev.deviceHandler = [](AudioDevice *) { return vNO_ERROR; };
+
+	TEST_CHECK(AudioSystemDSD->driver->update(nullptr) == ERROR_CODE_FAIL, "audioUpdate(nullptr) must fail cleanly");
+	AudioChannel * chan = audioChannelCreate(&dev);
+	TEST_CHECK(chan != nullptr, "Create channel for audioUpdate clamp test");
+	TEST_CHECK(AudioSystemDSD->driver->update(chan) == ERROR_CODE_FAIL, "audioUpdate with null dsbuf must fail cleanly");
+
+	MockDirectSoundBuffer mockBuf;
+	RA2_BindChannelTestBuffer(chan, &mockBuf);
+
+	chan->attribs.VolumeLevel.level = -500 << AUDIO_LEVEL_SCALE;
+	chan->attribs.PanPosition.level = -500 << AUDIO_LEVEL_SCALE;
+	TEST_CHECK(AudioSystemDSD->driver->update(chan) == vNO_ERROR, "audioUpdate negative clamp call");
+	TEST_CHECK(mockBuf.lastVolume == -10000 && mockBuf.lastPan == -10000,
+		"Negative volume/pan must clamp to -10000 dB / full left");
+
+	chan->attribs.VolumeLevel.level = 0x6000 << AUDIO_LEVEL_SCALE;
+	chan->attribs.PanPosition.level = 0x6000 << AUDIO_LEVEL_SCALE;
+	TEST_CHECK(AudioSystemDSD->driver->update(chan) == vNO_ERROR, "audioUpdate >0x4000 clamp call");
+	TEST_CHECK(mockBuf.lastVolume == 0 && mockBuf.lastPan == 10000,
+		">0x4000 volume/pan must clamp to 0 dB / full right");
+
+	AudioLevelSet(&chan->attribs.VolumeLevel, 0x9000);
+	AudioLevelUpdate(&chan->attribs.VolumeLevel);
+	AudioLevelSet(&chan->attribs.PanPosition, 0x9000);
+	AudioLevelUpdate(&chan->attribs.PanPosition);
+	TEST_CHECK(AudioSystemDSD->driver->update(chan) == vNO_ERROR && mockBuf.lastVolume == 0 && mockBuf.lastPan == 10000,
+		"AudioLevelSet(>0x7FFF) must saturate instead of wrapping negative");
+
+	chan->attribs.VolumeLevel.level = AUDIO_LEVEL_MAX << AUDIO_LEVEL_SCALE;
+	chan->attribs.PanPosition.level = AUDIO_PAN_CENTER << AUDIO_LEVEL_SCALE;
+	TEST_CHECK(AudioSystemDSD->driver->update(chan) == vNO_ERROR && mockBuf.lastVolume == 0 && mockBuf.lastPan == 0,
+		"Max volume and center pan must map to 0 dB / 0 pan");
+
+	RA2_BindChannelTestBuffer(chan, nullptr);
+	audioChannelDestroy(chan);
+
+	// Stress concurrent AudioLevel mutations + AudioLoseFocus/AudioRegainFocus vs AUD_service_attribs.
+	struct AttribsScope {
+		AudioAttribs ** groups[8] = {&Audio_Global_Levels, &AudioSoundAttribs, &AudioScoreAttribs, &AudioVoiceAttribs,
+			&AudioFadeAttribs, &AudioGroupAttribs1, &AudioGroupAttribs2, &Audio_CompressionAttribs};
+		AudioAttribs local[8]{};
+		AudioAttribs * saved[8]{};
+		AttribsScope() {
+			for (int i = 0; i < 8; ++i) {
+				saved[i] = *groups[i];
+				AudioAttribsInit(&local[i]);
+				*groups[i] = &local[i];
+			}
+		}
+		~AttribsScope() {
+			for (int i = 0; i < 8; ++i) {
+				*groups[i] = saved[i];
+			}
+		}
+	} attribsScope;
+
+	std::atomic<bool> stop{false};
+	std::thread servicer([&]() {
+		while (!stop.load(std::memory_order_relaxed)) {
+			AudioServiceGuard guard;
+			AUD_service_attribs(&dev);
+		}
+	});
+	std::vector<std::thread> mutators;
+	for (int t = 0; t < 4; ++t) {
+		mutators.emplace_back([&, t]() {
+			for (int i = 0; i < 2500; ++i) {
+				AudioLevel * lvl = &attribsScope.local[(i + t) & 7].VolumeLevel;
+				AudioLevelSetDuration(lvl, (i & 3) ? 50 : 0, AUDIO_LEVEL_MAX);
+				AudioLevelSet(lvl, (i * 129) & 0x7FFF);
+				AudioLevelAdjust(lvl, (i * 73) & 0x3FFF);
+				AudioLevelForce(lvl);
+				(void)AudioLevelGetVal(lvl);
+				if ((i & 31) == 0) {
+					AudioLoseFocus();
+					AudioRegainFocus();
+				}
+			}
+		});
+	}
+	for (auto & th : mutators) {
+		th.join();
+	}
+	stop.store(true, std::memory_order_relaxed);
+	servicer.join();
+
+	TEST_CHECK(_CrtCheckMemory(), "Heap valid after concurrent AudioLevel/Focus stress");
+	std::printf("  PASS\n");
+	return true;
+}
+
+bool Test_Vox_Bounds_Pending_And_AuxStream()
+{
+	std::printf("[TEST 18] VoxClass name bound, priority clamp, PendingSpeech release & Aux_Stream_Init...\n");
+
+	char longName[128];
+	std::memset(longName, 'V', sizeof(longName) - 1);
+	longName[sizeof(longName) - 1] = '\0';
+	VoxClass longVox(longName);
+	TEST_CHECK(std::strlen(longVox.Name) == sizeof(longVox.Name) - 1 && longVox.Name[sizeof(longVox.Name) - 1] == '\0',
+		"VoxClass constructor failed to bound Name copy");
+	TEST_CHECK(std::strcmp(Vox_Name(VOX_NONE), "<none>") == 0 &&
+		std::strcmp(Vox_Name(static_cast<VoxType>(-42)), "<none>") == 0,
+		"Vox_Name failed to reject negative indices");
+
+	struct SpeechQueueScope {
+		ListHead savedIntr = Vox_QueuedInterrupts;
+		ListHead savedCrit = Vox_CriticalSpeechQueue;
+		ListHead savedPri[4];
+		int savedInit = Vox_SpeechQueuesInitialized;
+		int savedId = Vox_NextSpeechId;
+		SpeechQueueScope() {
+			for (int i = 0; i < 4; ++i) {
+				savedPri[i] = Vox_SpeechQueuesByPriority[i];
+				ListInit(&Vox_SpeechQueuesByPriority[i]);
+			}
+			ListInit(&Vox_QueuedInterrupts);
+			ListInit(&Vox_CriticalSpeechQueue);
+			Vox_SpeechQueuesInitialized = 1;
+		}
+		~SpeechQueueScope() {
+			Flush_Speech();
+			Vox_QueuedInterrupts = savedIntr;
+			Vox_CriticalSpeechQueue = savedCrit;
+			for (int i = 0; i < 4; ++i) {
+				Vox_SpeechQueuesByPriority[i] = savedPri[i];
+			}
+			Vox_SpeechQueuesInitialized = savedInit;
+			Vox_NextSpeechId = savedId;
+		}
+	} queueScope;
+
+	VoxClass voxNeg("VoxTestNegPri");
+	VoxClass voxBig("VoxTestBigPri");
+	Speech_Enqueue(&voxNeg, 1, -77);
+	Speech_Enqueue(&voxBig, 1, 999);
+	TEST_CHECK(ListFirstItem(&Vox_SpeechQueuesByPriority[0]) != nullptr &&
+		ListFirstItem(&Vox_SpeechQueuesByPriority[3]) != nullptr,
+		"Out-of-range speech priorities must clamp to [0..3]");
+	Flush_Speech();
+	TEST_CHECK(voxNeg.State == 2 && voxBig.State == 2 && _CrtCheckMemory(),
+		"Flushing clamped priority items must restore State=2 and keep heap valid");
+
+	// PendingSpeech replacement and critical-queue preemption must release node and reset State=2.
+	VoxClass voxLow("VoxTestPendingLow");
+	VoxClass voxMid("VoxTestPendingMid");
+	VoxClass voxCrit("VoxTestPendingCrit");
+	Speech_Enqueue(&voxLow, 0, 0);
+	TEST_CHECK(voxLow.State == 1, "Initial pending speech must enter State=1");
+	Speech_Enqueue(&voxMid, 0, 2);
+	TEST_CHECK(voxLow.State == 2 && voxMid.State == 1,
+		"Replacing Vox_PendingSpeech must release and reset superseded Vox to State=2");
+
+	// Preempt pending speech via Speak_AI critical queue when device + streamer exist.
+	InitAudioTimer();
+	TEST_CHECK(AudioStreamerInit() == 1, "Init streamer for Aux_Stream_Init and Speak_AI test");
+	{
+		AudioChannelDriver mockDrv{};
+		mockDrv.lock = mockDrv.unlock = mockDrv.start = mockDrv.stop = mockDrv.pause = mockDrv.resume =
+			[](AudioChannel *) { return vNO_ERROR; };
+		AudioDevice mockDev{};
+		mockDev.driver = &mockDrv;
+		mockDev.maxChannels = 8;
+		ListInit(&mockDev.channelList);
+		LockInit(&mockDev.channelAccess);
+		AudioAttribsInit(&mockDev.Attribs);
+		AudioChannel ch1{}, ch2{};
+		ch1.driver = ch2.driver = &mockDrv;
+		ch1.frameTime = ch2.frameTime = 250;
+		ch1.bufferTime = ch2.bufferTime = 1000;
+		audioChannelMakeStandard(&ch1);
+		audioChannelMakeStandard(&ch2);
+		audioAddChannel(&mockDev, &ch1);
+		audioAddChannel(&mockDev, &ch2);
+
+		AudioDevice * savedMain = AudioMainDevice;
+		AudioStreamer * savedSpeech = Vox_SpeechStreamer;
+		AudioStreamer * savedTaunt = Vox_TauntStreamer;
+		bool savedQuiet = Debug_Quiet;
+		AudioMainDevice = &mockDev;
+		Vox_SpeechStreamer = nullptr;
+		Vox_TauntStreamer = nullptr;
+		Debug_Quiet = false;
+
+		// Aux_Stream_Init with Vox_SpeechStreamer == NULL must succeed and bind Vox_TauntStreamer.
+		TEST_CHECK(Aux_Stream_Init() == 1 && Vox_TauntStreamer != nullptr,
+			"Aux_Stream_Init must succeed when Vox_SpeechStreamer is NULL");
+		TEST_CHECK(ch1.GroupAttribs == AudioVoiceAttribs && ch1.FadeAttribs == AudioGroupAttribs2,
+			"Aux_Stream_Init must assign voice/fade attribs to Vox_TauntStreamer");
+
+		Vox_SpeechStreamer = AudioStreamerCreate(&mockDev, SECONDS(7));
+		TEST_CHECK(Vox_SpeechStreamer != nullptr, "Create temporary speech streamer");
+
+		// Verify per-stream lock independence and PlayIndex busy deferral when streamer is locked.
+		AudioStreamerLock(Vox_SpeechStreamer);
+		VoxClass voxDeferred("VoxTestDeferred");
+		int const deferredIdx = Vox_From_Name(voxDeferred.Name);
+		TEST_CHECK(deferredIdx >= 0, "Register deferred Vox");
+		VoxClass::PlayIndex(deferredIdx, 1, 1);
+		TEST_CHECK(voxDeferred.State == 1, "PlayIndex must enqueue and defer Speak_AI when speech streamer is busy");
+		Speak_AI();
+		Speak_AI();
+		TEST_CHECK(voxDeferred.State == 1 && ListFirstItem(&Vox_SpeechQueuesByPriority[1]) != nullptr,
+			"Speak_AI must not dequeue or drop deferred speech while Vox_SpeechStreamer is locked");
+		AudioStreamerUnlock(Vox_SpeechStreamer);
+		Flush_Speech();
+		TEST_CHECK(voxDeferred.State == 2, "Flush deferred speech");
+
+		Speech_Enqueue(&voxCrit, 0, 3);
+		Speak_AI();
+		TEST_CHECK(voxMid.State == 2 && voxCrit.State == 2,
+			"Speak_AI critical preemption must reset discarded Vox_PendingSpeech State=2");
+
+		// Stress concurrent AudioStreamerCreate/Destroy while streamerThread polls streams.
+		AudioChannel extraCh[6]{};
+		for (auto & ec : extraCh) {
+			ec.driver = &mockDrv;
+			ec.frameTime = 250;
+			ec.bufferTime = 1000;
+			audioChannelMakeStandard(&ec);
+			audioAddChannel(&mockDev, &ec);
+		}
+		std::vector<std::thread> streamWorkers;
+		for (int w = 0; w < 4; ++w) {
+			streamWorkers.emplace_back([&mockDev]() {
+				for (int k = 0; k < 40; ++k) {
+					AudioStreamer * s = AudioStreamerCreate(&mockDev, SECONDS(2));
+					if (s) {
+						AudioStreamerLock(s);
+						AudioStreamerUnlock(s);
+						AudioStreamerDestroy(s);
+					}
+				}
+			});
+		}
+		for (auto & sw : streamWorkers) {
+			sw.join();
+		}
+
+		AudioStreamerDestroy(Vox_SpeechStreamer);
+		Vox_SpeechStreamer = nullptr;
+		Aux_Stream_Shutdown();
+
+		Debug_Quiet = savedQuiet;
+		Vox_TauntStreamer = savedTaunt;
+		Vox_SpeechStreamer = savedSpeech;
+		AudioMainDevice = savedMain;
+	}
+	AudioStreamerDeinit();
+	TEST_CHECK(_CrtCheckMemory(), "Heap valid after Vox/Aux_Stream tests");
+	std::printf("  PASS\n");
+	return true;
+}
+
+bool Test_StreamBuffer_Zero_And_GlobalLevels_Reset()
+{
+	std::printf("[TEST 19] 0-byte STM_SBuffer/recalcBuffering rejection & Audio_Close_Device levels reset...\n");
+
+	TEST_CHECK(STM_SBufferCreate(0, 0) == nullptr && STM_SBufferCreate(-8, 0) == nullptr,
+		"STM_SBufferCreate must reject <= 0 byte sizes");
+	TEST_CHECK(STM_StreamCreateSBuffers(nullptr, 0, 0, 0) == 0, "STM_StreamCreateSBuffers must reject 0 count/size");
+
+	STM_STREAM * stm = STM_StreamCreate();
+	TEST_CHECK(stm != nullptr && STM_StreamTotalBytes(stm) == 0, "Create empty STM_STREAM");
+	STM_ACCESS * inAcc = STM_StreamAcquireAccess(stm, 0);
+	TEST_CHECK(inAcc != nullptr && STM_AccessGetBlock(inAcc) == 0 && STM_AccessAdvance(inAcc, 0) == 0,
+		"Empty STM_STREAM advance must not divide by zero");
+	STM_AccessRelease(inAcc);
+	STM_StreamDestroy(stm);
+
+	// Verify 0-data-byte WAV fails cleanly in AudioStreamerPlayWAV and closes its file handle.
+	InitAudioTimer();
+	TEST_CHECK(AudioStreamerInit() == 1, "AudioStreamerInit for 0-byte WAV test");
+	{
+		struct TempWav {
+			char path[MAX_PATH]{};
+			~TempWav() { if (*path) DeleteFileA(path); }
+		} tempWav;
+		TEST_CHECK(GetTempFileNameA(".", "zwv", 0, tempWav.path) != 0, "Create temp 0-byte WAV path");
+		struct {
+			char riff[4];
+			uint32_t riffSize;
+			char wave[4], fmt[4];
+			uint32_t fmtSize;
+			uint16_t tag, channels;
+			uint32_t rate, bytesPerSecond;
+			uint16_t blockAlign, bits;
+			char data[4];
+			uint32_t dataSize;
+		} emptyHeader = {{'R','I','F','F'}, 36, {'W','A','V','E'}, {'f','m','t',' '}, 16,
+			1, 1, 22050, 44100, 2, 16, {'d','a','t','a'}, 0};
+		{
+			RawFileClass out(tempWav.path);
+			TEST_CHECK(out.Open(FileClass::WRITE) &&
+				out.Write(&emptyHeader, sizeof(emptyHeader)) == static_cast<int>(sizeof(emptyHeader)),
+				"Write 0-data WAV fixture");
+			out.Close();
+		}
+
+		AudioChannelDriver mockDrv{};
+		mockDrv.lock = mockDrv.unlock = mockDrv.start = mockDrv.stop = [](AudioChannel *) { return vNO_ERROR; };
+		AudioDevice mockDev{};
+		mockDev.driver = &mockDrv;
+		mockDev.maxChannels = 4;
+		ListInit(&mockDev.channelList);
+		LockInit(&mockDev.channelAccess);
+		AudioChannel ch{};
+		ch.driver = &mockDrv;
+		ch.frameTime = 0;
+		ch.bufferTime = 0;
+		audioChannelMakeStandard(&ch);
+		audioAddChannel(&mockDev, &ch);
+
+		AudioStreamer * streamer = AudioStreamerCreate(&mockDev, SECONDS(7));
+		TEST_CHECK(streamer != nullptr, "Create streamer for 0-byte recalcBuffering test");
+		TEST_CHECK(AudioStreamerPlayWAV(streamer, tempWav.path, 0) == 0,
+			"AudioStreamerPlayWAV must reject 0-byte frame_size/data WAV");
+		TEST_CHECK(DeleteFileA(tempWav.path) != FALSE,
+			"Failed AudioStreamerPlayWAV must close and release its opened file");
+		tempWav.path[0] = '\0';
+		AudioStreamerDestroy(streamer);
+	}
+	AudioStreamerDeinit();
+
+	// Verify Audio_Close_Device restores Audio_Global_Levels to &AudioMasterData before freeing device.
+	{
+		AudioDevice * savedMain = AudioMainDevice;
+		AudioAttribs * savedGlobal = Audio_Global_Levels;
+		AudioAttribs savedMaster = AudioMasterData;
+
+		AudioSystemMaster mockMaster{};
+		mockMaster.close = [](AudioDevice *) {};
+		AudioSystem mockSystem{};
+		mockSystem.master = &mockMaster;
+		LockInit(&mockSystem.lock);
+		LockAcquire(&mockSystem.lock);
+
+		auto * heapDev = static_cast<AudioDevice *>(operator new(sizeof(AudioDevice)));
+		std::memset(heapDev, 0, sizeof(AudioDevice));
+		ListNodeInit(&heapDev->nd);
+		LockInit(&heapDev->lock);
+		LockInit(&heapDev->channelAccess);
+		ListInit(&heapDev->channelList);
+		heapDev->system = &mockSystem;
+		heapDev->systemUnit = 0;
+		mockSystem.unit[0] = heapDev;
+		AudioAttribsInit(&heapDev->Attribs);
+		AudioLevelSet(&heapDev->Attribs.VolumeLevel, 0x2ACE);
+		AudioLevelUpdate(&heapDev->Attribs.VolumeLevel);
+
+		AudioMainDevice = heapDev;
+		Audio_Global_Levels = &heapDev->Attribs;
+		Audio_Close_Device();
+
+		bool const restored = (AudioMainDevice == nullptr) &&
+			(Audio_Global_Levels == &AudioMasterData) &&
+			(AudioLevelGetVal(&Audio_Global_Levels->VolumeLevel) == 0x2ACE);
+
+		AudioMasterData = savedMaster;
+		Audio_Global_Levels = savedGlobal;
+		AudioMainDevice = savedMain;
+
+		TEST_CHECK(restored, "Audio_Close_Device failed to rebind Audio_Global_Levels to &AudioMasterData");
+	}
+
+	TEST_CHECK(_CrtCheckMemory(), "Heap valid after stream buffer and close-device tests");
+	std::printf("  PASS\n");
+	return true;
+}
+
+bool Test_Combat_Salvo_Burst_And_Cache_Lookup()
+{
+	std::printf("[TEST 20] 600-event combat salvo (Limit=5), O(1) cache lookup & format channel reuse...\n");
+
+	struct TempBag {
+		char name[MAX_PATH]{};
+		~TempBag() { if (*name) DeleteFileA(name); }
+	} bagPath;
+	TEST_CHECK(GetTempFileNameA(".", "sal", 0, bagPath.name) != 0, "Create temp combat bag");
+
+	constexpr int kNumSamples = 260;
+	constexpr int kSampleBytes = 64;
+	std::vector<unsigned char> bagBytes(kNumSamples * kSampleBytes, 0);
+	{
+		CCFileClass writer(bagPath.name);
+		TEST_CHECK(writer.Open(FileClass::WRITE) &&
+			writer.Write(bagBytes.data(), static_cast<int>(bagBytes.size())) == static_cast<int>(bagBytes.size()),
+			"Write 260-sample bag fixture");
+		writer.Close();
+	}
+	CCFileClass bagFile(bagPath.name);
+	TEST_CHECK(bagFile.Open(FileClass::READ), "Open 260-sample bag fixture");
+
+	std::vector<AudioIDXEntry> entries(kNumSamples);
+	for (int i = 0; i < kNumSamples; ++i) {
+		std::memset(&entries[i], 0, sizeof(AudioIDXEntry));
+		std::snprintf(entries[i].Name, sizeof(entries[i].Name), "sfx_%03d", i);
+		entries[i].Offset = i * kSampleBytes;
+		entries[i].Size = kSampleBytes;
+		entries[i].SampleRate = (i & 1) ? 11025u : 22050u;
+		entries[i].Flags = (i & 1) ? 4u : 5u;
+		entries[i].ChunkSize = 0;
+	}
+	std::sort(entries.begin(), entries.end(), [](AudioIDXEntry const & a, AudioIDXEntry const & b) {
+		return _strnicmp(a.Name, b.Name, sizeof(AudioIDXEntry::Name)) < 0;
+	});
+
+	AudioIDXData idx{};
+	idx.Samples = entries.data();
+	idx.SampleCount = kNumSamples;
+	idx.BagFile = &bagFile;
+
+	// Verify 8 MB / 512-item AudioCache O(1) lookup and invalidation across 260 distinct IDs.
+	{
+		AudioCache * cache = AudioCacheCreate(&idx, 0x800000, 512, 0x2000);
+		TEST_CHECK(cache != nullptr, "Create 8 MB / 512-item AudioCache");
+		for (int i = 0; i < kNumSamples; ++i) {
+			AudioCacheItem * item = AudioCacheLoadItem(cache, i);
+			TEST_CHECK(item != nullptr && AudioCacheGetItem(cache, i) == item, "O(1) AudioCacheGetItem hit");
+		}
+		AudioCacheInvalidate(cache);
+		TEST_CHECK(AudioCacheGetItem(cache, 0) == nullptr && AudioCacheGetItem(cache, kNumSamples - 1) == nullptr,
+			"AudioCacheInvalidate must clear O(1) lookup index");
+		AudioCacheDestroy(cache);
+	}
+
+	// Verify format-matching idle channel selection prefers live buffer with matching format.
+	{
+		AudioDevice dev{};
+		dev.driver = AudioSystemDSD->driver;
+		dev.DefaultFormat.Channels = 2;
+		dev.DefaultFormat.SampleWidth = 2;
+		dev.DefaultFormat.Rate = 22050;
+		ListInit(&dev.channelList);
+		LockInit(&dev.channelAccess);
+		AudioChannel * chStereo = audioChannelCreate(&dev);
+		AudioChannel * chMono11 = audioChannelCreate(&dev);
+		TEST_CHECK(chStereo && chMono11, "Create channels for format-matching preference test");
+		audioAddChannel(&dev, chStereo);
+		audioAddChannel(&dev, chMono11);
+
+		MockDirectSoundBuffer bufA, bufB;
+		RA2_BindChannelTestBuffer(chStereo, &bufA);
+		RA2_BindChannelTestBuffer(chMono11, &bufB);
+		chMono11->current_format.Channels = 1;
+		chMono11->current_format.SampleWidth = 2;
+		chMono11->current_format.Rate = 11025;
+
+		AudioFormat wantMono11{};
+		wantMono11.Channels = 1;
+		wantMono11.SampleWidth = 2;
+		wantMono11.Rate = 11025;
+		TEST_CHECK(AudioDeviceGetChannelForFormat(&dev, AUDIO_CHANNEL_TYPE_STD, &wantMono11) == chMono11,
+			"AudioDeviceGetChannelForFormat must prefer matching idle channel over first channel");
+
+		RA2_BindChannelTestBuffer(chStereo, nullptr);
+		RA2_BindChannelTestBuffer(chMono11, nullptr);
+		audioRemoveChannel(chStereo);
+		audioRemoveChannel(chMono11);
+		audioChannelDestroy(chStereo);
+		audioChannelDestroy(chMono11);
+	}
+
+	// 600-event combat salvo burst (Limit=5): verify bounded pool, non-starvation of second class, and clean drain.
+	AudioChannelDriver mockDrv{};
+	mockDrv.start = mockDrv.lock = mockDrv.unlock = [](AudioChannel *) { return vNO_ERROR; };
+	mockDrv.stop = [](AudioChannel * c) { c->Control.Status &= ~mAUDIO_CTRL_PLAYING; return vNO_ERROR; };
+	AudioDevice dev{};
+	dev.driver = &mockDrv;
+	ListInit(&dev.channelList);
+	LockInit(&dev.channelAccess);
+	AudioAttribsInit(&dev.Attribs);
+	AudioChannel channels[8]{};
+	for (auto & ch : channels) {
+		ch.driver = &mockDrv;
+		audioChannelMakeStandard(&ch);
+		audioAddChannel(&dev, &ch);
+	}
+
+	InitAudioTimer();
+	TEST_CHECK(AudioEventSetUp(&dev, &idx) != 0, "AudioEventSetUp for 600-event salvo");
+	struct EventCleanup { ~EventCleanup() { AudioEventCloseDown(); } } cleanup;
+
+	AudioEventClass * cannon = Audio_Event_Type_Find("SalvoCannon");
+	AudioEventClass * explosion = Audio_Event_Type_Find("SalvoExplosion");
+	TEST_CHECK(cannon && explosion &&
+		cannon->Audio_Event_Type_Add_Sample("sfx_000") &&
+		explosion->Audio_Event_Type_Add_Sample("sfx_001"),
+		"Register salvo SFX classes");
+	cannon->Audio_Event_Type_Set_Limit(5);
+	explosion->Audio_Event_Type_Set_Limit(5);
+
+	// Leave one unflushed dead event in the pool to verify deadEventsCount > 0 never bypasses hot-pool Limit.
+	AudioEventClass * scratchClass = Audio_Event_Type_Find("SalvoDeadDummy");
+	TEST_CHECK(scratchClass && scratchClass->Audio_Event_Type_Add_Sample("sfx_002"), "Register dead dummy SFX class");
+	AudioEvent * deadDummy = AudioEventCreate(scratchClass);
+	TEST_CHECK(deadDummy != nullptr, "Create dummy event before salvo");
+	AudioEventKill(deadDummy);
+
+	int cannonQueued = 0;
+	for (int i = 0; i < 600; ++i) {
+		if (AudioEventCreate(cannon)) {
+			++cannonQueued;
+		}
+	}
+	TEST_CHECK(cannonQueued == AUDIO_MAX_EVENTS / 2 && AudioEventsCount == (AUDIO_MAX_EVENTS / 2) + 1,
+		"600-event single-class salvo must cap at hot-pool threshold even when deadEventsCount > 0");
+
+	int explosionQueued = 0;
+	for (int i = 0; i < 20; ++i) {
+		if (AudioEventCreate(explosion)) {
+			++explosionQueued;
+		}
+	}
+	TEST_CHECK(explosionQueued == 5,
+		"Second SFX class (Limit=5) must still acquire its full Limit during a 600-event salvo");
+
+	AudioServiceAllEvents();
+	TEST_CHECK(AudioEventsCount <= 10, "AudioServiceAllEvents must enforce Limit=5 per class");
+	AudioKillAllEvents();
+	TEST_CHECK(AudioEventsCount == 0 && cannon->SamplesOK == 1 && explosion->SamplesOK == 1 && _CrtCheckMemory(),
+		"Salvo events drained cleanly with SamplesOK intact and heap valid");
+
+	// Verify PlayIndexAtPos handles null Voc_StaticSoundNodes and ThemeControl strips $/#:
+	TEST_CHECK(VocClass::PlayIndexAtPos(0, Coord(0, 0, 0), 0) == nullptr,
+		"PlayIndexAtPos with null Voc_StaticSoundNodes must return nullptr cleanly");
+	{
+		char const * themeIniText = "[TestTheme]\nSound=$#hellmarch\nNormal=yes\n";
+		RAMFileClass themeIniFile(const_cast<char *>(themeIniText), static_cast<int>(std::strlen(themeIniText)));
+		CCINIClass themeIni;
+		TEST_CHECK(themeIni.Load(themeIniFile, false) != 0, "Load ThemeControl INI fixture");
+		ThemeControl ctrl;
+		std::strcpy(ctrl.Name, "TestTheme");
+		TEST_CHECK(ctrl.Fill_In(themeIni) && std::strcmp(ctrl.Sound, "hellmarch") == 0,
+			"ThemeControl::Fill_In must strip leading $/#: cleanly via memmove");
+	}
+
+	std::printf("  PASS\n");
+	return true;
+}
 #endif
 
 }
@@ -1248,6 +2160,13 @@ int main(void)
 	ok = Test_Save_Compression() && ok;
 	ok = Test_Campaign_Save() && ok;
 	ok = Test_Named_Save_Metadata() && ok;
+	ok = Test_Audio_Random_Isolation() && ok;
+	ok = Test_VQA_Audio_X64_And_Timer_Sync() && ok;
+	ok = Test_AudioLevel_Concurrency_And_Update_Clamp() && ok;
+	ok = Test_Vox_Bounds_Pending_And_AuxStream() && ok;
+	ok = Test_StreamBuffer_Zero_And_GlobalLevels_Reset() && ok;
+	ok = Test_Combat_Salvo_Burst_And_Cache_Lookup() && ok;
+	ok = _CrtCheckMemory() && ok;
 #endif
 
 	if (!ok) {

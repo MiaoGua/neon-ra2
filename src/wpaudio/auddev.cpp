@@ -9,6 +9,7 @@
 #include "auddev.h"
 #ifdef RA2_MODERN_BUILD
 #include "auddsnd.h"
+extern bool __fastcall AudioDriverChannelHasBuffer(AudioChannel const * chan);
 #endif
 
 struct AudioData
@@ -49,6 +50,9 @@ static int __fastcall audioDeviceHandler(AudioDevice * dev);
 
 static void __fastcall audioAddDevice(AudioDevice * dev)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+#endif
 	LockAcquire(&audioData->devListAccess);
 	ListAddToTail(&audioData->devList, &dev->nd);
 	LockRelease(&audioData->devListAccess);
@@ -56,6 +60,9 @@ static void __fastcall audioAddDevice(AudioDevice * dev)
 
 static void __fastcall audioRemoveDevice(AudioDevice * dev)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+#endif
 	LockAcquire(&audioData->devListAccess);
 	ListNodeRemove(&dev->nd);
 	LockRelease(&audioData->devListAccess);
@@ -334,6 +341,9 @@ int AudioNumberOfDevices(void)
 // FUNCTION: GAMEMD 0x00402C70
 AudioDevice * __fastcall AudioOpenDevice(int unit, AudioFormat * format)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+#endif
 	AudioDevice * dev = 0;
 	AudioSystem * system;
 	int systemUnit;
@@ -455,6 +465,9 @@ AudioDevice * __fastcall AudioNextDevice(AudioSearch * sh)
 // FUNCTION: GAMEMD 0x00403210
 void AudioDestroyAllDevices(void)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+#endif
 	AudioDevice * dev;
 	AudioDevice * next;
 	AudioSearch sh;
@@ -472,6 +485,12 @@ void AudioDestroyAllDevices(void)
 // FUNCTION: GAMEMD 0x00403310
 void __fastcall AudioDeviceClose(AudioDevice * dev)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!dev) {
+		return;
+	}
+	AudioServiceGuard guard;
+#endif
 	LockRelease(&dev->lock);
 	if (!Locked(&dev->lock)) {
 		AudioDeviceDestroy(dev);
@@ -576,10 +595,89 @@ AudioChannel * __fastcall AudioDeviceNextChannel(AudioSearch * sh)
 	}
 	return (AudioChannel *)sh->item;
 }
+#ifdef RA2_MODERN_BUILD
+AudioChannel * __fastcall AudioDeviceGetChannelForFormat(AudioDevice * dev, int type, AudioFormat const * preferred)
+{
+	AudioServiceGuard guard;
+	if (!dev) {
+		return nullptr;
+	}
+
+	if (type == AUDIO_CHANNEL_TYPE_ANY) {
+		type = AUDIO_CHANNEL_TYPE_STD;
+	}
+
+	int lowestPriorityPlaying = AUD_HIGHEST_PRIORITY;
+	int lowestPriorityPaused = AUD_HIGHEST_PRIORITY;
+	AudioChannel * lowestPlaying = nullptr;
+	AudioChannel * lowestPaused = nullptr;
+	unsigned lowestPlayingVolume = 0xFFFFFFFF;
+	AudioChannel * firstVirginIdle = nullptr;
+	AudioChannel * firstAnyIdle = nullptr;
+
+	AudioSearch sh;
+	AudioChannel * channel = AudioDeviceFirstChannel(dev, &sh);
+	while (channel) {
+		if (channel->Type == type) {
+			if (!(channel->Control.Status & mAUDIO_CTRL_BUSY)) {
+				if (!preferred) {
+					break;
+				}
+				const bool hasBuffer = AudioDriverChannelHasBuffer(channel);
+				if (hasBuffer &&
+					channel->current_format.Channels == preferred->Channels &&
+					channel->current_format.Rate == preferred->Rate &&
+					channel->current_format.SampleWidth == preferred->SampleWidth) {
+					break;
+				}
+				if (!hasBuffer) {
+					if (!firstVirginIdle) {
+						firstVirginIdle = channel;
+					}
+				} else if (!firstAnyIdle) {
+					firstAnyIdle = channel;
+				}
+			} else if (channel->Control.Status & mAUDIO_CTRL_PLAYING) {
+				if (channel->Control.Priority < lowestPriorityPlaying) {
+					lowestPriorityPlaying = channel->Control.Priority;
+					lowestPlaying = channel;
+					lowestPlayingVolume = channel->attribs.VolumeLevel.level;
+				} else if (channel->Control.Priority == lowestPriorityPlaying) {
+					if (static_cast<unsigned>(channel->attribs.VolumeLevel.level) < lowestPlayingVolume &&
+						(lowestPlayingVolume - static_cast<unsigned>(channel->attribs.VolumeLevel.level) >= AUDIO_LEVEL_MAX / 10)) {
+						lowestPriorityPlaying = channel->Control.Priority;
+						lowestPlaying = channel;
+						lowestPlayingVolume = channel->attribs.VolumeLevel.level;
+					}
+				}
+			} else {
+				if (channel->Control.Priority < lowestPriorityPaused) {
+					lowestPriorityPaused = channel->Control.Priority;
+					lowestPaused = channel;
+				}
+			}
+		}
+		channel = AudioDeviceNextChannel(&sh);
+	}
+
+	if (!channel) {
+		channel = firstVirginIdle ? firstVirginIdle : firstAnyIdle;
+	}
+	if (!channel) {
+		if (!(channel = lowestPaused) || (lowestPriorityPaused > lowestPriorityPlaying)) {
+			channel = lowestPlaying;
+		}
+	}
+	return channel;
+}
+#endif
 
 // FUNCTION: GAMEMD 0x004035F0
 AudioChannel * __fastcall AudioDeviceGetChannel(AudioDevice * dev, int type)
 {
+#ifdef RA2_MODERN_BUILD
+	return AudioDeviceGetChannelForFormat(dev, type, nullptr);
+#else
 	AudioChannel * channel;
 	AudioSearch sh;
 	int lowestPriorityPlaying;
@@ -633,6 +731,7 @@ AudioChannel * __fastcall AudioDeviceGetChannel(AudioDevice * dev, int type)
 		}
 	}
 	return channel;
+#endif
 }
 
 // FUNCTION: GAMEMD 0x004036C0
@@ -816,6 +915,12 @@ void __fastcall AudioServiceInfoDump(AudioServiceInfo * info, char * buf)
 // FUNCTION: GAMEMD 0x00403A80
 void __fastcall AudioDeviceDump(AudioDevice * dev, void(__fastcall * print)(const char * line), int verbose)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!dev || !print) {
+		return;
+	}
+	AudioServiceGuard guard;
+#endif
 	char line[200];
 	char svc[100];
 	char name[200];

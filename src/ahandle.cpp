@@ -20,6 +20,11 @@
 #ifndef DSBCAPS_GETCURRENTPOSITION2
 #define DSBCAPS_GETCURRENTPOSITION2	0x00010000
 #endif
+#ifdef RA2_MODERN_BUILD
+#ifndef TIME_KILL_SYNCHRONOUS
+#define TIME_KILL_SYNCHRONOUS 0x0100
+#endif
+#endif
 
 // SYNTHETIC: GAMEMD 0x00411680 SYMBOL
 // _$E2
@@ -31,6 +36,21 @@ int Audio_Device_Available(void);
 
 
 Ahandle _handles[Ahandle::MAX_HANDLES];
+#ifdef RA2_MODERN_BUILD
+static VQAHandleP * _handle_owners[Ahandle::MAX_HANDLES] = {};
+
+static inline Ahandle * Get_Owned_Ahandle(VQAHandleP * vqap)
+{
+	if (!vqap || vqap->AudioHandleIndex < 0 || vqap->AudioHandleIndex >= Ahandle::MAX_HANDLES) {
+		return nullptr;
+	}
+	Ahandle * handle = &_handles[vqap->AudioHandleIndex];
+	if (!handle->Used || _handle_owners[vqap->AudioHandleIndex] != vqap) {
+		return nullptr;
+	}
+	return handle;
+}
+#endif
 
 bool _restore_primary = false;
 WAVEFORMATEX _restore_format;
@@ -127,6 +147,24 @@ inline BOOL Move_HMI_Audio_Block_To_Direct_Sound_Buffer(VQAHandleP *vqap)
 
 	int index = audio->AudioBufReadIndex;
 
+#ifdef RA2_MODERN_BUILD
+	if (audio->AudioBuf[index] == NULL) {
+		audio->SecondaryBufferPtr->Unlock(play_buffer_ptr1, lock_length1, play_buffer_ptr2, lock_length2);
+		return(FALSE);
+	}
+	if (audio->AudioBufSize[index] > lock_length1) {
+		if (play_buffer_ptr1 != NULL && lock_length1 > 0) {
+			memcpy((char*)play_buffer_ptr1, audio->AudioBuf[index], lock_length1);
+		}
+		if (play_buffer_ptr2 != NULL && lock_length2 > 0) {
+			unsigned long rem = audio->AudioBufSize[index] - lock_length1;
+			memcpy(play_buffer_ptr2, static_cast<char const *>(audio->AudioBuf[index]) + lock_length1,
+				rem > lock_length2 ? lock_length2 : rem);
+		}
+	} else if (play_buffer_ptr1 != NULL && audio->AudioBufSize[index] > 0) {
+		memcpy(play_buffer_ptr1, audio->AudioBuf[index], audio->AudioBufSize[index]);
+	}
+#else
 	if (audio->AudioBufSize[index] > lock_length1) {
 
 		memcpy((char*)play_buffer_ptr1, audio->AudioBuf[index], lock_length1);
@@ -140,6 +178,7 @@ inline BOOL Move_HMI_Audio_Block_To_Direct_Sound_Buffer(VQAHandleP *vqap)
 	} else {
 		memcpy(play_buffer_ptr1, audio->AudioBuf[index], audio->AudioBufSize[index]);
 	}
+#endif
 
 	audio->SecondaryBufferPtr->Unlock(play_buffer_ptr1,
 												lock_length1,
@@ -159,14 +198,34 @@ inline BOOL Move_HMI_Audio_Block_To_Direct_Sound_Buffer(VQAHandleP *vqap)
 unsigned long __cdecl Timer_Callback_Audio_Handler(VQAHandle *vqa)
 {
 	VQAHandleP    *vqap = (VQAHandleP *)vqa;
+#ifdef RA2_MODERN_BUILD
+	if (!Get_Owned_Ahandle(vqap)) {
+		return(0);
+	}
+#endif
 	Ahandle       *handle = &_handles[vqap->AudioHandleIndex];
 	unsigned long d;
 	unsigned long t;
 
+#ifdef RA2_MODERN_BUILD
+	{
+		bool is_paused = false;
+		unsigned long paused_ticks = 0;
+		EnterCriticalSection(&handle->CriticalSection);
+		is_paused = (handle->Flags & AHANDLEF_IS_PAUSED) != 0;
+		paused_ticks = handle->TickCount;
+		LeaveCriticalSection(&handle->CriticalSection);
+		if (is_paused) {
+			DebugString("Ahandle: Paused %ld\n", paused_ticks);
+			return(paused_ticks);
+		}
+	}
+#else
 	if (handle->Flags & AHANDLEF_IS_PAUSED) {
 		DebugString("Ahandle: Paused %ld\n", handle->TickCount);
 		return(handle->TickCount);
 	}
+#endif
 
 	t = Simple_Timer_Callback_Audio_Handler(NULL) - handle->PauseAdjust;
 
@@ -181,7 +240,15 @@ unsigned long __cdecl Timer_Callback_Audio_Handler(VQAHandle *vqa)
 	} else {
 		handle->LastPlaybackPosition = d;
 		handle->LastTimerTick = t;
+#ifdef RA2_MODERN_BUILD
+		unsigned long const bytes_per_frame = static_cast<unsigned long>(vqap->Channels) * static_cast<unsigned long>(vqap->BitsPerSample >> 3);
+		if (bytes_per_frame == 0 || vqap->SampleRate == 0) {
+			return(handle->TickCount);
+		}
+		handle->TickCount = (VQA_TIMETICKS * (d / bytes_per_frame) / vqap->SampleRate);
+#else
 		handle->TickCount = (VQA_TIMETICKS * (d / (vqap->Channels * (vqap->BitsPerSample >> 3))) / vqap->SampleRate);
+#endif
 
 		if (handle->TickCount >= vqap->Config.LatencyAdjustment) {
 			handle->TickCount -= vqap->Config.LatencyAdjustment;
@@ -254,8 +321,24 @@ long __cdecl Open_Audio_Handler(VQAHandleP *vqap, AhandleInitParams *params, lon
 	DebugString("Current thread ID is %08x\n", GetCurrentThreadId());
 
 	if (!Audio_Device_Available()) {
+#ifdef RA2_MODERN_BUILD
+		if (vqap && !Get_Owned_Ahandle(vqap)) {
+			vqap->AudioHandleIndex = -1;
+		}
+#endif
 		return(VQAERR_AUDIO);
 	}
+#ifdef RA2_MODERN_BUILD
+	if (!vqap || !params) {
+		if (vqap && !Get_Owned_Ahandle(vqap)) {
+			vqap->AudioHandleIndex = -1;
+		}
+		return(VQAERR_AUDIO);
+	}
+	if (Get_Owned_Ahandle(vqap) != nullptr) {
+		return(VQAERR_AUDIO);
+	}
+#endif
 
 	int index = 0;
 	while (index < Ahandle::MAX_HANDLES) {
@@ -265,7 +348,11 @@ long __cdecl Open_Audio_Handler(VQAHandleP *vqap, AhandleInitParams *params, lon
 		index++;
 	}
 
+#ifdef RA2_MODERN_BUILD
+	if (index < Ahandle::MAX_HANDLES && b == static_cast<long>(sizeof(AhandleInitParams))) {
+#else
 	if (index != 1 && b == 16) {
+#endif
 
 		VQAConfig *config = &vqap->Config;
 
@@ -274,6 +361,9 @@ long __cdecl Open_Audio_Handler(VQAHandleP *vqap, AhandleInitParams *params, lon
 		Ahandle *handle = &_handles[index];
 		memset(handle, 0, sizeof(*handle));
 		handle->Used = TRUE;
+#ifdef RA2_MODERN_BUILD
+		_handle_owners[index] = vqap;
+#endif
 		handle->Volume = config->Volume;
 
 		InitializeCriticalSection(&handle->CriticalSection);
@@ -281,7 +371,11 @@ long __cdecl Open_Audio_Handler(VQAHandleP *vqap, AhandleInitParams *params, lon
 		if (config->AudioRate != -1) {
 			handle->SampleRate = config->AudioRate;
 		} else {
+#ifdef RA2_MODERN_BUILD
+			if (config->FrameRate != vqap->FrameRate && vqap->FrameRate != 0) {
+#else
 			if (config->FrameRate != vqap->FrameRate) {
+#endif
 				handle->SampleRate = params->SampleRate * (unsigned)config->FrameRate / vqap->FrameRate;
 			} else {
 				handle->SampleRate = params->SampleRate;
@@ -291,7 +385,13 @@ long __cdecl Open_Audio_Handler(VQAHandleP *vqap, AhandleInitParams *params, lon
 		memset(&dscaps, 0, sizeof(dscaps));
 		dscaps.dwSize = sizeof(DSCAPS);
 
+#ifdef RA2_MODERN_BUILD
+		if (sound != NULL) {
+			sound->GetCaps(&dscaps);
+		}
+#else
 		sound->GetCaps(&dscaps);
+#endif
 
 		if (dscaps.dwFlags & DSCAPS_EMULDRIVER) {
 			DebugString("Ahandle detected emulated sound driver. LatencyAdjustment = %ld ticks\n", config->LatencyAdjustment);
@@ -314,7 +414,9 @@ long __cdecl Open_Audio_Handler(VQAHandleP *vqap, AhandleInitParams *params, lon
 		if (timeBeginPeriod(1000/VQA_TIMETICKS) != TIMERR_NOCANDO) {
 			DebugString("Creating VQ audio timer thread\n");
 #ifdef RA2_MODERN_BUILD
-			handle->TimerHandle = timeSetEvent ( 1000/VQA_TIMETICKS , 1 , AudioCallback , reinterpret_cast<DWORD_PTR>(vqap) , TIME_PERIODIC);
+			EnterCriticalSection(&handle->CriticalSection);
+			handle->TimerHandle = timeSetEvent(1000/VQA_TIMETICKS, 1, AudioCallback, reinterpret_cast<DWORD_PTR>(vqap), TIME_PERIODIC | TIME_KILL_SYNCHRONOUS);
+			LeaveCriticalSection(&handle->CriticalSection);
 #else
 			handle->TimerHandle = timeSetEvent ( 1000/VQA_TIMETICKS , 1 , AudioCallback , (DWORD)vqap , TIME_PERIODIC);
 #endif
@@ -322,9 +424,27 @@ long __cdecl Open_Audio_Handler(VQAHandleP *vqap, AhandleInitParams *params, lon
 			if (handle->TimerHandle != 0) {
 				return(VQAERR_NONE);
 			}
+#ifdef RA2_MODERN_BUILD
+			timeEndPeriod(1000/VQA_TIMETICKS);
+			DeleteCriticalSection(&handle->CriticalSection);
+			_handle_owners[index] = nullptr;
+			handle->Used = false;
+			vqap->AudioHandleIndex = -1;
+#endif
 			return(VQAERR_AUDIO);
 		}
+#ifdef RA2_MODERN_BUILD
+		DeleteCriticalSection(&handle->CriticalSection);
+		_handle_owners[index] = nullptr;
+		handle->Used = false;
+		vqap->AudioHandleIndex = -1;
+#endif
 	}
+#ifdef RA2_MODERN_BUILD
+	if (!Get_Owned_Ahandle(vqap)) {
+		vqap->AudioHandleIndex = -1;
+	}
+#endif
 	return(VQAERR_AUDIO);
 }
 
@@ -332,6 +452,11 @@ long __cdecl Open_Audio_Handler(VQAHandleP *vqap, AhandleInitParams *params, lon
 long __cdecl Close_Audio_Handler(VQAHandleP *vqap)
 {
 	DebugString("Closing VQ audio handler\n");
+#ifdef RA2_MODERN_BUILD
+	if (!Get_Owned_Ahandle(vqap)) {
+		return(VQAERR_NONE);
+	}
+#endif
 
 	Ahandle *handle = &_handles[vqap->AudioHandleIndex];
 
@@ -343,13 +468,26 @@ long __cdecl Close_Audio_Handler(VQAHandleP *vqap)
 		}
 
 		DebugString("Calling timeKillEvent\n");
+#ifdef RA2_MODERN_BUILD
+		if (handle->TimerHandle != 0) {
+			timeKillEvent(handle->TimerHandle);
+			handle->TimerHandle = 0;
+		}
+#else
 		timeKillEvent(handle->TimerHandle);
 		handle->TimerHandle = 0;
+#endif
 
 		DebugString("Calling timeEndPeriod\n");
 		timeEndPeriod(1000/VQA_TIMETICKS);
 
+#ifdef RA2_MODERN_BUILD
+		_handle_owners[vqap->AudioHandleIndex] = nullptr;
 		handle->Used = false;
+		vqap->AudioHandleIndex = -1;
+#else
+		handle->Used = false;
+#endif
 
 		DebugString("Deleting the critical section object\n");
 		DeleteCriticalSection(&handle->CriticalSection);
@@ -362,14 +500,27 @@ long __cdecl Close_Audio_Handler(VQAHandleP *vqap)
 // FUNCTION: GAMEMD 0x00411DF0
 long __cdecl Start_Audio_Handler(VQAHandleP *vqap)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!Get_Owned_Ahandle(vqap)) {
+		return(VQAERR_AUDIO);
+	}
+#endif
 	VQAConfig *config = &vqap->Config;
 	Ahandle *audio = &_handles[vqap->AudioHandleIndex];
+#ifdef RA2_MODERN_BUILD
+	EnterCriticalSection(&audio->CriticalSection);
+	if (audio->Flags & AHANDLEF_IS_PAUSED) {
+		LeaveCriticalSection(&audio->CriticalSection);
+		return(Play_Audio_Handler(vqap));
+	}
+#else
 
 	if (audio->Flags & AHANDLEF_IS_PAUSED) {
 		return(Play_Audio_Handler(vqap));
 	}
 
 	EnterCriticalSection(&audio->CriticalSection);
+#endif
 
 	if (audio->SecondaryBufferPtr != NULL){
 		audio->SecondaryBufferPtr->Stop();
@@ -393,7 +544,11 @@ long __cdecl Start_Audio_Handler(VQAHandleP *vqap)
 	audio->DsBuffFormat.nAvgBytesPerSec	= audio->DsBuffFormat.nSamplesPerSec * audio->DsBuffFormat.nBlockAlign;
 
 #ifdef RA2_MODERN_BUILD
-	static_cast<LPDIRECTSOUND>(GetDirectSoundObject())->CreateSoundBuffer (&audio->BufferDesc , &audio->SecondaryBufferPtr , NULL);
+	if (audio->SecondaryBufferSize > 0 && audio->DsBuffFormat.nBlockAlign > 0 && audio->SampleRate > 0) {
+		if (LPDIRECTSOUND sound = static_cast<LPDIRECTSOUND>(GetDirectSoundObject())) {
+			sound->CreateSoundBuffer(&audio->BufferDesc, &audio->SecondaryBufferPtr, NULL);
+		}
+	}
 #else
 	GetDirectSoundObject_Call()->CreateSoundBuffer (&audio->BufferDesc , &audio->SecondaryBufferPtr , NULL);
 #endif
@@ -404,8 +559,10 @@ long __cdecl Start_Audio_Handler(VQAHandleP *vqap)
 	}
 
 #ifdef RA2_MODERN_BUILD
-	_AHandleCallbackFunc1(vqap);
-	_AHandleCallbackFunc1(vqap);
+	if (_AHandleCallbackFunc1) {
+		_AHandleCallbackFunc1(vqap);
+		_AHandleCallbackFunc1(vqap);
+	}
 #else
 	_AHandleCallbackFunc1((VQAHandle *)vqap);
 	_AHandleCallbackFunc1((VQAHandle *)vqap);
@@ -444,6 +601,11 @@ inline void Update_Volume(Ahandle *audio)
 // FUNCTION: GAMEMD 0x00412000
 long __cdecl Load_Audio_Handler(VQAHandleP *vqap, void *buffer, long nbytes)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!Get_Owned_Ahandle(vqap) || nbytes <= 0) {
+		return(VQAERR_AUDIO);
+	}
+#endif
 	Ahandle *handle = &_handles[vqap->AudioHandleIndex];
 
 	if (buffer != NULL && nbytes != 0) {
@@ -472,6 +634,11 @@ long __cdecl Load_Audio_Handler(VQAHandleP *vqap, void *buffer, long nbytes)
 // FUNCTION: GAMEMD 0x00412230
 long __cdecl Pause_Audio_Handler(VQAHandleP *vqap)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!Get_Owned_Ahandle(vqap)) {
+		return(VQAERR_AUDIO);
+	}
+#endif
 	Ahandle *handle = &_handles[vqap->AudioHandleIndex];
 
 	EnterCriticalSection(&handle->CriticalSection);
@@ -489,6 +656,11 @@ long __cdecl Pause_Audio_Handler(VQAHandleP *vqap)
 // FUNCTION: GAMEMD 0x00412280
 long __cdecl Play_Audio_Handler(VQAHandleP *vqap)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!Get_Owned_Ahandle(vqap)) {
+		return(VQAERR_AUDIO);
+	}
+#endif
 	Ahandle *handle = &_handles[vqap->AudioHandleIndex];
 
 	long rc;
@@ -515,13 +687,24 @@ long __cdecl Play_Audio_Handler(VQAHandleP *vqap)
 // FUNCTION: GAMEMD 0x00412320
 long __cdecl Stop_Audio_Handler(VQAHandleP *vqap)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!Get_Owned_Ahandle(vqap)) {
+		return(VQAERR_NONE);
+	}
+#endif
 	Ahandle *handle = &_handles[vqap->AudioHandleIndex];
 
 	if (handle->SecondaryBufferPtr != NULL) {
 		EnterCriticalSection(&handle->CriticalSection);
+#ifdef RA2_MODERN_BUILD
+		if (handle->SecondaryBufferPtr != NULL) {
+#endif
 		handle->SecondaryBufferPtr->Stop();
 		handle->SecondaryBufferPtr->Release();
 		handle->SecondaryBufferPtr = NULL;
+#ifdef RA2_MODERN_BUILD
+		}
+#endif
 		handle->AudioBufReadIndex = 0;
 		handle->AudioBufWriteIndex = 0;
 		for (int i = 0; i < Ahandle::MAX_BUFFERS; i++) {
@@ -541,17 +724,45 @@ void CALLBACK AudioCallback ( UINT uTimerID, UINT, DWORD dwUser, DWORD, DWORD )
 #endif
 {
 	Ahandle  	*audio;
+#ifdef RA2_MODERN_BUILD
+	DWORD			play_cursor = 0;
+	DWORD			write_cursor = 0;
+	HRESULT		return_code;
+	bool			buffer_stopped = false;
+	DWORD			status = 0;
+#else
 	DWORD			play_cursor;
 	DWORD			write_cursor;
 	HRESULT		return_code;
 	bool			buffer_stopped = false;
 	DWORD			status;
+#endif
 
 	VQAHandle *vqa = (VQAHandle *)dwUser;
 	VQAHandleP *vqap = (VQAHandleP *)dwUser;
+#ifdef RA2_MODERN_BUILD
+	if (!Get_Owned_Ahandle(vqap)) {
+		return;
+	}
+#endif
 
 	audio = &_handles[vqap->AudioHandleIndex];
 
+#ifdef RA2_MODERN_BUILD
+	if (InterlockedIncrement(&audio->SuspendAudioCallback) != TRUE) {
+		InterlockedDecrement(&audio->SuspendAudioCallback);
+		return;
+	}
+
+	EnterCriticalSection(&audio->CriticalSection);
+
+	if ((audio->Flags & AHANDLEF_IS_PAUSED) || !audio->SecondaryBufferPtr || audio->TimerHandle != uTimerID ||
+		_handle_owners[vqap->AudioHandleIndex] != vqap) {
+		LeaveCriticalSection(&audio->CriticalSection);
+		InterlockedDecrement(&audio->SuspendAudioCallback);
+		return;
+	}
+#else
 	if (InterlockedIncrement(&audio->SuspendAudioCallback) != TRUE || (audio->Flags & AHANDLEF_IS_PAUSED)) {
 		InterlockedDecrement(&audio->SuspendAudioCallback);
 		return;
@@ -564,15 +775,27 @@ void CALLBACK AudioCallback ( UINT uTimerID, UINT, DWORD dwUser, DWORD, DWORD )
 		InterlockedDecrement(&audio->SuspendAudioCallback);
 		return;
 	}
+#endif
 
 	return_code = audio->SecondaryBufferPtr->GetStatus(&status);
+#ifdef RA2_MODERN_BUILD
+	if (return_code != DS_OK || (!(status & DSBSTATUS_PLAYING) && !(status & DSBSTATUS_LOOPING))) {
+#else
 	if (!(status & DSBSTATUS_PLAYING) && !(status & DSBSTATUS_LOOPING)) {
+#endif
 		LeaveCriticalSection(&audio->CriticalSection);
 		InterlockedDecrement(&audio->SuspendAudioCallback);
 		return;
 	}
 
 	return_code = audio->SecondaryBufferPtr->GetCurrentPosition (&play_cursor , &write_cursor);
+#ifdef RA2_MODERN_BUILD
+	if (return_code != DS_OK && return_code != DSERR_BUFFERLOST) {
+		LeaveCriticalSection(&audio->CriticalSection);
+		InterlockedDecrement(&audio->SuspendAudioCallback);
+		return;
+	}
+#endif
 
 	bool write_more = false;
 
@@ -596,7 +819,9 @@ void CALLBACK AudioCallback ( UINT uTimerID, UINT, DWORD dwUser, DWORD, DWORD )
 
 	if (write_more == true) {
 #ifdef RA2_MODERN_BUILD
-		_AHandleCallbackFunc2(vqap, audio->AudioBuf[audio->AudioBufWriteIndex]);
+		if (_AHandleCallbackFunc2) {
+			_AHandleCallbackFunc2(vqap, audio->AudioBuf[audio->AudioBufWriteIndex]);
+		}
 #else
 		_AHandleCallbackFunc2((VQAHandle *)vqa, audio->AudioBuf[audio->AudioBufWriteIndex]);
 #endif
@@ -607,7 +832,9 @@ void CALLBACK AudioCallback ( UINT uTimerID, UINT, DWORD dwUser, DWORD, DWORD )
 		}
 		audio->AudioBufInUse[audio->AudioBufWriteIndex] = FALSE;
 #ifdef RA2_MODERN_BUILD
-		_AHandleCallbackFunc1(vqap);
+		if (_AHandleCallbackFunc1) {
+			_AHandleCallbackFunc1(vqap);
+		}
 #else
 		_AHandleCallbackFunc1((VQAHandle *)vqa);
 #endif

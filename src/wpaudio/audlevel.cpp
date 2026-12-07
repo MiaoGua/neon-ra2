@@ -3,10 +3,19 @@
 // Copyright 2025 Electronic Arts Inc.
 // Derived from Electronic Arts source code; EA's GPL Section 7 terms apply (COPYING.md).
 #include "audlevel.h"
+#ifdef RA2_MODERN_BUILD
+#include "auddsnd.h"
+#endif
 
 // FUNCTION: GAMEMD 0x00407100
 void __fastcall AudioLevelInit(AudioLevel * level, int startLevel)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!level) {
+		return;
+	}
+	AudioServiceGuard guard;
+#endif
 	level->flags = 0;
 	level->lastTime = AudioGetTime();
 	AudioLevelSetDuration(level, SECONDS(1), AUDIO_LEVEL_MAX);
@@ -17,6 +26,17 @@ void __fastcall AudioLevelInit(AudioLevel * level, int startLevel)
 // FUNCTION: GAMEMD 0x00407150
 void __fastcall AudioLevelSet(AudioLevel * level, int newLevel)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!level) {
+		return;
+	}
+	AudioServiceGuard guard;
+	if (newLevel > 0x7FFF) {
+		newLevel = 0x7FFF;
+	} else if (newLevel < -0x8000) {
+		newLevel = -0x8000;
+	}
+#endif
 	level->flags |= AUDIO_LEVEL_SET;
 	level->newLevel = newLevel << AUDIO_LEVEL_SCALE;
 }
@@ -24,12 +44,29 @@ void __fastcall AudioLevelSet(AudioLevel * level, int newLevel)
 // FUNCTION: GAMEMD 0x00407160
 void __fastcall AudioLevelForce(AudioLevel * level)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!level) {
+		return;
+	}
+	AudioServiceGuard guard;
+#endif
 	level->flags |= AUDIO_LEVEL_SET;
 }
 
 // FUNCTION: GAMEMD 0x00407170
 void __fastcall AudioLevelAdjust(AudioLevel * level, int newLevel)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!level) {
+		return;
+	}
+	AudioServiceGuard guard;
+	if (newLevel > 0x7FFF) {
+		newLevel = 0x7FFF;
+	} else if (newLevel < -0x8000) {
+		newLevel = -0x8000;
+	}
+#endif
 	level->flags &= ~AUDIO_LEVEL_SET;
 
 	if (level->newLevel == level->level) {
@@ -42,6 +79,17 @@ void __fastcall AudioLevelAdjust(AudioLevel * level, int newLevel)
 // FUNCTION: GAMEMD 0x004071A0
 void __fastcall AudioLevelSetDuration(AudioLevel * level, TimeStamp time, int range)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!level) {
+		return;
+	}
+	AudioServiceGuard guard;
+	if (!time) {
+		level->change = range << AUDIO_LEVEL_SCALE;
+		level->duration = 0;
+		return;
+	}
+#endif
 	level->change = (range << AUDIO_LEVEL_SCALE) / (unsigned)time;
 	level->duration = time;
 }
@@ -49,6 +97,12 @@ void __fastcall AudioLevelSetDuration(AudioLevel * level, TimeStamp time, int ra
 // FUNCTION: GAMEMD 0x004071C0
 int __fastcall AudioLevelUpdate(AudioLevel * level)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!level) {
+		return 0;
+	}
+	AudioServiceGuard guard;
+#endif
 	int dif;
 	int delta;
 	TimeStamp time, thisTime;
@@ -92,5 +146,11 @@ int __fastcall AudioLevelUpdate(AudioLevel * level)
 // FUNCTION: GAMEMD 0x004072B0
 int __fastcall AudioLevelGetVal(AudioLevel * level)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!level) {
+		return 0;
+	}
+	AudioServiceGuard guard;
+#endif
 	return (unsigned)level->newLevel >> AUDIO_LEVEL_SCALE;
 }

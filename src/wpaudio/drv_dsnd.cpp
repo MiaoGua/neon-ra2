@@ -127,6 +127,18 @@ AudioServiceGuard::~AudioServiceGuard()
 {
 	LeaveCriticalSection(&AudioServiceLock());
 }
+
+bool __fastcall AudioDriverChannelHasBuffer(AudioChannel const * chan)
+{
+	return chan != nullptr && chan->drvData != nullptr && chan->drvData->dsbuf != nullptr;
+}
+
+void __fastcall RA2_BindChannelTestBuffer(AudioChannel * chan, LPDIRECTSOUNDBUFFER dsbuf)
+{
+	if (chan && chan->drvData) {
+		chan->drvData->dsbuf = dsbuf;
+	}
+}
 #else
 static AudioLock drv_ref;
 static CRITICAL_SECTION thread_access;
@@ -1179,6 +1191,53 @@ static int __fastcall audioUpdate(AudioChannel * chan)
 	int vol;
 	int pitch;
 
+#ifdef RA2_MODERN_BUILD
+	if (!chan) {
+		return ERROR_CODE_FAIL;
+	}
+	ci = chan->drvData;
+	if (!ci || !ci->dsbuf) {
+		return ERROR_CODE_FAIL;
+	}
+	if (chan->attribs.VolumeLevel.level <= 0) {
+		vol = 0;
+	} else {
+		vol = static_cast<int>(AUDIO_LEVEL_APPLY(&chan->attribs.VolumeLevel, 100));
+		if (vol > 100) {
+			vol = 100;
+		} else if (vol < 0) {
+			vol = 0;
+		}
+	}
+	ci->dsbuf->SetVolume(AUD_log_table[vol]);
+	{
+		int pos;
+
+		if (chan->attribs.PanPosition.level <= 0) {
+			pos = -100;
+		} else {
+			pos = static_cast<int>(AUDIO_LEVEL_APPLY(&chan->attribs.PanPosition, 200)) - 100;
+			if (pos > 100) {
+				pos = 100;
+			} else if (pos < -100) {
+				pos = -100;
+			}
+		}
+		if (pos < 0) {
+			ci->dsbuf->SetPan(AUD_log_table[100 + pos]);
+		} else {
+			ci->dsbuf->SetPan(-AUD_log_table[100 - pos]);
+		}
+	}
+	pitch = AudioAttribsCalcPitch(&chan->attribs, ci->chan ? ci->chan->current_format.Rate : ci->format.Rate);
+	if (pitch < DSBFREQUENCY_MIN) {
+		pitch = DSBFREQUENCY_MIN;
+	} else if (pitch > DSBFREQUENCY_MAX) {
+		pitch = DSBFREQUENCY_MAX;
+	}
+	ci->dsbuf->SetFrequency(pitch);
+	return vNO_ERROR;
+#else
 	ci = chan->drvData;
 	vol = AUDIO_LEVEL_APPLY(&chan->attribs.VolumeLevel, 100);
 	ci->dsbuf->SetVolume(AUD_log_table[vol]);
@@ -1195,6 +1254,7 @@ static int __fastcall audioUpdate(AudioChannel * chan)
 	pitch = AudioAttribsCalcPitch(&chan->attribs, ci->chan->current_format.Rate);
 	ci->dsbuf->SetFrequency(pitch);
 	return vNO_ERROR;
+#endif
 }
 
 // FUNCTION: GAMEMD 0x0040A770
@@ -1306,6 +1366,9 @@ int __fastcall AudioGetLogVolume(int volume)
 // FUNCTION: GAMEMD 0x0040A940
 void AudioLoseFocus(void)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+#endif
 	if (AUD_primary_buffer) {
 		AUD_primary_buffer->Stop();
 	}
@@ -1314,6 +1377,21 @@ void AudioLoseFocus(void)
 // FUNCTION: GAMEMD 0x0040A950
 void AudioRegainFocus(void)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+	if (AUD_primary_buffer) {
+		DWORD status = 0;
+
+		if (AUD_primary_buffer->GetStatus(&status) == DS_OK) {
+			if (status & DSBSTATUS_BUFFERLOST) {
+				AUD_primary_buffer->Restore();
+			}
+			if (!(status & DSBSTATUS_PLAYING)) {
+				AUD_primary_buffer->Play(0, 0, DSBPLAY_LOOPING);
+			}
+		}
+	}
+#else
 	if (AUD_primary_buffer) {
 		DWORD status;
 
@@ -1325,12 +1403,32 @@ void AudioRegainFocus(void)
 			AUD_primary_buffer->Play(0, 0, DSBPLAY_LOOPING);
 		}
 	}
+#endif
 }
 
 // FUNCTION: GAMEMD 0x0040A9A0
 void __fastcall AUD_service_attribs(AudioDevice * dev)
 {
 	if (dev) {
+#ifdef RA2_MODERN_BUILD
+		if (AudioScoreAttribs) AudioAttribsUpdate(AudioScoreAttribs);
+		if (AudioSoundAttribs) AudioAttribsUpdate(AudioSoundAttribs);
+		if (AudioVoiceAttribs) AudioAttribsUpdate(AudioVoiceAttribs);
+		if (Audio_Global_Levels) AudioAttribsUpdate(Audio_Global_Levels);
+		if (AudioFadeAttribs) AudioAttribsUpdate(AudioFadeAttribs);
+		if (AudioGroupAttribs1) AudioAttribsUpdate(AudioGroupAttribs1);
+		if (AudioGroupAttribs2) AudioAttribsUpdate(AudioGroupAttribs2);
+		if (Audio_CompressionAttribs) AudioAttribsUpdate(Audio_CompressionAttribs);
+		AudioDeviceService(dev);
+		if (AudioSoundAttribs) AudioAttribsUsed(AudioSoundAttribs);
+		if (AudioScoreAttribs) AudioAttribsUsed(AudioScoreAttribs);
+		if (AudioVoiceAttribs) AudioAttribsUsed(AudioVoiceAttribs);
+		if (Audio_Global_Levels) AudioAttribsUsed(Audio_Global_Levels);
+		if (AudioFadeAttribs) AudioAttribsUsed(AudioFadeAttribs);
+		if (AudioGroupAttribs1) AudioAttribsUsed(AudioGroupAttribs1);
+		if (AudioGroupAttribs2) AudioAttribsUsed(AudioGroupAttribs2);
+		if (Audio_CompressionAttribs) AudioAttribsUsed(Audio_CompressionAttribs);
+#else
 		AudioAttribsUpdate(AudioScoreAttribs);
 		AudioAttribsUpdate(AudioSoundAttribs);
 		AudioAttribsUpdate(AudioVoiceAttribs);
@@ -1348,6 +1446,7 @@ void __fastcall AUD_service_attribs(AudioDevice * dev)
 		AudioAttribsUsed(AudioGroupAttribs1);
 		AudioAttribsUsed(AudioGroupAttribs2);
 		AudioAttribsUsed(Audio_CompressionAttribs);
+#endif
 	}
 }
 

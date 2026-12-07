@@ -250,7 +250,7 @@ STM_SBUFFER * __fastcall STM_SBufferCreate(int bytes, int align)
 	STM_SBUFFER * buf;
 
 #ifdef RA2_MODERN_BUILD
-	if (bytes < 0 || align < 0 || align >= sizeof(uintptr_t) * CHAR_BIT) return nullptr;
+	if (bytes <= 0 || align < 0 || align >= sizeof(uintptr_t) * CHAR_BIT) return nullptr;
 	const uintptr_t mask = (uintptr_t{1} << align) - 1;
 #endif
 	buf = (STM_SBUFFER *)operator new(sizeof(STM_SBUFFER));
@@ -608,9 +608,17 @@ int __fastcall STM_AccessAdvance(STM_ACCESS * access, int bytes_to_advance)
 
 	access->access_pos += bytes_advanced;
 	access->position += bytes_advanced;
+#ifdef RA2_MODERN_BUILD
+	if (access->stream->bytes <= 0) {
+		access->position = 0;
+	} else if (access->position >= static_cast<unsigned>(access->stream->bytes)) {
+		access->position %= static_cast<unsigned>(access->stream->bytes);
+	}
+#else
 	if (access->position >= (unsigned)access->stream->bytes) {
 		access->position %= (unsigned)access->stream->bytes;
 	}
+#endif
 	if (access->access_pos && access->mode == vSTM_ACCESS_MODE_UPDATE) {
 		STM_AccessUpdate(access);
 	}

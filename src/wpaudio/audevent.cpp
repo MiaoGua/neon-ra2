@@ -16,6 +16,8 @@
 #include "audmem.h"
 #ifdef RA2_MODERN_BUILD
 #include "auddsnd.h"
+#include <unordered_map>
+extern AudioChannel * __fastcall AudioDeviceGetChannelForFormat(AudioDevice * dev, int type, AudioFormat const * preferred);
 #endif
 
 namespace Randomizer { extern Random2Class Global; }
@@ -132,6 +134,33 @@ static unsigned bucketStamp;
 static int service_in;
 static int eventsOn = 1;
 static int audioStamp = AUDIO_INVALID_STAMP + 1;
+#ifdef RA2_MODERN_BUILD
+static int deadEventsCount = 0;
+static std::unordered_map<AudioEventClass const *, int> queuedNewByClass;
+constexpr int kModernCountedNewFlag = 0x10000;
+constexpr int kModernHotPoolThreshold = AUDIO_MAX_EVENTS / 2;
+
+static inline void markEventQueuedNew(AudioEvent * event)
+{
+	if (event && event->eclass && !(event->flags & kModernCountedNewFlag)) {
+		event->flags |= kModernCountedNewFlag;
+		++queuedNewByClass[event->eclass];
+	}
+}
+
+static inline void unmarkEventQueuedNew(AudioEvent * event)
+{
+	if (event && (event->flags & kModernCountedNewFlag)) {
+		event->flags &= ~kModernCountedNewFlag;
+		if (event->eclass) {
+			auto it = queuedNewByClass.find(event->eclass);
+			if (it != queuedNewByClass.end() && it->second > 0) {
+				--it->second;
+			}
+		}
+	}
+}
+#endif
 
 void __fastcall eventReleaseChannel(AudioEvent * event);
 void __fastcall eventUnlockSamples(AudioEvent * event);
@@ -143,7 +172,13 @@ int __fastcall AudioEventIsPaused(AudioEvent * event);
 
 static inline int AudioRandomPick(int lo, int hi)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+	static Random2Class audioRandom(0x52413241u);
+	return audioRandom(lo, hi);
+#else
 	return Randomizer::Global(lo, hi);
+#endif
 }
 
 static void eventLoadItem(AudioEvent * event, int sampleIndex)
@@ -167,10 +202,19 @@ int __fastcall AudioEventSetUp(AudioDevice * device, AudioIDXData * idx)
 	AudioAttribsInit(&audioCompressionAttribs);
 	AudioEventsPeak = 0;
 	AudioEventsCount = 0;
+#ifdef RA2_MODERN_BUILD
+	deadEventsCount = 0;
+	queuedNewByClass.clear();
+	queuedNewByClass.reserve(512);
+#endif
 	initialized = 1;
 	eventsOn = 1;
 	if (AudioIDXData::Instance) {
+#ifdef RA2_MODERN_BUILD
+		audioCache = AudioCacheCreate(AudioIDXData::Instance, 0x800000, 512, 0x2000);
+#else
 		audioCache = AudioCacheCreate(AudioIDXData::Instance, 0x100000, 200, 0x2000);
+#endif
 		audioEventPool = MemoryPoolCreate(AUDIO_MAX_EVENTS, sizeof(AudioEvent));
 		DebugString("event mempool size = %d\n", AUDIO_MAX_EVENTS * sizeof(AudioEvent));
 	}
@@ -209,6 +253,8 @@ void AudioEventCloseDown(void)
 		audioEventPool = NULL;
 	}
 #ifdef RA2_MODERN_BUILD
+	deadEventsCount = 0;
+	queuedNewByClass.clear();
 	AudioIDXData::Instance = nullptr;
 	audioDevice = nullptr;
 #endif
@@ -437,6 +483,9 @@ void AudioServiceAllEvents(void)
 			while (!(event->startSample = eventFirstSample(event))) {
 				if (eventClassSacrifice(event)) {
 					next = (AudioEvent *)event->nd.next;
+#ifdef RA2_MODERN_BUILD
+					eventUnlockSamples(event);
+#endif
 					eventLoadAndLockSamples(event);
 				} else {
 					break;
@@ -474,7 +523,13 @@ AudioSample * __fastcall eventFirstSample(AudioEvent * event)
 			event->numSequence--;
 		}
 		if (event->numSequence <= 0) {
+#ifdef RA2_MODERN_BUILD
+			if (event->eclass->NumSamples <= event->eclass->Attack + event->eclass->Decay) {
+				event->eclass->SamplesOK = 0;
+			}
+#else
 			event->eclass->SamplesOK = 0;
+#endif
 			return NULL;
 		}
 		for (i = 0; i < event->numSequence; i++, j++) {
@@ -535,11 +590,22 @@ void __fastcall eventLoadAndLockSamples(AudioEvent * event)
 	control = event->eclass->Control;
 	eclass = event->eclass;
 	if (event->numItems) {
+#ifdef RA2_MODERN_BUILD
+		int const expectedItems = (eclass->Attack ? 1 : 0)
+			+ ((eclass->Control & AUDIO_EVENT_CTRL_ALL) ? (eclass->NumSamples - eclass->Attack - eclass->Decay) : 1)
+			+ (eclass->Decay ? 1 : 0);
+		if (eclass->MinDelay >= EVENT_MIN_DELAY || event->numItems < expectedItems) {
+			eventUnlockSamples(event);
+		} else {
+			return;
+		}
+#else
 		if (eclass->MinDelay >= EVENT_MIN_DELAY) {
 			eventUnlockSamples(event);
 		} else {
 			return;
 		}
+#endif
 	}
 	if (eclass->MinDelay < EVENT_MIN_DELAY) {
 		if (eclass->Attack) {
@@ -654,6 +720,12 @@ void __fastcall eventUnlockSamples(AudioEvent * event)
 // FUNCTION: GAMEMD 0x00404DD0
 void __fastcall audioEventDestroy(AudioEvent * event)
 {
+#ifdef RA2_MODERN_BUILD
+	unmarkEventQueuedNew(event);
+	if ((event->flags & mAUDIO_EVENT_DEAD) && deadEventsCount > 0) {
+		deadEventsCount--;
+	}
+#endif
 	ListNodeRemove(&event->nd);
 	event->stamp = AUDIO_INVALID_STAMP;
 	if (event->flags & mAUDIO_EVENT_ALLOCATED) {
@@ -767,6 +839,9 @@ void AudioFlushAllDeadEvents(void)
 {
 #ifdef RA2_MODERN_BUILD
 	AudioServiceGuard guard;
+	if (!initialized || deadEventsCount <= 0) {
+		return;
+	}
 #endif
 	AudioEvent * event, * next, * head;
 
@@ -825,6 +900,9 @@ AudioEvent * __fastcall AudioEventCreate(AudioEventClass * eclass)
 {
 #ifdef RA2_MODERN_BUILD
 	AudioServiceGuard guard;
+	if (!eclass) {
+		return NULL;
+	}
 #endif
 	AudioEvent * event;
 
@@ -834,7 +912,20 @@ AudioEvent * __fastcall AudioEventCreate(AudioEventClass * eclass)
 	if (!eclass->SamplesOK) {
 		return NULL;
 	}
+#ifdef RA2_MODERN_BUILD
+	if (eclass->Limit > 0 && (AudioEventsCount - deadEventsCount) >= kModernHotPoolThreshold) {
+		auto it = queuedNewByClass.find(eclass);
+		if (it != queuedNewByClass.end() && it->second >= eclass->Limit) {
+			return NULL;
+		}
+	}
+#endif
 	if (!(event = (AudioEvent *)MemoryPoolGetItem(audioEventPool))) {
+#ifdef RA2_MODERN_BUILD
+		if (deadEventsCount <= 0) {
+			return NULL;
+		}
+#endif
 		AudioFlushAllDeadEvents();
 		if (!(event = (AudioEvent *)MemoryPoolGetItem(audioEventPool))) {
 			return NULL;
@@ -853,7 +944,19 @@ AudioEvent * __fastcall AudioEventCreate(AudioEventClass * eclass)
 	AudioAttribsInit(&event->attribs);
 	LockInit(&event->paused);
 	ListNodeInsert((ListNode *)&audioEvents, &event->nd);
+#ifdef RA2_MODERN_BUILD
+	if (audioStamp == AUDIO_INVALID_STAMP) {
+		audioStamp = AUDIO_INVALID_STAMP + 1;
+	}
+	event->stamp = audioStamp;
+	audioStamp = static_cast<int>(static_cast<unsigned>(audioStamp) + 1u);
+	if (audioStamp == AUDIO_INVALID_STAMP) {
+		audioStamp = AUDIO_INVALID_STAMP + 1;
+	}
+	markEventQueuedNew(event);
+#else
 	event->stamp = audioStamp++;
+#endif
 	return event;
 }
 
@@ -870,7 +973,11 @@ void AudioEvent::Audio_Event_Set_Flag_8(void)
 void __fastcall AudioEventKill(AudioEvent * event)
 {
 #ifdef RA2_MODERN_BUILD
+	if (!event) {
+		return;
+	}
 	AudioServiceGuard guard;
+	unmarkEventQueuedNew(event);
 #endif
 	if (event->flags & mAUDIO_EVENT_DEAD) {
 		return;
@@ -881,6 +988,9 @@ void __fastcall AudioEventKill(AudioEvent * event)
 	event->stamp = AUDIO_INVALID_STAMP;
 	event->handle = NULL;
 	event->flags |= mAUDIO_EVENT_DEAD;
+#ifdef RA2_MODERN_BUILD
+	deadEventsCount++;
+#endif
 }
 
 // FUNCTION: GAMEMD 0x004053E0
@@ -969,6 +1079,29 @@ void __fastcall AudioEventEnd(AudioEvent * event)
 		event->flags |= mAUDIO_EVENT_END | mAUDIO_EVENT_DO_END;
 	}
 }
+#ifdef RA2_MODERN_BUILD
+static AudioChannel * __fastcall audioPrepareChannelForFormat(int pri, int flags, AudioFormat const * preferred)
+{
+	AudioChannel * chan = NULL;
+
+	if (audioDevice && (chan = AudioDeviceGetChannelForFormat(audioDevice, AUDIO_CHANNEL_TYPE_STD, preferred))) {
+		if (!(chan->Control.Status & (mAUDIO_CTRL_PLAYING | mAUDIO_CTRL_PAUSED | mAUDIO_CTRL_INUSE)) || chan->Control.Priority <= pri) {
+			AudioChannelStop(chan);
+			chan->GroupAttribs = AudioSoundAttribs;
+			chan->FadeAttribs = AudioGroupAttribs1;
+			chan->Control.Priority = pri;
+			if (flags & 1) {
+				chan->Control.LoopCount = AUDIO_CTRL_LOOP_FOREVER;
+			} else {
+				chan->Control.LoopCount = 0;
+			}
+		} else {
+			return NULL;
+		}
+	}
+	return chan;
+}
+#endif
 
 static int audioEventPrep(AudioEvent * event)
 {
@@ -986,9 +1119,23 @@ static int audioEventPrep(AudioEvent * event)
 		return 0;
 	}
 	event->loopCount = 0;
+#ifdef RA2_MODERN_BUILD
+	{
+		AudioFormat preferred{};
+		AudioFormat const * preferredPtr = nullptr;
+		if (AudioIDXData::Instance && eclass->SampleIndex[0] >= 0 && eclass->SampleIndex[0] < AudioIDXData::Instance->SampleCount) {
+			AudioIDXData::Instance->GetSampleInformation(eclass->SampleIndex[0], &preferred);
+			preferredPtr = &preferred;
+		}
+		if (!(event->channel = audioPrepareChannelForFormat(eclass->Priority + event->adjustPriority, 0, preferredPtr))) {
+			return 0;
+		}
+	}
+#else
 	if (!(event->channel = audioPrepareChannel(eclass->Priority + event->adjustPriority, 0))) {
 		return 0;
 	}
+#endif
 	event->fshift = 100 + AudioRandomPick(eclass->MinFDelta, eclass->MaxFDelta);
 	event->vshift = AudioRandomPick(0, eclass->VShift);
 	AudioChannelUse(event->channel);
@@ -1020,6 +1167,9 @@ static void eventCheckStart(AudioEvent * event, int succeeded)
 void __fastcall AudioEventService(AudioEvent * event)
 {
 	if (!eventsOn) {
+#ifdef RA2_MODERN_BUILD
+		unmarkEventQueuedNew(event);
+#endif
 		event->state = AUDIO_EVENT_DONE;
 	}
 
@@ -1036,6 +1186,9 @@ retry:
 		break;
 
 	case AUDIO_EVENT_NEW:
+#ifdef RA2_MODERN_BUILD
+		unmarkEventQueuedNew(event);
+#endif
 		eventCheckStart(event, audioEventPrep(event));
 		return;
 
@@ -1190,6 +1343,9 @@ void AudioController::Shutdown(void)
 // FUNCTION: GAMEMD 0x00405D40
 void AudioController::Stop(void)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+#endif
 	AudioEvent * event = GetEvent();
 
 	if (event) {
@@ -1202,9 +1358,16 @@ void AudioController::Stop(void)
 // FUNCTION: GAMEMD 0x00405E80
 void AudioController::StopLooping(void)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+#endif
 	AudioEvent * event = GetEvent();
 
+#ifdef RA2_MODERN_BUILD
+	if (event && event->eclass && event->eclass->Audio_Event_Type_Loops_Forever()) {
+#else
 	if (event && event->eclass->Audio_Event_Type_Loops_Forever()) {
+#endif
 		AudioEventKill(event);
 		Event = NULL;
 	}
@@ -1214,6 +1377,9 @@ void AudioController::StopLooping(void)
 // FUNCTION: GAMEMD 0x00405FD0
 void AudioController::End(void)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+#endif
 	AudioEvent * event = GetEvent();
 
 	if (event) {
@@ -1226,9 +1392,16 @@ void AudioController::End(void)
 // FUNCTION: GAMEMD 0x00406060
 void AudioController::EndLooping(void)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+#endif
 	AudioEvent * event = GetEvent();
 
+#ifdef RA2_MODERN_BUILD
+	if (event && event->eclass && event->eclass->Audio_Event_Type_Loops_Forever()) {
+#else
 	if (event && event->eclass->Audio_Event_Type_Loops_Forever()) {
+#endif
 		AudioEventEnd(event);
 		Event = NULL;
 	}
@@ -1238,6 +1411,9 @@ void AudioController::EndLooping(void)
 // FUNCTION: GAMEMD 0x004060F0
 void __fastcall AudioController::SetEvent(AudioEvent * event, AudioEventClass * type)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+#endif
 	if (AudioIndex != (void **)&AudioIDXData::Instance) {
 		return;
 	}
@@ -1254,13 +1430,20 @@ void __fastcall AudioController::SetEvent(AudioEvent * event, AudioEventClass * 
 // FUNCTION: GAMEMD 0x00406130
 AudioEvent * AudioController::GetEvent(void)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+#endif
 	AudioEvent * event;
 
 	if (!initialized || AudioIndex != (void **)&AudioIDXData::Instance) {
 		return NULL;
 	}
 	if ((event = Event)) {
+#ifdef RA2_MODERN_BUILD
+		if ((event->flags & mAUDIO_EVENT_DEAD) || event->stamp == AUDIO_INVALID_STAMP || EventType != event->eclass || Stamp != static_cast<unsigned>(event->stamp)) {
+#else
 		if (EventType != event->eclass || Stamp != event->stamp) {
+#endif
 			Event = event = NULL;
 		}
 	}
@@ -1270,6 +1453,9 @@ AudioEvent * AudioController::GetEvent(void)
 // FUNCTION: GAMEMD 0x00406170
 AudioEventClass * AudioController::GetEventType(void)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+#endif
 	if (!initialized || AudioIndex != (void **)&AudioIDXData::Instance) {
 		return NULL;
 	}
@@ -1278,6 +1464,11 @@ AudioEventClass * AudioController::GetEventType(void)
 
 static unsigned eventCalcVolume(AudioEvent * event, int volume)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!event || !event->eclass) {
+		return 0;
+	}
+#endif
 	if (volume > AUDIO_PAN_RIGHT) {
 		volume = AUDIO_LEVEL_MAX;
 	} else if (volume < 0) {
@@ -1290,6 +1481,9 @@ static unsigned eventCalcVolume(AudioEvent * event, int volume)
 void __fastcall AudioEventSetVolume(AudioEvent * event, int volume)
 {
 #ifdef RA2_MODERN_BUILD
+	if (!event) {
+		return;
+	}
 	AudioServiceGuard guard;
 #endif
 	AudioLevelSet(&event->attribs.VolumeLevel, eventCalcVolume(event, volume));
@@ -1300,6 +1494,9 @@ void __fastcall AudioEventSetVolume(AudioEvent * event, int volume)
 void __fastcall AudioController::AdjustAudioEventVolume(AudioEvent * event, unsigned volume)
 {
 #ifdef RA2_MODERN_BUILD
+	if (!event) {
+		return;
+	}
 	AudioServiceGuard guard;
 #endif
 	if (event->state == AUDIO_EVENT_PLAYING) {
@@ -1313,6 +1510,9 @@ void __fastcall AudioController::AdjustAudioEventVolume(AudioEvent * event, unsi
 void __fastcall AudioEventSetPan(AudioEvent * event, int pan)
 {
 #ifdef RA2_MODERN_BUILD
+	if (!event) {
+		return;
+	}
 	AudioServiceGuard guard;
 #endif
 	if (pan > AUDIO_PAN_RIGHT) {
@@ -1327,6 +1527,9 @@ void __fastcall AudioEventSetPan(AudioEvent * event, int pan)
 void __fastcall AudioController::AdjustAudioEventPanning(AudioEvent * event, unsigned panning)
 {
 #ifdef RA2_MODERN_BUILD
+	if (!event) {
+		return;
+	}
 	AudioServiceGuard guard;
 #endif
 	int pan = panning;
@@ -1347,6 +1550,9 @@ void __fastcall AudioController::AdjustAudioEventPanning(AudioEvent * event, uns
 void __fastcall AudioEventSetAdjustDuration(AudioEvent * event, TimeStamp time)
 {
 #ifdef RA2_MODERN_BUILD
+	if (!event) {
+		return;
+	}
 	AudioServiceGuard guard;
 #endif
 	AudioLevelSetDuration(&event->attribs.VolumeLevel, time, AUDIO_LEVEL_MAX);
@@ -1357,12 +1563,22 @@ void __fastcall AudioEventSetAdjustDuration(AudioEvent * event, TimeStamp time)
 // FUNCTION: GAMEMD 0x00406310
 AudioEventClass * __fastcall AudioController::GetTypeForEvent(AudioEvent * event)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!event) {
+		return NULL;
+	}
+#endif
 	return event->eclass;
 }
 
 // FUNCTION: GAMEMD 0x00406320
 int __fastcall AudioEventNeverEnds(AudioEvent * event)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!event || !event->eclass) {
+		return 0;
+	}
+#endif
 	return event->eclass->Audio_Event_Type_Loops_Forever();
 }
 
@@ -1372,6 +1588,11 @@ char const * __fastcall AudioEventName(AudioEvent * event)
 	if (!initialized) {
 		return "no events";
 	}
+#ifdef RA2_MODERN_BUILD
+	if (!event) {
+		return "unknown";
+	}
+#endif
 	if (!event->eclass) {
 		return "unknown";
 	}
@@ -1381,6 +1602,12 @@ char const * __fastcall AudioEventName(AudioEvent * event)
 // FUNCTION: GAMEMD 0x00406360
 AudioEventClass * __fastcall AudioEventClassFind(char const * name)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!name) {
+		return NULL;
+	}
+	AudioServiceGuard guard;
+#endif
 	AudioEventClass * eclass;
 
 	if (initialized) {
@@ -1396,6 +1623,12 @@ AudioEventClass * __fastcall AudioEventClassFind(char const * name)
 // FUNCTION: GAMEMD 0x004063B0
 AudioEventClass * __fastcall Audio_Event_Type_Find(char const * name)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!name) {
+		return NULL;
+	}
+	AudioServiceGuard guard;
+#endif
 	AudioEventClass * eclass;
 
 	if (!initialized) {
@@ -1565,6 +1798,12 @@ int AudioEventClass::Audio_Event_Type_Loops_Forever(void)
 // FUNCTION: GAMEMD 0x00406670
 void __fastcall AudioEventPlayByName(char const * name, int volume)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!name) {
+		return;
+	}
+	AudioServiceGuard guard;
+#endif
 	AudioEventClass * eclass;
 	AudioEvent * event;
 
@@ -1583,24 +1822,39 @@ void __fastcall AudioEventPlayByName(char const * name, int volume)
 // FUNCTION: GAMEMD 0x00406730
 void AudioEventTurnOff(void)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+#endif
 	eventsOn = 0;
 }
 
 // FUNCTION: GAMEMD 0x00406740
 void AudioEventTurnOn(void)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+#endif
 	eventsOn = 1;
 }
 
 // FUNCTION: GAMEMD 0x00406750
 int AudioEventOn(void)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+#endif
 	return eventsOn;
 }
 
 // FUNCTION: GAMEMD 0x00406760
 void __fastcall AudioEventsDump(void (__fastcall * print)(char const * line))
 {
+#ifdef RA2_MODERN_BUILD
+	if (!print) {
+		return;
+	}
+	AudioServiceGuard guard;
+#endif
 	char buffer[200];
 
 	if (audioCache) {

@@ -8,7 +8,116 @@
 #include <memory.h>
 #include "vqaplayp.h"
 #ifdef RA2_MODERN_BUILD
+#include <limits.h>
+#include <stdint.h>
+#include <string.h>
+#include <vector>
 #include "vqalib/vqa_asm_port.h"
+
+extern void __cdecl VQA_AudioLock(void);
+extern void __cdecl VQA_AudioUnlock(void);
+
+namespace {
+struct VQAAudioLockGuard
+{
+	VQAAudioLockGuard() { VQA_AudioLock(); }
+	~VQAAudioLockGuard() { VQA_AudioUnlock(); }
+	VQAAudioLockGuard(VQAAudioLockGuard const &) = delete;
+	VQAAudioLockGuard & operator=(VQAAudioLockGuard const &) = delete;
+};
+
+bool UnzapAudioBounded(unsigned char const * source, unsigned long src_bytes,
+	unsigned char * dest, unsigned long dest_bytes)
+{
+	static int8_t const k2BitDecode[4] = { -2, -1, 0, 1 };
+	static int8_t const k4BitDecode[16] = {
+		-9, -8, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 8
+	};
+	if (!source || !dest) {
+		return false;
+	}
+	if (dest_bytes == 0) {
+		return true;
+	}
+	std::vector<uint8_t> scratch;
+	if (source >= dest && source < dest + dest_bytes) {
+		scratch.assign(source, source + src_bytes);
+		source = scratch.data();
+	}
+	uint8_t const * src = source;
+	uint8_t const * const src_end = source + src_bytes;
+	uint8_t * dst = dest;
+	unsigned long remaining = dest_bytes;
+	uint8_t prev = 0x80u;
+
+	while (remaining > 0) {
+		if (src >= src_end) {
+			return false;
+		}
+		uint8_t const code_byte = *src++;
+		uint8_t const op = static_cast<uint8_t>(code_byte >> 6);
+		uint8_t const sub = static_cast<uint8_t>(code_byte & 0x3Fu);
+
+		if (op == 2u) {
+			if (sub & 0x20u) {
+				int8_t const delta = (sub & 0x10u)
+					? static_cast<int8_t>(sub | 0xE0u)
+					: static_cast<int8_t>(sub & 0x1Fu);
+				prev = static_cast<uint8_t>(prev + static_cast<uint8_t>(delta));
+				*dst++ = prev;
+				--remaining;
+			} else {
+				unsigned long const packet_size = static_cast<unsigned long>(sub) + 1u;
+				unsigned long const n = remaining < packet_size ? remaining : packet_size;
+				if (static_cast<unsigned long>(src_end - src) < n) {
+					return false;
+				}
+				for (unsigned long i = 0; i + 1 < n; i += 2) {
+					uint16_t word;
+					memcpy(&word, src + i, sizeof(word));
+					memcpy(dst + i, &word, sizeof(word));
+				}
+				if (n & 1u) {
+					dst[n - 1] = src[n - 1];
+				}
+				src += n;
+				dst += n;
+				remaining -= n;
+				prev = dst[-1];
+			}
+		} else if (op <= 1u) {
+			unsigned long const packet_size = static_cast<unsigned long>(sub) + 1u;
+			int const bits = op == 0u ? 2 : 4;
+			int8_t const * const deltas = op == 0u ? k2BitDecode : k4BitDecode;
+			int const mask = (1 << bits) - 1;
+			for (unsigned long i = 0; i < packet_size && remaining > 0; ++i) {
+				if (src >= src_end) {
+					return false;
+				}
+				uint8_t const packed = *src++;
+				for (int shift = 0; shift < 8 && remaining > 0; shift += bits) {
+					int sum = static_cast<int>(prev) + static_cast<int>(deltas[(packed >> shift) & mask]);
+					if (sum < 0) {
+						sum = 0;
+					} else if (sum > 255) {
+						sum = 255;
+					}
+					prev = static_cast<uint8_t>(sum);
+					*dst++ = prev;
+					--remaining;
+				}
+			}
+		} else {
+			unsigned long const packet_size = static_cast<unsigned long>(sub) + 1u;
+			unsigned long const n = remaining < packet_size ? remaining : packet_size;
+			memset(dst, prev, n);
+			dst += n;
+			remaining -= n;
+		}
+	}
+	return true;
+}
+}
 #endif
 
 long Load_FINF(VQAHandleP *vqap, unsigned long iffsize);
@@ -2404,6 +2513,43 @@ long Load_SND0(VQAHandleP *vqap, unsigned long iffsize)
 		}
 	}
 
+#ifdef RA2_MODERN_BUILD
+	if (padsize < iffsize) {
+		return(VQAERR_READ);
+	}
+	unsigned long aud_buf_pos = 0;
+	{
+		VQAAudioLockGuard lock;
+		aud_buf_pos = audio->AudBufPos;
+	}
+	if ((padsize > audio->TempBufSize) && (aud_buf_pos == 0)) {
+		if (config->AudioBufSize <= 0 || config->HMIBufSize <= 0 || !audio->IsLoaded ||
+			padsize > static_cast<unsigned long>(config->AudioBufSize) ||
+			iffsize > static_cast<unsigned long>(config->AudioBufSize)) {
+			return(VQAERR_NOBUFFER);
+		}
+		if (config->StreamHandler((VQAHandle *)vqap, VQACMD_READ, audio->Buffer, padsize)) {
+			return(VQAERR_READ);
+		}
+		{
+			VQAAudioLockGuard lock;
+			audio->AudBufPos += iffsize;
+			unsigned long const blocks = iffsize / static_cast<unsigned long>(config->HMIBufSize);
+			for (i = 0; i < blocks && i < audio->NumAudBlocks; i++) {
+				audio->IsLoaded[i] = 1;
+			}
+		}
+		return(VQAERR_NONE);
+	}
+	if (!audio->TempBuf || padsize > audio->TempBufSize || iffsize > audio->TempBufSize) {
+		return(VQAERR_NOBUFFER);
+	}
+	if (config->StreamHandler((VQAHandle *)vqap, VQACMD_READ, audio->TempBuf, padsize)) {
+		return(VQAERR_READ);
+	}
+	audio->TempBufLen = iffsize;
+	return(VQAERR_NONE);
+#else
 	if ((padsize > audio->TempBufSize) && (audio->AudBufPos == 0)) {
 		if (config->StreamHandler((VQAHandle *)vqap, VQACMD_READ, audio->Buffer,
 				padsize)) {
@@ -2427,6 +2573,7 @@ long Load_SND0(VQAHandleP *vqap, unsigned long iffsize)
 	audio->TempBufLen = iffsize;
 
 	return(VQAERR_NONE);
+#endif
 }
 
 // FUNCTION: GAMEMD 0x007C2250
@@ -2459,6 +2606,11 @@ long Load_SND1(VQAHandleP *vqap, unsigned long iffsize)
 		}
 	}
 
+#ifdef RA2_MODERN_BUILD
+	if (padsize < iffsize || iffsize < sizeof(ZAPHeader) || padsize < sizeof(ZAPHeader)) {
+		return(VQAERR_READ);
+	}
+#endif
 	if (config->StreamHandler((VQAHandle *)vqap, VQACMD_READ, &zap,
 			sizeof(ZAPHeader))) {
 		return(VQAERR_READ);
@@ -2466,6 +2618,65 @@ long Load_SND1(VQAHandleP *vqap, unsigned long iffsize)
 
 	padsize -= sizeof(ZAPHeader);
 
+#ifdef RA2_MODERN_BUILD
+	if ((iffsize - sizeof(ZAPHeader)) < static_cast<unsigned long>(zap.CompSize) ||
+		padsize < static_cast<unsigned long>(zap.CompSize)) {
+		return(VQAERR_READ);
+	}
+	unsigned long aud_buf_pos = 0;
+	{
+		VQAAudioLockGuard lock;
+		aud_buf_pos = audio->AudBufPos;
+	}
+	if ((zap.UnCompSize > audio->TempBufSize) && (aud_buf_pos == 0)) {
+		if (config->AudioBufSize <= 0 || config->HMIBufSize <= 0 || !audio->IsLoaded ||
+			zap.UnCompSize > static_cast<unsigned long>(config->AudioBufSize) ||
+			padsize > static_cast<unsigned long>(config->AudioBufSize)) {
+			return(VQAERR_NOBUFFER);
+		}
+		if (zap.UnCompSize == zap.CompSize) {
+			if (config->StreamHandler((VQAHandle *)vqap, VQACMD_READ, audio->Buffer, padsize)) {
+				return(VQAERR_READ);
+			}
+		} else {
+			loadbuf = (audio->Buffer + config->AudioBufSize) - padsize;
+			if (config->StreamHandler((VQAHandle *)vqap, VQACMD_READ, loadbuf, padsize)) {
+				return(VQAERR_READ);
+			}
+			if (!UnzapAudioBounded(loadbuf, zap.CompSize, audio->Buffer, zap.UnCompSize)) {
+				return(VQAERR_READ);
+			}
+		}
+		{
+			VQAAudioLockGuard lock;
+			audio->AudBufPos += zap.UnCompSize;
+			long const blocks = zap.UnCompSize / config->HMIBufSize;
+			for (i = 0; i < blocks && static_cast<unsigned long>(i) < audio->NumAudBlocks; i++) {
+				audio->IsLoaded[i] = 1;
+			}
+		}
+		return(VQAERR_NONE);
+	}
+
+	if (!audio->TempBuf || zap.UnCompSize > audio->TempBufSize || padsize > audio->TempBufSize) {
+		return(VQAERR_NOBUFFER);
+	}
+	if (zap.UnCompSize == zap.CompSize) {
+		if (config->StreamHandler((VQAHandle *)vqap, VQACMD_READ, audio->TempBuf, padsize)) {
+			return(VQAERR_READ);
+		}
+	} else {
+		loadbuf = ((audio->TempBuf + audio->TempBufSize) - padsize);
+		if (config->StreamHandler((VQAHandle *)vqap, VQACMD_READ, loadbuf, padsize)) {
+			return(VQAERR_READ);
+		}
+		if (!UnzapAudioBounded(loadbuf, zap.CompSize, audio->TempBuf, zap.UnCompSize)) {
+			return(VQAERR_READ);
+		}
+	}
+	audio->TempBufLen = zap.UnCompSize;
+	return(VQAERR_NONE);
+#else
 	if ((zap.UnCompSize > audio->TempBufSize) && (audio->AudBufPos == 0)) {
 		if (zap.UnCompSize == zap.CompSize) {
 			if (config->StreamHandler((VQAHandle *)vqap, VQACMD_READ, audio->Buffer,
@@ -2518,6 +2729,7 @@ long Load_SND1(VQAHandleP *vqap, unsigned long iffsize)
 	audio->TempBufLen = zap.UnCompSize;
 
 	return(VQAERR_NONE);
+#endif
 }
 
 // FUNCTION: GAMEMD 0x007C2410
@@ -2550,6 +2762,58 @@ long Load_SND2(VQAHandleP *vqap, unsigned long iffsize)
 		}
 	}
 
+#ifdef RA2_MODERN_BUILD
+	unsigned long const factor = vqap->BitsPerSample / 4;
+	if (padsize < iffsize || factor == 0 || iffsize > ULONG_MAX / factor) {
+		return(VQAERR_READ);
+	}
+	uncomp_size = iffsize * factor;
+	unsigned long aud_buf_pos = 0;
+	{
+		VQAAudioLockGuard lock;
+		aud_buf_pos = audio->AudBufPos;
+	}
+	if ((uncomp_size > audio->TempBufSize) && (aud_buf_pos == 0)) {
+		if (config->AudioBufSize <= 0 || config->HMIBufSize <= 0 || !audio->IsLoaded ||
+			uncomp_size > static_cast<unsigned long>(config->AudioBufSize) ||
+			padsize > static_cast<unsigned long>(config->AudioBufSize)) {
+			return(VQAERR_NOBUFFER);
+		}
+		loadbuf = (audio->Buffer + config->AudioBufSize) - padsize;
+		if (config->StreamHandler((VQAHandle *)vqap, VQACMD_READ, loadbuf, padsize)) {
+			return(VQAERR_READ);
+		}
+		RA2_VQA_sosCODECDecompressData(loadbuf, (char *)audio->Buffer, vqap->BitsPerSample, vqap->Channels, uncomp_size, &audio->ADPCM_Info);
+		{
+			VQAAudioLockGuard lock;
+			if (audio->BufferOffset) {
+				if (audio->BufferOffset > uncomp_size) {
+					return(VQAERR_NOBUFFER);
+				}
+				uncomp_size -= audio->BufferOffset;
+				memmove(audio->Buffer, audio->Buffer + audio->BufferOffset, uncomp_size);
+				audio->BufferOffset = 0;
+			}
+			audio->AudBufPos += uncomp_size;
+			long const blocks = uncomp_size / config->HMIBufSize;
+			for (i = 0; i < blocks && static_cast<unsigned long>(i) < audio->NumAudBlocks; i++) {
+				audio->IsLoaded[i] = true;
+			}
+		}
+		return(VQAERR_NONE);
+	}
+
+	if (!audio->TempBuf || uncomp_size > audio->TempBufSize || padsize > audio->TempBufSize) {
+		return(VQAERR_NOBUFFER);
+	}
+	loadbuf = ((audio->TempBuf + audio->TempBufSize) - padsize);
+	if (config->StreamHandler((VQAHandle *)vqap, VQACMD_READ, loadbuf, padsize)) {
+		return(VQAERR_READ);
+	}
+	RA2_VQA_sosCODECDecompressData(loadbuf, (char *)audio->TempBuf, vqap->BitsPerSample, vqap->Channels, uncomp_size, &audio->ADPCM_Info);
+	audio->TempBufLen = uncomp_size;
+	return(VQAERR_NONE);
+#else
 	uncomp_size = iffsize * (vqap->BitsPerSample / 4);
 
 	if ((uncomp_size > audio->TempBufSize) && (audio->AudBufPos == 0)) {
@@ -2595,7 +2859,26 @@ long Load_SND2(VQAHandleP *vqap, unsigned long iffsize)
 	audio->TempBufLen = uncomp_size;
 
 	return(VQAERR_NONE);
+#endif
 }
+#ifdef RA2_MODERN_BUILD
+long __cdecl RA2_VQA_LoadAudioChunk(int kind, VQAHandleP * vqap, unsigned long iffsize)
+{
+	if (!vqap) {
+		return VQAERR_AUDIO;
+	}
+	switch (kind) {
+	case 0:
+		return Load_SND0(vqap, iffsize);
+	case 1:
+		return Load_SND1(vqap, iffsize);
+	case 2:
+		return Load_SND2(vqap, iffsize);
+	default:
+		return VQAERR_AUDIO;
+	}
+}
+#endif
 
 // The older decoder in olsosdec.asm lists these unused fields after its step table.
 // Their packed 4+4+2 bytes survive in both TS 2.03 and Yuri's Revenge.

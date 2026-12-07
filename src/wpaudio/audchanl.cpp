@@ -186,6 +186,12 @@ static int __fastcall audioChannelSampleDone(AudioChannel * chan)
 // FUNCTION: GAMEMD 0x00402430
 int __fastcall AudioChannelTaken(AudioChannel * chan)
 {
+#ifdef RA2_MODERN_BUILD
+	AudioServiceGuard guard;
+	if (!chan) {
+		return 0;
+	}
+#endif
 	return chan->Control.Status & mAUDIO_CTRL_ALLOCATED;
 }
 
