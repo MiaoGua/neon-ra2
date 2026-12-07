@@ -52,6 +52,7 @@
 #include "globals.h"
 #include "ownrdraw.h"
 #include "scenario.h"
+#include "shapeset.h"
 #include "sidebar.h"
 #endif
 
@@ -426,12 +427,28 @@ void RadarClass::Draw_It(bool forced)
 	FullRedraw = FullRedraw == true || forced == true;
 	IsToRedraw = IsToRedraw == true || FullRedraw == true;
 
+#ifdef RA2_MODERN_BUILD
+	bool drew_frame = false;
+	bool const buttons_dirty =
+		RadarStatics::Radar_BriefingControl.Is_To_Redraw() ||
+		RadarStatics::Radar_ShowMenuGadget.Is_To_Redraw() ||
+		RadarStatics::Radar_BriefingControl.IsDrawn ||
+		RadarStatics::Radar_ShowMenuGadget.IsDrawn;
+	if (buttons_dirty || (IsToRedraw && (FullRedraw || RadarState != RSTATE_ACTIVE || RadarMode != RMODE_TACTICAL))) {
+		ShapeSet const * frame_shape = (ShapeSet const *)RadarFrameShape;
+		Draw_Shape(*SidebarSurface, *SidebarDrawer, frame_shape, 0, Point2D(RadX, RadY), SidebarSurface->Get_Rect());
+		RadarStatics::Radar_BriefingControl.Draw_Me(true);
+		RadarStatics::Radar_ShowMenuGadget.Draw_Me(true);
+		drew_frame = frame_shape != nullptr;
+	}
+#else
 	if (IsToRedraw) {
 		ShapeSet const * frame_shape = (ShapeSet const *)RadarFrameShape;
 		Draw_Shape(*SidebarSurface, *SidebarDrawer, frame_shape, 0, Point2D(RadX, RadY), SidebarSurface->Get_Rect());
 		RadarStatics::Radar_BriefingControl.Draw_Me(true);
 		RadarStatics::Radar_ShowMenuGadget.Draw_Me(true);
 	}
+#endif
 
 	if (RadarState != RSTATE_ACTIVE) {
 		if (RadarState != RSTATE_INACTIVE) {
@@ -536,6 +553,22 @@ void RadarClass::Draw_It(bool forced)
 #endif
 	}
 
+#ifdef RA2_MODERN_BUILD
+	if (drew_frame) {
+		ShapeSet const * frame_shape = (ShapeSet const *)RadarFrameShape;
+		LastDrawRect = Union(LastDrawRect, Rect(RadX, RadY, frame_shape->Get_Width(), frame_shape->Get_Height()));
+	}
+
+	if (RadarStatics::Radar_BriefingControl.IsDrawn) {
+		LastDrawRect = Union(LastDrawRect, BriefingButtonRect);
+		RadarStatics::Radar_BriefingControl.IsDrawn = false;
+	}
+
+	if (RadarStatics::Radar_ShowMenuGadget.IsDrawn) {
+		LastDrawRect = Union(LastDrawRect, OptionsButtonRect);
+		RadarStatics::Radar_ShowMenuGadget.IsDrawn = false;
+	}
+#else
 	if (RadarStatics::Radar_BriefingControl.IsDrawn) {
 		LastDrawRect = Union(LastDrawRect, BriefingButtonRect);
 		SidebarClass::IsToBlitSidebar = true;
@@ -545,6 +578,7 @@ void RadarClass::Draw_It(bool forced)
 		LastDrawRect = Union(LastDrawRect, OptionsButtonRect);
 		SidebarClass::IsToBlitSidebar = true;
 	}
+#endif
 }
 
 // FUNCTION: GAMEMD 0x00653750

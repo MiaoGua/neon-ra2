@@ -18,12 +18,14 @@
 #include "swap.h"
 #ifdef RA2_MODERN_BUILD
 #include "mt_render.h"
+#include "mt_runtime.h"
 #endif
 #include <math.h>
 #ifdef RA2_MODERN_BUILD
 #include "_surface.h"
 #include "present_dxgi.h"
 #include <climits>
+#include <cstdint>
 #include <vector>
 #endif
 
@@ -112,6 +114,9 @@ public:
 	CpuPrimary(int w, int h) : DSurface(w, h)
 	{
 		IsPrimary = true;
+		if (Description && Description->lpSurface) {
+			ModernPresenter::Bind_Primary(Description->lpSurface, Description->lPitch);
+		}
 		// The movie decoder queries this offscreen format surface. Rendering uses the CPU pixels.
 		if (!MainWindow || !GetModuleHandleA("binkw32.dll")) return;
 		if (FAILED(DirectDrawCreate(reinterpret_cast<GUID *>(DDCREATE_EMULATIONONLY), &MovieDevice, nullptr))) return;
@@ -127,6 +132,7 @@ public:
 
 	~CpuPrimary() override
 	{
+		ModernPresenter::Unbind_Primary(Description ? Description->lpSurface : nullptr);
 		if (SurfacePtr) SurfacePtr->Release();
 		SurfacePtr = nullptr;
 		if (MovieDevice) MovieDevice->Release();
@@ -141,10 +147,12 @@ public:
 			delete replacement;
 			return;
 		}
+		ModernPresenter::Unbind_Primary(Description ? Description->lpSurface : nullptr);
 		delete static_cast<CpuSurface *>(Description);
 		Description = replacement;
 		Width = VideoModeWidth;
 		Height = VideoModeHeight;
+		ModernPresenter::Bind_Primary(Description->lpSurface, Description->lPitch);
 	}
 
 	bool Blit_From(Surface const & src, bool trans, bool unknown) override
@@ -720,14 +728,49 @@ bool DSurface::Blit_From(Rect const & dcliprect, Rect const & destrect, Surface 
 	auto dst = static_cast<unsigned short *>(Description->lpSurface) + draw.Y * dpitch + draw.X;
 
 	if (!scaled && !trans) {
-		pixels += (source_rect.Y - src_bounds.Y) * spitch + source_rect.X - src_bounds.X;
-		if (this == &ssource && draw.Y > source_rect.Y) {
-			dst += (draw.Height - 1) * dpitch;
-			pixels += (draw.Height - 1) * spitch;
-			dpitch = -dpitch;
-			spitch = -spitch;
+		pixels += ptrdiff_t(source_rect.Y - src_bounds.Y) * spitch + source_rect.X - src_bounds.X;
+		size_t const row_bytes = size_t(draw.Width) * 2;
+		bool non_overlapping = false;
+		if (this != &ssource) {
+			uintptr_t const d_first = reinterpret_cast<uintptr_t>(dst);
+			uintptr_t const d_last = reinterpret_cast<uintptr_t>(dst + ptrdiff_t(draw.Height - 1) * dpitch);
+			uintptr_t const d_lo = d_first < d_last ? d_first : d_last;
+			uintptr_t const d_hi = (d_first > d_last ? d_first : d_last) + row_bytes;
+			uintptr_t const s_first = reinterpret_cast<uintptr_t>(pixels);
+			uintptr_t const s_last = reinterpret_cast<uintptr_t>(pixels + ptrdiff_t(draw.Height - 1) * spitch);
+			uintptr_t const s_lo = s_first < s_last ? s_first : s_last;
+			uintptr_t const s_hi = (s_first > s_last ? s_first : s_last) + row_bytes;
+			non_overlapping = !(d_lo < s_hi && s_lo < d_hi);
 		}
-		for (int y = 0; y < draw.Height; ++y) memmove(dst + y * dpitch, pixels + y * spitch, draw.Width * 2);
+		if (non_overlapping && draw.Height >= 32 && int64_t(draw.Width) * draw.Height >= 131072 &&
+			MTRuntime::Is_Render_Active() && !MTRuntime::In_Parallel_Region() && MTRuntime::Worker_Count() > 1) {
+			int const chunks = min(draw.Height / 16, MTRuntime::Worker_Count() * 2);
+			if (dpitch > 0 && dpitch == draw.Width && spitch == draw.Width) {
+				MTRuntime::Parallel_For(chunks, 1, [&](int c0, int c1, int) {
+					int const y0 = static_cast<int>((int64_t(c0) * draw.Height) / chunks);
+					int const y1 = static_cast<int>((int64_t(c1) * draw.Height) / chunks);
+					memcpy(dst + ptrdiff_t(y0) * dpitch, pixels + ptrdiff_t(y0) * spitch, size_t(y1 - y0) * row_bytes);
+				});
+			} else {
+				MTRuntime::Parallel_For(chunks, 1, [&](int c0, int c1, int) {
+					int const y0 = static_cast<int>((int64_t(c0) * draw.Height) / chunks);
+					int const y1 = static_cast<int>((int64_t(c1) * draw.Height) / chunks);
+					for (int y = y0; y < y1; ++y) {
+						memcpy(dst + ptrdiff_t(y) * dpitch, pixels + ptrdiff_t(y) * spitch, row_bytes);
+					}
+				});
+			}
+		} else if (non_overlapping && dpitch > 0 && dpitch == draw.Width && spitch == draw.Width) {
+			memcpy(dst, pixels, size_t(draw.Height) * row_bytes);
+		} else {
+			if (this == &ssource && draw.Y > source_rect.Y) {
+				dst += ptrdiff_t(draw.Height - 1) * dpitch;
+				pixels += ptrdiff_t(draw.Height - 1) * spitch;
+				dpitch = -dpitch;
+				spitch = -spitch;
+			}
+			for (int y = 0; y < draw.Height; ++y) memmove(dst + ptrdiff_t(y) * dpitch, pixels + ptrdiff_t(y) * spitch, row_bytes);
+		}
 	} else {
 		std::vector<unsigned short> snapshot;
 		if (this == &ssource && draw.Is_Overlapping(src_bounds)) {

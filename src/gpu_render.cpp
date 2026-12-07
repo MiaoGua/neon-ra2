@@ -5,6 +5,7 @@
 
 #include "gpu_render.h"
 #include "ini.h"
+#include "mt_runtime.h"
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -284,7 +285,26 @@ struct GPURender::State {
 		auto src = static_cast<uint8_t const *>(pixels);
 		auto dst = static_cast<uint8_t *>(mapped.pData);
 		size_t row = size_t(width) * bpp;
-		if (pitch > 0 && size_t(pitch) == row && mapped.RowPitch == row) {
+		bool const contiguous = pitch > 0 && size_t(pitch) == row && mapped.RowPitch == row;
+		if (height >= 64 && size_t(height) * row >= 524288 &&
+			MTRuntime::Is_Render_Active() && !MTRuntime::In_Parallel_Region() && MTRuntime::Worker_Count() > 1) {
+			int const chunks = std::min(height / 32, MTRuntime::Worker_Count());
+			if (contiguous) {
+				MTRuntime::Parallel_For(chunks, 1, [&](int c0, int c1, int) {
+					int const y0 = static_cast<int>((int64_t(c0) * height) / chunks);
+					int const y1 = static_cast<int>((int64_t(c1) * height) / chunks);
+					std::memcpy(dst + size_t(y0) * row, src + size_t(y0) * row, size_t(y1 - y0) * row);
+				});
+			} else {
+				MTRuntime::Parallel_For(chunks, 1, [&](int c0, int c1, int) {
+					int const y0 = static_cast<int>((int64_t(c0) * height) / chunks);
+					int const y1 = static_cast<int>((int64_t(c1) * height) / chunks);
+					for (int y = y0; y < y1; ++y) {
+						std::memcpy(dst + size_t(y) * mapped.RowPitch, src + ptrdiff_t(y) * pitch, row);
+					}
+				});
+			}
+		} else if (contiguous) {
 			std::memcpy(dst, src, row * height);
 		} else {
 			for (int y = 0; y < height; ++y) {

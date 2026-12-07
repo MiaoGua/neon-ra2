@@ -180,6 +180,53 @@ void Test_GPU_Surface(GPURender & gpu, ID3D11Device * device, ID3D11DeviceContex
 	CHECK(target.Read<uint32_t>(device, context) == expected);
 }
 
+void Test_Parallel_GPU_Upload(GPURender & gpu, ID3D11Device * device, ID3D11DeviceContext * context)
+{
+	constexpr int width = 3840, height = 2160, stride = width + 7;
+	std::vector<uint16_t> buffer(size_t(stride) * height);
+	auto * top = buffer.data() + size_t(stride) * (height - 1);
+	for (int y = 0; y < height; ++y) {
+		for (int x = 0; x < width; ++x) {
+			top[x - ptrdiff_t(y) * stride] = static_cast<uint16_t>((uint32_t(y) * width + x) * 40503u + 31u);
+		}
+	}
+	OffscreenTarget target(device, width, height, DXGI_FORMAT_B8G8R8A8_UNORM);
+	for (int workers : {1, 4, 8}) {
+		MTRuntime::Configure(workers, true, false);
+		CHECK(gpu.Upload_Surface(top, -stride * 2, width, height));
+		CHECK(gpu.Draw_Surface(target.View.Get()));
+		auto neg_pixels = target.Read<uint32_t>(device, context);
+		for (int y = 0; y < height; y += 17) {
+			for (int x = 0; x < width; x += 13) {
+				CHECK(neg_pixels[size_t(y) * width + x] == Reference(top[x - ptrdiff_t(y) * stride]));
+			}
+		}
+		CHECK(neg_pixels.front() == Reference(top[0]));
+		CHECK(neg_pixels.back() == Reference(top[(width - 1) - ptrdiff_t(height - 1) * stride]));
+	}
+	for (int y = 0; y < height; ++y) {
+		for (int x = 0; x < width; ++x) {
+			buffer[size_t(y) * width + x] = static_cast<uint16_t>((uint32_t(y) * width + x) * 25173u + 9u);
+		}
+	}
+	std::vector<uint32_t> scalar_pixels;
+	for (int workers : {1, 4, 8}) {
+		MTRuntime::Configure(workers, true, false);
+		CHECK(gpu.Upload_Surface(buffer.data(), width * 2, width, height));
+		CHECK(gpu.Draw_Surface(target.View.Get()));
+		auto pixels = target.Read<uint32_t>(device, context);
+		if (workers == 1) {
+			for (size_t i = 0; i < size_t(width) * height; i += 257) {
+				CHECK(pixels[i] == Reference(buffer[i]));
+			}
+			scalar_pixels = std::move(pixels);
+		} else {
+			CHECK(pixels == scalar_pixels);
+		}
+	}
+	MTRuntime::Configure(0, true, true);
+}
+
 void Test_GPU_Sprites(GPURender & gpu, ID3D11Device * device, ID3D11DeviceContext * context)
 {
 	constexpr unsigned width = 15, height = 9;
@@ -281,7 +328,7 @@ bool Test_GPU()
 	CHECK(library);
 	auto create = reinterpret_cast<decltype(&D3D11CreateDevice)>(GetProcAddress(library, "D3D11CreateDevice"));
 	CHECK(create);
-	bool warp = false, hardware = false;
+	bool warp = false, hardware = false, parallel_tested = false;
 	for (auto driver : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
 		ComPtr<ID3D11Device> device;
 		ComPtr<ID3D11DeviceContext> context;
@@ -292,13 +339,17 @@ bool Test_GPU()
 		CHECK(gpu.Initialize(device.Get(), context.Get()));
 		Test_GPU_Surface(gpu, device.Get(), context.Get());
 		Test_GPU_Sprites(gpu, device.Get(), context.Get());
+		if (!parallel_tested) {
+			Test_Parallel_GPU_Upload(gpu, device.Get(), context.Get());
+			parallel_tested = true;
+		}
 		std::printf("PASS D3D11 %s: 65536 colors, cursor overrides, indexed atlas, house/light LUTs, tint, shadow, scissor and depth on both targets\n",
 			driver == D3D_DRIVER_TYPE_HARDWARE ? "hardware" : "WARP");
 		if (driver == D3D_DRIVER_TYPE_HARDWARE) hardware = true;
 		if (driver == D3D_DRIVER_TYPE_WARP) warp = true;
 	}
 	FreeLibrary(library);
-	CHECK(warp);
+	CHECK(warp && parallel_tested);
 	return hardware;
 }
 
@@ -540,6 +591,7 @@ void Test_Render_Batch(DSurface & primary)
 	auto verify_display = [](DisplayCounts before) {
 		auto after = Display_Counts();
 		CHECK(after.Frames - before.Frames == 1);
+		CHECK(after.PackedCopyBytes == before.PackedCopyBytes);
 		auto swaps = Active_Backend() == Backend::DXGI ? 1u : 0u;
 		CHECK(after.TextureUploads - before.TextureUploads + after.OccludedPresents - before.OccludedPresents == swaps);
 		CHECK(after.SwapChainPresents - before.SwapChainPresents == swaps);
@@ -567,6 +619,222 @@ void Test_Render_Batch(DSurface & primary)
 	std::printf("PASS GScreen::Render sidebar + tactical + repaint: one display; standalone sidebar: one immediate display (%s)\n",
 		Active_Backend() == Backend::DXGI ? "DXGI, one swap each" : "GDI fallback");
 }
+
+void Test_Sidebar_Dirty_Routing()
+{
+	auto * old_visible = VisibleSurface;
+	auto * old_sidebar = SidebarSurface;
+	auto old_tactical_rect = TacticalRect;
+	auto old_sidebar_rect = SidebarRect;
+	auto old_last_draw = Map.LastDrawRect;
+	int old_screen_x = Map.ScreenX, old_screen_y = Map.ScreenY;
+	bool old_active = Map.IsSidebarActive, old_right = Options.IsSidebarOnRight;
+	bool old_blit = Map.IsToBlitSidebar, old_credits = Map.IsToRedrawCredits;
+	bool old_game = GameActive, old_scenario = ScenarioActive;
+
+	CHECK(Set_Video_Mode(nullptr, 40, 40, 16));
+	std::unique_ptr<DSurface> primary(DSurface::Create_Primary());
+	CHECK(primary);
+	VisibleSurface = primary.get();
+	DSurface sidebar(16, 40);
+	SidebarSurface = &sidebar;
+	TacticalRect = Rect(0, 0, 24, 40);
+	SidebarRect = Rect(0, 16, 16, 24);
+	Options.IsSidebarOnRight = true;
+	Map.IsSidebarActive = GameActive = ScenarioActive = true;
+
+	auto packed_start = Display_Counts().PackedCopyBytes;
+	CHECK(primary->Fill(0x001f));
+	CHECK(Display_Counts().PackedCopyBytes == packed_start);
+
+	// Idle sidebar: zero blits and zero presents.
+	CHECK(sidebar.Fill(0xf800));
+	Map.IsToBlitSidebar = false;
+	Map.IsToRedrawCredits = false;
+	Map.LastDrawRect = RECT_NONE;
+	auto before = Display_Counts();
+	Map.Blit_Sidebar(false);
+	CHECK(Display_Counts().Frames == before.Frames && Display_Counts().PackedCopyBytes == packed_start);
+	for (int i = 0; i < 40 * 40; ++i) CHECK(Pixels()[i] == Reference(0x001f));
+
+	// Credits-only dirty flag: blits top 20 rows of sidebar covering glyph ink and shadow.
+	CHECK(sidebar.Fill(0x07e0));
+	Map.IsToRedrawCredits = true;
+	before = Display_Counts();
+	Map.Blit_Sidebar(false);
+	CHECK(Display_Counts().Frames - before.Frames == 1 && Display_Counts().PackedCopyBytes == packed_start);
+	CHECK(!Map.IsToRedrawCredits && !Map.IsToBlitSidebar);
+	for (int y = 0; y < 40; ++y) {
+		for (int x = 0; x < 40; ++x) {
+			uint16_t expected = (x >= 24 && y < 20) ? 0x07e0 : 0x001f;
+			CHECK(Pixels()[y * 40 + x] == Reference(expected));
+		}
+	}
+
+	// Radar-only dirty rect: blits only LastDrawRect.
+	CHECK(sidebar.Fill(0xffff));
+	Map.LastDrawRect = Rect(3, 22, 5, 6);
+	before = Display_Counts();
+	Map.Blit_Sidebar(false);
+	CHECK(Display_Counts().Frames - before.Frames == 1 && Display_Counts().PackedCopyBytes == packed_start);
+	for (int y = 0; y < 40; ++y) {
+		for (int x = 0; x < 40; ++x) {
+			uint16_t expected = 0x001f;
+			if (x >= 27 && x < 32 && y >= 22 && y < 28) expected = 0xffff;
+			else if (x >= 24 && y < 20) expected = 0x07e0;
+			CHECK(Pixels()[y * 40 + x] == Reference(expected));
+		}
+	}
+
+	// Credits + radar dirty simultaneously: blits both regions without skipping credits.
+	CHECK(sidebar.Fill(0xf81f));
+	Map.IsToRedrawCredits = true;
+	Map.LastDrawRect = Rect(2, 30, 4, 5);
+	before = Display_Counts();
+	{
+		FrameBatch batch;
+		Map.Blit_Sidebar(false);
+	}
+	CHECK(Display_Counts().Frames - before.Frames == 1 && Display_Counts().PackedCopyBytes == packed_start);
+	CHECK(!Map.IsToRedrawCredits);
+	for (int y = 0; y < 40; ++y) {
+		for (int x = 0; x < 40; ++x) {
+			uint16_t expected = 0x001f;
+			if ((x >= 24 && y < 20) || (x >= 26 && x < 30 && y >= 30 && y < 35)) expected = 0xf81f;
+			else if (x >= 27 && x < 32 && y >= 22 && y < 28) expected = 0xffff;
+			CHECK(Pixels()[y * 40 + x] == Reference(expected));
+		}
+	}
+
+	// Full sidebar flag on Blit_Sidebar(false): blits full sidebar surface and clears flags.
+	CHECK(sidebar.Fill(0xffe0));
+	Map.IsToBlitSidebar = true;
+	Map.IsToRedrawCredits = true;
+	before = Display_Counts();
+	Map.Blit_Sidebar(false);
+	CHECK(Display_Counts().Frames - before.Frames == 1 && Display_Counts().PackedCopyBytes == packed_start);
+	CHECK(!Map.IsToBlitSidebar && !Map.IsToRedrawCredits);
+	for (int y = 0; y < 40; ++y) {
+		for (int x = 0; x < 40; ++x) {
+			CHECK(Pixels()[y * 40 + x] == Reference(x >= 24 ? 0xffe0 : 0x001f));
+		}
+	}
+
+	// Left-hand sidebar during and immediately after vertical screen shake restores clobbered strip.
+	Options.IsSidebarOnRight = false;
+	Map.LastDrawRect = RECT_NONE;
+	CHECK(primary->Fill(0x001f) && sidebar.Fill(0x07ff));
+	Map.ScreenY = 4;
+	before = Display_Counts();
+	Map.Blit_Sidebar(false);
+	CHECK(Display_Counts().Frames - before.Frames == 1);
+	CHECK(primary->Fill_Rect(Rect(0, 0, 24, 4), 0));
+	CHECK(Pixels()[0] == Reference(0));
+	Map.ScreenY = 0;
+	before = Display_Counts();
+	Map.Blit_Sidebar(false);
+	CHECK(Display_Counts().Frames - before.Frames == 1);
+	CHECK(Pixels()[0] == Reference(0x07ff) && Pixels()[15] == Reference(0x07ff));
+	before = Display_Counts();
+	Map.Blit_Sidebar(false);
+	CHECK(Display_Counts().Frames == before.Frames);
+
+	VisibleSurface = old_visible;
+	SidebarSurface = old_sidebar;
+	TacticalRect = old_tactical_rect;
+	SidebarRect = old_sidebar_rect;
+	Map.LastDrawRect = old_last_draw;
+	Map.ScreenX = old_screen_x;
+	Map.ScreenY = old_screen_y;
+	Map.IsSidebarActive = old_active;
+	Options.IsSidebarOnRight = old_right;
+	Map.IsToBlitSidebar = old_blit;
+	Map.IsToRedrawCredits = old_credits;
+	GameActive = old_game;
+	ScenarioActive = old_scenario;
+	primary.reset();
+	Reset_Video_Mode();
+	std::puts("PASS Blit_Sidebar(false) dirty routing: idle 0 presents, credits-only, radar-only, credits+radar and full");
+}
+
+void Test_Parallel_Primary_Blit()
+{
+	constexpr int width = 3840, height = 2160, tac_w = 3672, tac_h = 2128;
+	CHECK(Set_Video_Mode(nullptr, width, height, 16));
+	std::unique_ptr<DSurface> primary(DSurface::Create_Primary());
+	CHECK(primary);
+	DSurface tactical(tac_w, tac_h);
+	auto * tac_ptr = static_cast<uint16_t *>(tactical.Lock());
+	CHECK(tac_ptr);
+	int const tac_pitch = tactical.Stride() / 2;
+	for (int y = 0; y < tac_h; ++y) {
+		for (int x = 0; x < tac_w; ++x) {
+			tac_ptr[ptrdiff_t(y) * tac_pitch + x] = static_cast<uint16_t>((uint32_t(y) * tac_w + x) * 40503u + 19u);
+		}
+	}
+	CHECK(tactical.Unlock());
+
+	auto packed_before = Display_Counts().PackedCopyBytes;
+	std::vector<uint16_t> scalar_primary;
+	for (int workers : {1, 4, 8}) {
+		MTRuntime::Configure(workers, true, false);
+		CHECK(primary->Fill(0x1234));
+		CHECK(primary->Blit_From(primary->Get_Rect(), Rect(0, 0, tac_w, tac_h),
+			tactical, tactical.Get_Rect(), tactical.Get_Rect()));
+		CHECK(Display_Counts().PackedCopyBytes == packed_before);
+		auto * prim_ptr = static_cast<uint16_t const *>(primary->Lock());
+		CHECK(prim_ptr);
+		int const prim_pitch = primary->Stride() / 2;
+		if (workers == 1) {
+			scalar_primary.resize(size_t(width) * height);
+			for (int y = 0; y < height; ++y) {
+				std::memcpy(scalar_primary.data() + size_t(y) * width, prim_ptr + ptrdiff_t(y) * prim_pitch, width * 2);
+			}
+			CHECK(primary->Unlock());
+			for (int y = 0; y < height; y += 31) {
+				for (int x = 0; x < width; x += 29) {
+					uint16_t expected = (x < tac_w && y < tac_h) ?
+						static_cast<uint16_t>((uint32_t(y) * tac_w + x) * 40503u + 19u) : 0x1234;
+					CHECK(scalar_primary[size_t(y) * width + x] == expected);
+				}
+			}
+		} else {
+			for (int y = 0; y < height; ++y) {
+				CHECK(std::memcmp(scalar_primary.data() + size_t(y) * width,
+					prim_ptr + ptrdiff_t(y) * prim_pitch, width * 2) == 0);
+			}
+			CHECK(primary->Unlock());
+		}
+	}
+	MTRuntime::Configure(0, true, true);
+	scalar_primary.clear();
+	scalar_primary.shrink_to_fit();
+
+	// Full-frame foreign Present skips redundant Materialize_Packed, then full primary blit re-enters zero-copy.
+	{
+		std::vector<uint16_t> foreign(size_t(width) * height, 0x2468);
+		auto before_full_foreign = Display_Counts().PackedCopyBytes;
+		CHECK(Present(foreign.data(), width * 2));
+		CHECK(Display_Counts().PackedCopyBytes - before_full_foreign == uint64_t(width) * height * 2);
+		packed_before = Display_Counts().PackedCopyBytes;
+	}
+	CHECK(primary->Fill(0x1234));
+	CHECK(primary->Blit_From(primary->Get_Rect(), Rect(0, 0, tac_w, tac_h),
+		tactical, tactical.Get_Rect(), tactical.Get_Rect()));
+	CHECK(Display_Counts().PackedCopyBytes == packed_before);
+
+	// Do not call Pixels() before destroying CpuPrimary so SceneDirty stays unmaterialized until after Unbind_Primary.
+	primary.reset();
+	CHECK(Display_Counts().PackedCopyBytes - packed_before == uint64_t(width) * height * 2);
+	{
+		std::vector<uint16_t> poison(size_t(width) * height, 0xdead);
+		CHECK(poison[0] == 0xdead);
+	}
+	CHECK(Repaint());
+	CHECK(Pixels()[0] == Reference(19u) && Pixels()[size_t(height) * width - 1] == Reference(0x1234));
+	Reset_Video_Mode();
+	std::puts("PASS 4K parallel DSurface::Blit_From primary (1/4/8 workers, 0 PackedCopyBytes) and safe ~CpuPrimary unbind");
+}
 #endif
 
 void Test_Engine()
@@ -581,6 +849,9 @@ void Test_Engine()
 	std::unique_ptr<DSurface> primary(DSurface::Create_Primary());
 	CHECK(primary && primary->Bytes_Per_Pixel() == 2 && !primary->In_Video_Ram());
 	CHECK(DSurface::PrimaryColorMode == COLORMODE_565);
+#ifdef RA2_MODERN_BUILD
+	auto packed_before = Display_Counts().PackedCopyBytes;
+#endif
 	VisibleSurface = primary.get();
 	DSurface scene(9, 5, false, true);
 	CompositeSurface = LogicalSurface = &scene;
@@ -599,6 +870,7 @@ void Test_Engine()
 	CHECK(dc && SetPixelV(dc, 8, 4, RGB(0, 255, 0)));
 	CHECK(primary->ReleaseDC(dc) && Pixels()[44] == Reference(0x07e0));
 #ifdef RA2_MODERN_BUILD
+	CHECK(Display_Counts().PackedCopyBytes == packed_before);
 	Test_Render_Batch(*primary);
 #endif
 	VideoModeWidth = 11;
@@ -607,12 +879,25 @@ void Test_Engine()
 	CHECK(primary->Get_Width() == 11 && primary->Get_Height() == 7);
 	CHECK(resized_scene.Fill(0xffff) && primary->Blit_From(resized_scene));
 	CHECK(Pixels()[76] == Reference(0xffff));
+#ifdef RA2_MODERN_BUILD
+	CHECK(Display_Counts().PackedCopyBytes == packed_before);
+#endif
 	CompositeSurface = LogicalSurface = VisibleSurface = nullptr;
 	primary.reset();
+#ifdef RA2_MODERN_BUILD
+	CHECK(Display_Counts().PackedCopyBytes - packed_before == 11 * 7 * 2);
+	CHECK(Pixels()[76] == Reference(0xffff) && Repaint());
+#endif
 	Reset_Video_Mode();
 	CHECK(Set_Video_Mode(nullptr, 9, 5, 16));
 	primary.reset(DSurface::Create_Primary());
+#ifdef RA2_MODERN_BUILD
+	packed_before = Display_Counts().PackedCopyBytes;
+#endif
 	CHECK(primary && primary->Fill(0x001f));
+#ifdef RA2_MODERN_BUILD
+	CHECK(Display_Counts().PackedCopyBytes == packed_before);
+#endif
 
 	PaletteClass palette(RGBClass(0, 0, 0));
 	palette[1] = RGBClass(255, 0, 0);
@@ -654,7 +939,9 @@ void Test_Engine()
 		std::array<uint16_t, 45> update{};
 		update[11] = 0xffff;
 		RECT under_cursor{2, 1, 3, 2};
+		auto before_foreign = Display_Counts().PackedCopyBytes;
 		CHECK(Present(update.data(), 18, &under_cursor) && Repaint());
+		CHECK(Display_Counts().PackedCopyBytes - before_foreign == (9 * 5 + 1) * 2);
 		CHECK(Pixels()[11] == Reference(0x07e0));
 #endif
 		mouse.Update_Mouse_Position(0, 0, true);
@@ -876,6 +1163,8 @@ int __cdecl main()
 	Test_Window();
 	Test_Engine();
 #ifdef RA2_MODERN_BUILD
+	Test_Sidebar_Dirty_Routing();
+	Test_Parallel_Primary_Blit();
 	Test_Mouse_Window(true);
 	Test_Mouse_Window(false);
 #endif

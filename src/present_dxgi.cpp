@@ -216,11 +216,65 @@ Backend Active;
 int Width, Height;
 std::unique_ptr<uint32_t[]> Scene;
 std::unique_ptr<uint16_t[]> Packed;
+void const * PrimaryPixels;
+int PrimaryPitch;
+bool UsingPrimary;
 RECT SceneDirty{}, CursorArea{};
 bool FrameReady, RepaintPending;
 unsigned BatchDepth;
 CursorHook Cursor;
 bool Busy, ShutdownPending;
+
+void const * Active_RGB565() { return UsingPrimary ? PrimaryPixels : Packed.get(); }
+int Active_Pitch() { return UsingPrimary ? PrimaryPitch : Width * 2; }
+
+void Copy_To_Packed(void const * rgb565, int pitch, RECT const & area)
+{
+	int rows = area.bottom - area.top;
+	int columns = area.right - area.left;
+	if (rows <= 0 || columns <= 0) return;
+	auto bytes = static_cast<uint8_t const *>(rgb565);
+	size_t row_bytes = size_t(columns) * 2;
+	if (rows >= 32 && int64_t(rows) * columns >= 131072 &&
+		MTRuntime::Is_Render_Active() && !MTRuntime::In_Parallel_Region() && MTRuntime::Worker_Count() > 1) {
+		int const chunks = min(rows / 16, MTRuntime::Worker_Count() * 2);
+		if (area.left == 0 && area.right == Width && pitch == Width * 2) {
+			MTRuntime::Parallel_For(chunks, 1, [&](int c0, int c1, int) {
+				int const y0 = area.top + static_cast<int>((int64_t(c0) * rows) / chunks);
+				int const y1 = area.top + static_cast<int>((int64_t(c1) * rows) / chunks);
+				memcpy(Packed.get() + ptrdiff_t(y0) * Width, bytes + ptrdiff_t(y0) * pitch,
+					size_t(y1 - y0) * pitch);
+			});
+		} else {
+			MTRuntime::Parallel_For(chunks, 1, [&](int c0, int c1, int) {
+				int const y0 = area.top + static_cast<int>((int64_t(c0) * rows) / chunks);
+				int const y1 = area.top + static_cast<int>((int64_t(c1) * rows) / chunks);
+				for (int y = y0; y < y1; ++y) {
+					memcpy(Packed.get() + ptrdiff_t(y) * Width + area.left,
+						bytes + ptrdiff_t(y) * pitch + area.left * 2, row_bytes);
+				}
+			});
+		}
+	} else if (area.left == 0 && area.right == Width && pitch == Width * 2) {
+		memcpy(Packed.get() + ptrdiff_t(area.top) * Width, bytes + ptrdiff_t(area.top) * pitch,
+			size_t(rows) * pitch);
+	} else {
+		for (int y = area.top; y < area.bottom; ++y) {
+			memcpy(Packed.get() + ptrdiff_t(y) * Width + area.left,
+				bytes + ptrdiff_t(y) * pitch + area.left * 2, row_bytes);
+		}
+	}
+	Counts.PackedCopyBytes += uint64_t(rows) * row_bytes;
+}
+
+void Materialize_Packed()
+{
+	if (!UsingPrimary) return;
+	if (Packed && PrimaryPixels && Width > 0 && Height > 0) {
+		Copy_To_Packed(PrimaryPixels, PrimaryPitch, RECT{0, 0, Width, Height});
+	}
+	UsingPrimary = false;
+}
 
 void Invalidate_Cursor()
 {
@@ -236,7 +290,7 @@ void Composite_Cursor()
 	Rect bounds = _Mouse->Matching_Rect();
 	RECT cursor{bounds.X, bounds.Y, bounds.X + bounds.Width, bounds.Y + bounds.Height};
 	if (!IntersectRect(&CursorArea, &frame, &cursor)) return;
-	Convert_RGB565(Packed.get(), Width * 2, Scene.get(), Width * 4, Width, Height, &CursorArea);
+	Convert_RGB565(Active_RGB565(), Active_Pitch(), Scene.get(), Width * 4, Width, Height, &CursorArea);
 	Counts.CursorPixelsSaved += uint64_t(CursorArea.right - CursorArea.left) * (CursorArea.bottom - CursorArea.top);
 	Cursor(Scene.get(), Width, Height);
 }
@@ -246,7 +300,7 @@ uint32_t const * Materialize_Scene()
 	if (IsRectEmpty(&SceneDirty)) return Scene.get();
 	auto expand = [](RECT rect) {
 		if (IsRectEmpty(&rect)) return;
-		Convert_RGB565(Packed.get(), Width * 2, Scene.get(), Width * 4, Width, Height, &rect);
+		Convert_RGB565(Active_RGB565(), Active_Pitch(), Scene.get(), Width * 4, Width, Height, &rect);
 		Counts.CpuScenePixels += uint64_t(rect.right - rect.left) * (rect.bottom - rect.top);
 	};
 	RECT overlap{};
@@ -271,7 +325,7 @@ bool DxgiOutput::Draw_GPU()
 	}
 	if (!View && FAILED(Device->CreateRenderTargetView(Buffer.Get(), nullptr, View.GetAddressOf()))) return false;
 	if (UploadPending) {
-		if (!Renderer.Upload_Surface(Packed.get(), Width * 2, Width, Height)) return false;
+		if (!Renderer.Upload_Surface(Active_RGB565(), Active_Pitch(), Width, Height)) return false;
 		UploadPending = false;
 		++Counts.TextureUploads;
 		Counts.RGB565UploadBytes += uint64_t(Width) * Height * 2;
@@ -316,6 +370,9 @@ void Release_Presenter()
 	GdiCanvas.Close();
 	Scene.reset();
 	Packed.reset();
+	PrimaryPixels = nullptr;
+	PrimaryPitch = 0;
+	UsingPrimary = false;
 	SceneDirty = CursorArea = {};
 	Width = Height = 0;
 	Window = nullptr;
@@ -351,6 +408,9 @@ bool Resize_Frame(int width, int height)
 	}
 	Scene = std::move(scene);
 	Packed = std::move(packed);
+	PrimaryPixels = nullptr;
+	PrimaryPitch = 0;
+	UsingPrimary = false;
 	SceneDirty = CursorArea = {};
 	FrameReady = RepaintPending = false;
 	Width = width;
@@ -464,15 +524,22 @@ void Convert_RGB565(void const * src, int src_pitch, void * dst, int dst_pitch, 
 	int rows = clip.bottom - clip.top;
 	int columns = clip.right - clip.left;
 	if (int64_t(rows) * columns >= 131072 && MTRuntime::Is_Render_Active()) {
+		int const workers = max(1, MTRuntime::Worker_Count());
 		if (rows == 1) {
-			MTRuntime::Parallel_For(columns, 32768, [&](int begin, int end, int) {
-				Convert_Rows(src, src_pitch, dst, dst_pitch, clip.left + begin, clip.left + end, clip.top, clip.bottom);
+			int const chunks = min(max(1, columns / 32768), workers * 4);
+			MTRuntime::Parallel_For(chunks, 1, [&](int c0, int c1, int) {
+				int const x0 = clip.left + static_cast<int>((int64_t(c0) * columns) / chunks);
+				int const x1 = clip.left + static_cast<int>((int64_t(c1) * columns) / chunks);
+				Convert_Rows(src, src_pitch, dst, dst_pitch, x0, x1, clip.top, clip.bottom);
 			});
 			return;
 		}
-		int grain = max(1, min(32, 32768 / columns));
-		MTRuntime::Parallel_For(rows, grain, [&](int begin, int end, int) {
-			Convert_Rows(src, src_pitch, dst, dst_pitch, clip.left, clip.right, clip.top + begin, clip.top + end);
+		int const grain = max(1, min(32, 32768 / columns));
+		int const chunks = min(max(1, (rows + grain - 1) / grain), workers * 4);
+		MTRuntime::Parallel_For(chunks, 1, [&](int c0, int c1, int) {
+			int const y0 = clip.top + static_cast<int>((int64_t(c0) * rows) / chunks);
+			int const y1 = clip.top + static_cast<int>((int64_t(c1) * rows) / chunks);
+			Convert_Rows(src, src_pitch, dst, dst_pitch, clip.left, clip.right, y0, y1);
 		});
 	} else {
 		Convert_Rows(src, src_pitch, dst, dst_pitch, clip.left, clip.right, clip.top, clip.bottom);
@@ -532,21 +599,44 @@ void Shutdown()
 	Release_Presenter();
 }
 
+void Bind_Primary(void const * rgb565, int pitch)
+{
+	if (Busy || Active == Backend::None || !rgb565 || !Fits_Surface(Width, Height, pitch, 2)) return;
+	if (PrimaryPixels == rgb565 && PrimaryPitch == pitch) return;
+	if (UsingPrimary) {
+		if (FrameReady) Materialize_Packed();
+		else UsingPrimary = false;
+	}
+	PrimaryPixels = rgb565;
+	PrimaryPitch = pitch;
+}
+
+void Unbind_Primary(void const * rgb565)
+{
+	if (!rgb565 || PrimaryPixels != rgb565) return;
+	if (UsingPrimary && FrameReady) Materialize_Packed();
+	PrimaryPixels = nullptr;
+	PrimaryPitch = 0;
+	UsingPrimary = false;
+}
+
 bool Present(void const * rgb565, int pitch, RECT const * dirty)
 {
 	if (!Packed || !rgb565 || Busy || !Fits_Surface(Width, Height, pitch, 2)) return false;
 	Invalidate_Cursor();
 	RECT area{0, 0, Width, Height};
-	if (!FrameReady || !dirty || IntersectRect(&area, &area, dirty)) {
-		auto bytes = static_cast<uint8_t const *>(rgb565);
-		if (area.left == 0 && area.right == Width && pitch == Width * 2) {
-			memcpy(Packed.get() + ptrdiff_t(area.top) * Width, bytes + ptrdiff_t(area.top) * pitch,
-				size_t(area.bottom - area.top) * pitch);
+	bool const full_dirty = !FrameReady || !dirty;
+	if (full_dirty || IntersectRect(&area, &area, dirty)) {
+		bool const is_full = full_dirty ||
+			(area.left == 0 && area.top == 0 && area.right == Width && area.bottom == Height);
+		if (rgb565 == PrimaryPixels && pitch == PrimaryPitch && (UsingPrimary || is_full)) {
+			UsingPrimary = true;
 		} else {
-			for (int y = area.top; y < area.bottom; ++y) {
-				memcpy(Packed.get() + ptrdiff_t(y) * Width + area.left, bytes + ptrdiff_t(y) * pitch + area.left * 2,
-					size_t(area.right - area.left) * 2);
+			if (UsingPrimary) {
+				if (is_full) UsingPrimary = false;
+				else Materialize_Packed();
 			}
+			Copy_To_Packed(rgb565, pitch, area);
 		}
 		Output.UploadPending = true;
 		UnionRect(&SceneDirty, &SceneDirty, &area);

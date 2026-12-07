@@ -24,7 +24,7 @@ public:
 struct DisplayCounts {
 	uint64_t Frames, TextureUploads, SwapChainPresents, CursorPixelsSaved;
 	uint64_t RGB565UploadBytes, BGRAUploadBytes, CursorUploadBytes, CpuScenePixels;
-	uint64_t OccludedPresents;
+	uint64_t OccludedPresents, PackedCopyBytes;
 };
 DisplayCounts Display_Counts();
 
@@ -45,6 +45,8 @@ void Convert_RGB565(void const * src, int src_pitch, void * dst, int dst_pitch,
 bool Initialize(HWND window, int width, int height, bool force_gdi = false);
 bool Resize(int width, int height);
 void Shutdown();
+void Bind_Primary(void const * rgb565, int pitch);
+void Unbind_Primary(void const * rgb565);
 bool Present(void const * rgb565, int pitch, RECT const * dirty = nullptr);
 bool Repaint();
 // These dialogs receive input, but their visuals are composited into the game surface.

@@ -444,6 +444,9 @@ void __fastcall SetToolTip(ShapeButtonClass * button, char const * text)
 }
 
 extern class SHPStruct * Tab_CreditsShape;
+#ifdef RA2_MODERN_BUILD
+extern HouseClass * ObserverHouse;
+#endif
 
 extern class SHPStruct * Tab_CommandBarLeftSpacerShape;
 extern class SHPStruct * Tab_CommandBarButtonBackgroundShape;
@@ -496,11 +499,24 @@ void TabClass::Draw_It(bool complete)
 drawn:
 #ifdef RA2_MODERN_BUILD
 	if (!::Debug_Map) {
+		static Surface * last_credits_surface = nullptr;
+		static int last_credits_value = 0;
+		static bool last_credits_observer = false;
+		bool const is_observer = (PlayerPtr == ObserverHouse);
+		if (complete || IsToRedraw || SidebarClass::IsToRedraw || SidebarClass::IsForceCompleteRedraw ||
+			IsToRedrawCredits || Credits.IsToRedraw || MoneyFlashTimer > 0 ||
+			last_credits_surface != SidebarSurface || last_credits_value != Credits.Current ||
+			last_credits_observer != is_observer) {
+			last_credits_surface = SidebarSurface;
+			last_credits_value = Credits.Current;
+			last_credits_observer = is_observer;
+			Credits.Graphic_Logic(true);
+		}
 #else
 	if (!Unsorted::ArmageddonMode) {
-#endif
 		Draw_Credits_Tab();
 		Credits.Graphic_Logic(true);
+#endif
 		if (redraw) {
 			Rect view = LogicalSurface->Get_Rect();
 			Point2D where(0, 0);
@@ -561,7 +577,11 @@ void TabClass::Draw_Credits_Tab(void)
 {
 	ShapeSet const * shape = reinterpret_cast<ShapeSet const *>(Tab_CreditsShape);
 	Draw_Shape(*SidebarSurface, *SidebarDrawer, shape, 0, Point2D(0, 0), SidebarSurface->Get_Rect());
+#ifdef RA2_MODERN_BUILD
+	IsToRedrawCredits = true;
+#else
 	SidebarClass::IsToBlitSidebar = true;
+#endif
 }
 
 // FUNCTION: GAMEMD 0x006D0EC0

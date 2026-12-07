@@ -60,6 +60,7 @@
 #include <cmath>
 #ifdef RA2_MODERN_BUILD
 
+#include "bitfont.h"
 #include "ownrdraw.h"
 #include "windlg.h"
 #endif
@@ -992,7 +993,9 @@ void SidebarClass::Draw_It(bool complete)
 #endif
 }
 
-#ifndef RA2_MODERN_BUILD
+#ifdef RA2_MODERN_BUILD
+extern class SHPStruct * Tab_CreditsShape;
+#else
 namespace Unsorted { extern bool ScenarioStarted; }
 #endif
 bool SidebarClass::IsToBlitSidebar;
@@ -1003,6 +1006,11 @@ void SidebarClass::Blit_Sidebar(bool complete)
 {
 #ifdef RA2_MODERN_BUILD
 	if (IsSidebarActive && GameActive && ::ScenarioActive) {
+		static bool screen_was_shaking = false;
+		bool const screen_shaking = (ScreenX != 0 || ScreenY != 0);
+		bool const restore_after_shake = screen_shaking || screen_was_shaking;
+		screen_was_shaking = screen_shaking;
+
 		int const left = Options.IsSidebarOnRight ? TacticalRect.Width : 0;
 		auto blit = [left](Rect const &src) {
 			Rect dest = src;
@@ -1011,18 +1019,24 @@ void SidebarClass::Blit_Sidebar(bool complete)
 				SidebarSurface->Get_Rect(), src, false, true);
 		};
 
-		if (complete) {
+		if (complete || IsToBlitSidebar || restore_after_shake) {
 			blit(SidebarSurface->Get_Rect());
-		} else if (LastDrawRect == RECT_NONE) {
+			IsToRedrawCredits = false;
+		} else {
 			if (IsToRedrawCredits) {
-				blit(Rect(0, 0, SidebarRect.Width, 16));
+				int const credits_w = SidebarRect.Width > 0 ? SidebarRect.Width : SidebarSurface->Get_Width();
+				int const shape_h = Tab_CreditsShape ? reinterpret_cast<ShapeSet const *>(Tab_CreditsShape)->Get_Height() : 0;
+				int const font_h = (BitFont::Instance && BitFont::Instance->InternalPTR) ?
+					BitFont::Instance->InternalPTR->FontHeight + 4 : 0;
+				int const credits_h = min(SidebarSurface->Get_Height(), max(max(20, shape_h + 4), font_h));
+				if (credits_w > 0 && credits_h > 0) {
+					blit(Rect(0, 0, credits_w, credits_h));
+				}
 				IsToRedrawCredits = false;
 			}
-			if (IsToBlitSidebar) {
-				blit(Rect(0, SidebarRect.Y, SidebarRect.Width, SidebarRect.Height));
+			if (LastDrawRect != RECT_NONE && LastDrawRect.Is_Valid()) {
+				blit(LastDrawRect);
 			}
-		} else {
-			blit(IsToBlitSidebar ? SidebarSurface->Get_Rect() : LastDrawRect);
 		}
 	}
 	IsToBlitSidebar = false;
