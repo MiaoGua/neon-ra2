@@ -9,6 +9,7 @@
 #include "threat.hh"
 #include <float.h>
 
+class AbstractClass;
 class LogicClass;
 class ObjectClass;
 class TechnoClass;
@@ -19,10 +20,29 @@ namespace MTCombat {
 	void Set_Enabled_For_Test(bool enabled);
 	void Begin_Wave(LogicClass & logic, int first);
 	void End_Wave();
+	void Invalidate_Wave();
+	void Before_Logic_Object(ObjectClass * object);
+	void After_Logic_Object(ObjectClass * object);
+	bool Is_Wave_Clean_For_Test();
+	unsigned long long Validation_Passes_For_Test();
 	unsigned long long Pruned_Buckets_For_Test();
+	unsigned Last_Wave_Worker_Mask_For_Test();
 	constexpr int WaveSize = 128;
 
+	class LogicScope {
+	public:
+		LogicScope();
+		~LogicScope();
+		LogicScope(LogicScope const &) = delete;
+		LogicScope & operator=(LogicScope const &) = delete;
+
+	private:
+		bool Previous;
+	};
+
 	RTTIType Native_Kind(TechnoClass const & object);
+	bool Is_Native_Unit(AbstractClass const & object);
+	bool Is_Native_Cell(AbstractClass const & object);
 	bool Has_Drive_Locomotor(ILocomotion const * locomotor);
 	bool Scan_Ground(TechnoClass const & source, ThreatType method, int mask, int zone, Coord const & coord,
 		bool onlyenemy, bool controlled, ObjectClass const *& bestobject, int & bestval);

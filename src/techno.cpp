@@ -1814,6 +1814,256 @@ bool TechnoClass::CanAutoTargetObject(
 	TechnoClass const * object, int & value,
 	int zone, Coord const & coord) const
 {
+#ifdef RA2_MODERN_BUILD
+	TechnoTypeClass const * const my_type = Techno_Type_Class();
+	bool engineer = Is_Renovator();
+	int which = What_Weapon_Should_I_Use((TechnoClass *)object);
+	WeaponTypeClass const * weapon = Get_Class_Weapon_Data(which)->Weapon;
+
+	if (!(method & 0x18200)
+		&& GetFireErrorWithoutRange((TechnoClass *)object, which) == 5) {
+		return(false);
+	}
+	if (object->EstimatedHealth <= 0 && my_type->VHPScan == 2) return(false);
+	TechnoTypeClass const * tclass = NULL;
+	auto const target_type = [&]() -> TechnoTypeClass const * {
+		return tclass != NULL ? tclass : (tclass = object->Techno_Type_Class());
+	};
+	if (weapon != NULL && weapon->WarheadPtr != NULL
+		&& (float)weapon->WarheadPtr->Modifier[target_type()->Armor]
+			<= 0.02f) return(false);
+	if (my_type->LandTargeting == 2 && object->On_Ground()
+		&& object->Get_Cell_Ptr()->Land_Type() != LAND_WATER) return(false);
+
+	if (object == NULL || object->IsInLimbo || object->Strength == 0) {
+		return(false);
+	}
+	if (object->Cloak == CLOAKED) {
+		if (!Map[object->Center_Coord()].Is_Sensed(House->HeapID)
+			&& House != object->House) return(false);
+	}
+	if (!object->IsInPlayfield) return(false);
+	if (unsigned(object->CurrentMission) >= unsigned(MISSION_COUNT)
+		|| object->Current_Mission_Control().IsNoThreat) return(false);
+	if (object->HeightAGL < -20) return(false);
+
+	RTTIType const target_native = MTCombat::Native_Kind(*object);
+	bool const safe_target_loco = target_native == RTTI_BUILDING
+		|| (target_native == RTTI_UNIT
+			&& MTCombat::Has_Drive_Locomotor(static_cast<UnitClass const *>(object)->Locomotion));
+	bool const native_pair = MTCombat::Native_Kind(*this) != RTTI_NONE && safe_target_loco;
+	Coord objectcoord = object->Center_Coord();
+	if (zone != -1) {
+		auto object_cell = objectcoord.As_Cell();
+		if (Map.Get_Cell_Zone(&object_cell, my_type->MZone, object->IsOnBridge) != zone) return(false);
+	}
+
+	bool controlled_transport = false;
+	HouseClass * controlling_house = NULL;
+	if (Transporter != NULL && Transporter->Techno_Type_Class()->OpenTopped
+		&& Transporter->MindControlledBy != NULL) {
+		controlling_house = Transporter->MindControlledBy->House;
+		controlled_transport = true;
+	}
+
+	if ((RTTI != RTTI_INFANTRY || !((InfantryClass *)this)->IsBerzerk)
+		&& !my_type->AttackFriendlies && !Berzerk
+		&& !controlled_transport) {
+		if (House->Is_Ally(object)) {
+			if (Combat_Damage() < 0 || engineer) {
+				if (object->HealthRatio == Rule->ConditionGreen) return(false);
+				if (object->RTTI == RTTI_AIRCRAFT && RTTI == RTTI_UNIT) {
+					if (object->HeightAGL > 0) return(false);
+					if (Map[native_pair ? objectcoord : object->Center_Coord()].Cell_Building()) {
+						return(false);
+					}
+				} else if (RTTI == RTTI_UNIT && !object->IsStrange()) {
+					return(false);
+				}
+			} else {
+				return(false);
+			}
+		}
+	} else if (controlled_transport && controlling_house != NULL
+		&& controlling_house->Is_Ally(object)) {
+		return(false);
+	}
+
+	if (this == object) return(false);
+	if (Scen->Special.IsHarvesterImmune
+		&& Rule->HarvesterUnit.Is_In_List((UnitTypeClass const *)object->Class_Of())) return(false);
+
+	if (native_pair) {
+		bool const armed_zero_range = range == 0 && Is_Weapon_Equipped();
+		if (range > 0 || (range == 0 && !armed_zero_range)) {
+			Coord const my_center = Center_Coord();
+			int dist;
+			if (object->In_Air()) {
+				double x = objectcoord.X - my_center.X;
+				double y = objectcoord.Y - my_center.Y;
+				dist = (int)fastmath::sqrt(x * x + y * y);
+			} else {
+				Coord separation = my_center - objectcoord;
+				double y = separation.Y;
+				double z = separation.Z;
+				double x = separation.X;
+				dist = (int)fastmath::sqrt(x * x + z * z + y * y);
+			}
+			if (dist > (range > 0 ? range : my_type->ThreatRange)) return(false);
+		} else if (armed_zero_range) {
+			if (!In_Range((TechnoClass *)object, which)) return(false);
+		}
+	} else {
+		int dist;
+		if (object->In_Air()) {
+			double x = object->Center_Coord().X - Center_Coord().X;
+			double y = object->Center_Coord().Y - Center_Coord().Y;
+			dist = (int)fastmath::sqrt(x * x + y * y);
+			if (range > 0 && dist > range) return(false);
+		} else {
+			Coord separation = Center_Coord() - object->Center_Coord();
+			double y = separation.Y;
+			double z = separation.Z;
+			double x = separation.X;
+			dist = (int)fastmath::sqrt(x * x + z * z + y * y);
+			if (range > 0 && dist > range) return(false);
+		}
+
+		if (range == 0) {
+			if (!Is_Weapon_Equipped()) {
+				if (dist > my_type->ThreatRange) return(false);
+			} else {
+				if (!In_Range((TechnoClass *)object, which)) return(false);
+			}
+		}
+	}
+
+	if (House->Is_Player_Control() && !object->IsOwnedByPlayer
+		&& !object->IsDiscoveredByPlayer && Session.Type == GAME_NORMAL
+		&& object->RTTI != RTTI_AIRCRAFT) return(false);
+	if (object->RTTI == RTTI_BUILDING
+		&& ((BuildingClass *)object)->Class->IsInvisibleInGame) return(false);
+
+	RTTIType otype = object->RTTI;
+	if (!((1 << otype) & mask)
+		&& (!(mask & 2) || !object->IsStrange())) return(false);
+
+	if (!native_pair) {
+		tclass = object->Techno_Type_Class();
+	}
+	if (!target_type()->IsLegalTarget) return(false);
+
+	if (Session.Type != GAME_NORMAL
+		&& object->House->Class->IsMultiplayPassive) {
+		if (!Can_Capture_Passive_Target(this, object)) return(false);
+	}
+	if (tclass->IsInsignificant && object->MindControlledBy == NULL
+		&& !object->MindControlledByAUnit
+		&& (object->RTTI != RTTI_BUILDING
+			|| object->House->Class->IsMultiplayPassive)) {
+		if (!Can_Capture_Passive_Target(this, object)) return(false);
+	}
+
+	if (tclass->IsTrain && RTTI == RTTI_INFANTRY
+		&& ((InfantryClass *)this)->Class->IsVehicleThief) return(false);
+
+	if (object->IsDisguisedAs(House) && !my_type->DetectDisguise) {
+		if (object->DisguiseBlinkTimer == 0
+			|| House->Is_Human_Player()
+			|| Random_Pick(0, 99)
+				> Rule->DisabledDisguiseDetectionPercent[House->Difficulty]) {
+			return(false);
+		}
+	}
+
+	if (method & THREAT_CIVILIANS) {
+		object->Owner_HouseClass();
+		return(false);
+	}
+	if ((method & THREAT_CAPTURE)
+		&& (otype != RTTI_BUILDING
+			|| !((BuildingTypeClass const *)tclass)->IsCaptureable)) {
+		return(false);
+	}
+
+	if ((!Is_Foot() || ((FootClass *)this)->Team == NULL)
+		&& House->Is_Human_Player() && !object->IsStrange()
+		&& otype == RTTI_BUILDING) {
+		WeaponDataStruct const * turret = object->GetTurretWeapon();
+		if (turret == NULL || turret->Weapon == NULL || object->Risk() == 0) {
+			if (!engineer) return(false);
+		}
+	}
+
+	if (engineer) {
+		if (object->RTTI != RTTI_BUILDING
+			|| (House->Is_Ally(object->House)
+				&& (object->HealthRatio > Rule->ConditionRed
+					|| !((BuildingClass *)object)->Class->Cost_Of(House)))) {
+			return(false);
+		}
+	}
+
+	if ((method & THREAT_TIBERIUM) && tclass->Capacity == 0) return(false);
+
+	CellClass * cell_this = &Map[Get_Coord()];
+	CellClass * cell_that = &Map[object->Get_Coord()];
+	if (cell_this->IsUnderBridge && cell_that->IsUnderBridge
+		&& IsOnBridge != object->IsOnBridge) return(false);
+
+	value = (int)Target_Threat((TechnoClass *)object, coord);
+	if (my_type->VHPScan == 1) {
+		if (object->EstimatedHealth <= 0) value /= 2;
+		else if (object->EstimatedHealth <= tclass->MaxStrength / 2) {
+			value *= 2;
+		}
+	}
+
+	if (House->IsAllToHunt && House->Enemy != HOUSE_NONE
+		&& object->House != Houses[House->Enemy]) value = 1;
+
+	if ((method & THREAT_POWER) && otype == RTTI_BUILDING) {
+		if (((BuildingTypeClass const *)tclass)->Power > 0) {
+			value += ((BuildingTypeClass const *)tclass)->Power * 1000;
+		} else {
+			value = 0;
+		}
+	}
+	if (method & 0x8000) {
+		if (otype != RTTI_BUILDING
+			|| ((BuildingTypeClass const *)tclass)->MaxNumberOccupants <= 0) {
+			return(false);
+		}
+		value += ((BuildingTypeClass const *)tclass)->MaxNumberOccupants * 1000;
+	}
+	if (method & 0x10000) {
+		if (otype != RTTI_BUILDING
+			|| !((BuildingTypeClass const *)tclass)->NeedsEngineer) return(false);
+		value += 1000;
+	}
+	if ((method & THREAT_FACTORIES) && otype == RTTI_BUILDING
+		&& ((BuildingTypeClass const *)tclass)->ToBuild == RTTI_NONE) value = 0;
+
+	if (method & THREAT_BASE_DEFENSE) {
+		if (object->RTTI == RTTI_BUILDING
+			&& As_Building(object)->Class->CanBeOccupied) {
+			if (As_Building(object)->GetOccupantCount() == 0) return(false);
+		} else {
+			WeaponDataStruct const * turret = object->GetTurretWeapon();
+			if (turret == NULL || turret->Weapon == NULL
+				|| otype != RTTI_BUILDING) return(false);
+		}
+	}
+
+	double areamod = Area_Modify((native_pair ? objectcoord : object->Center_Coord()).As_Cell());
+	if (areamod != 1) value = (int)(areamod * value);
+	if (value) {
+		value = MAX(1, value);
+		return(true);
+	}
+	value = 0;
+	return(false);
+#else
 	bool engineer = Is_Renovator();
 	int which = What_Weapon_Should_I_Use((TechnoClass *)object);
 	WeaponTypeClass const * weapon = Get_Class_Weapon_Data(which)->Weapon;
@@ -2035,6 +2285,7 @@ bool TechnoClass::CanAutoTargetObject(
 	}
 	value = 0;
 	return(false);
+#endif
 }
 
 // FUNCTION: GAMEMD 0x006F9DB0
@@ -2074,6 +2325,393 @@ AudioEvent * __fastcall UpdatePositionalSound(Coord const & coord, AudioControll
 // FUNCTION: GAMEMD 0x006F9E50
 void TechnoClass::AI(void)
 {
+#ifdef RA2_MODERN_BUILD
+	TechnoTypeClass const * tclass = Techno_Type_Class();
+	RTTIType const native_kind = MTCombat::Native_Kind(*this);
+	if (IsMouseHovering) {
+		IsMouseHovering = false;
+	}
+	if (tclass->IsGattling) {
+		UpdatePositionalSound(PositionCoord, &GattlingSoundController);
+	}
+	if (IsIronCurtained() || IronTintStage != 0) {
+		Update_Iron_Curtain_Tint();
+	}
+	if ((RTTI == RTTI_BUILDING && Airstrike != NULL) || AirstrikeTintStage != 0) {
+		Update_Airstrike_Tint();
+	}
+	if (QueuedVoiceIndex != -1) {
+		if (!QueuedVoiceSoundController.GetEvent()) {
+			PlayingVoiceIndex = QueuedVoiceIndex;
+			VocClass::PlayGlobal(PlayingVoiceIndex, 1.0f, 0x2000, &QueuedVoiceSoundController);
+			QueuedVoiceIndex = -1;
+		} else if (PlayingVoiceIndex == QueuedVoiceIndex) {
+			QueuedVoiceIndex = -1;
+		}
+	}
+	if (Berzerk && --BerzerkDurationLeft <= 0) {
+		Berzerk = false;
+		BerzerkDurationLeft = 0;
+		Assign_Target(NULL);
+		if (House->IsHuman) {
+			QueueMission(MISSION_GUARD, false);
+		} else {
+			QueueMission(MISSION_HUNT, false);
+		}
+	}
+	if (EstimatedHealth > Strength) {
+		EstimatedHealth = Strength;
+	}
+	if ((Frame & 4) && EstimatedHealth < Strength) {
+		if (EstimatedHealth + 30 < 0) {
+			EstimatedHealth = -30;
+		}
+		++EstimatedHealth;
+	}
+	if (tclass->IsTurretEquipped) {
+		if (TurretIsRotating) {
+			if (IsTurretRotateSoundPlaying) {
+				TurretRotateSoundController.Stop();
+				VocClass::PlayAt(tclass->TurretRotateSound, PositionCoord,
+								 &TurretRotateSoundController);
+				IsTurretRotateSoundPlaying = false;
+			}
+			if (TurretRotateSoundController.Event != NULL || TurretRotateSoundController.EventType != NULL) {
+				UpdatePositionalSound(PositionCoord, &TurretRotateSoundController);
+			}
+		} else {
+			if (TurretRotateSoundController.Event != NULL || TurretRotateSoundController.EventType != NULL) {
+				TurretRotateSoundController.EndLooping();
+				UpdatePositionalSound(PositionCoord, &TurretRotateSoundController);
+			}
+			IsTurretRotateSoundPlaying = true;
+		}
+	}
+	int const remaining_levels = Veterancy.Remaining_Levels();
+	if (CurrentRanking != remaining_levels) {
+		if (CurrentRanking != -1) {
+			if (remaining_levels == 0) {
+				if (House->Is_Player_Control()) {
+					VocClass::PlayAt(Rule->UpgradeEliteSound, PositionCoord);
+					VoxClass::Play("EVA_UnitPromoted");
+				}
+				FlashCount = Rule->EliteFlashTimer;
+			} else if (remaining_levels == 1 && House->Is_Player_Control()) {
+				VocClass::PlayAt(Rule->UpgradeVeteranSound, PositionCoord);
+				VoxClass::Play("EVA_UnitPromoted");
+			}
+		}
+		CurrentRanking = remaining_levels;
+	}
+	if (DrainingMe && tclass->ResourceDestination && Frame % Rule->DrainMoneyFrameDelay == 0) {
+		MTCombat::Invalidate_Wave();
+		int amount = Rule->DrainMoneyAmount;
+		if (House->Available_Money() < amount) {
+			amount = House->Available_Money();
+		}
+		House->Spend_Money(amount);
+		DrainingMe->House->Refund_Money(amount);
+	}
+	if (DrainTarget && DrainTarget->House->Is_Ally(this)) {
+		MTCombat::Invalidate_Wave();
+		if (DrainAnim) {
+			DrainAnim->Delete_Me();
+			DrainAnim = NULL;
+		}
+		if (DrainTarget) {
+			DrainTarget->DrainingMe = NULL;
+			if (DrainTarget->House) {
+				DrainTarget->House->RecalcPower = true;
+			}
+			DrainTarget = NULL;
+		}
+	}
+
+	if (native_kind != RTTI_NONE && IsActive && !IsSinking && !IsCrashing
+		&& RockingSidewaysPerFrame == 0.0f && RockingForwardsPerFrame == 0.0f
+		&& AngleRotatedSideways == 0.0f && AngleRotatedForwards == 0.0f) {
+		AngleRotatedSideways = 0.0f;
+		AngleRotatedForwards = 0.0f;
+	} else if (Is_Voxel_Loaded()) {
+		if (IsSinking || IsCrashing) {
+			MTCombat::Invalidate_Wave();
+		}
+		Try_To_Cloak();
+		if (!IsActive) {
+			return;
+		}
+	}
+
+	Rect rect;
+	Point2D point;
+	Cell cell = Center_Coord().As_Cell();
+	CellClass & cover = Map[cell];
+	bool all_native_occupiers = native_kind != RTTI_NONE;
+	for (ObjectClass const * occ = cover.OccupierPtr; all_native_occupiers && occ != NULL; occ = occ->Next) {
+		if (occ != this && !MTCombat::Is_Native_Unit(*occ)) {
+			all_native_occupiers = false;
+		}
+	}
+	bool hidden_covered = false;
+	if (tclass->CanBeHidden && (cover.OccupyHeightsCoveringMe != 0 || (GameActive && !all_native_occupiers))) {
+		if (!all_native_occupiers) {
+			MTCombat::Invalidate_Wave();
+		}
+		hidden_covered = cover.Has_Hiding_Cover() && !Is_Target_Aircraft(this);
+	}
+	if (hidden_covered) {
+		Draw_Hidden_Object_Indicator(point, rect);
+	} else if (BehindAnim) {
+		if (RTTI != RTTI_BUILDING) {
+			Techno_Type_Class();
+		}
+		BehindAnim->Delete_Me();
+		BehindAnim = NULL;
+	}
+	bool use_controller = false;
+	HouseClass * controller = NULL;
+	if (Transporter && Transporter->Techno_Type_Class()->OpenTopped && Transporter->MindControlledBy) {
+		controller = Transporter->MindControlledBy->House;
+		use_controller = true;
+	}
+	if (((!use_controller && !House->Is_Human_Player()) || (use_controller && !controller->Is_Human_Player())) &&
+		TarCom &&
+		((!use_controller && House->CanOverpower(TarCom)) ||
+		 (use_controller && controller->CanOverpower(TarCom)))) {
+		bool infantry = RTTI == RTTI_INFANTRY;
+		bool building = TarCom->Fetch_RTTI() == RTTI_BUILDING;
+		bool occupy = infantry && building && ((BuildingClass *)TarCom)->CanBeOccupiedBy((InfantryClass *)this);
+		bool engineer = infantry && ((InfantryClass *)this)->Class->IsEngineer;
+		bool assault = Get_Class_Weapon_Data(1)->Weapon &&
+					   Get_Class_Weapon_Data(1)->Weapon->WarheadPtr->ElectricAssault && building &&
+					   ((BuildingClass *)TarCom)->Class->Overpowerable;
+		if (!engineer && !assault && !occupy && !Berzerk) {
+			Assign_Target(NULL);
+		}
+	}
+	if (TarCom && (Frame & 15) == 0 && CurrentMission != MISSION_CAPTURE && CurrentMission != MISSION_SABOTAGE) {
+		int error = GetFireErrorWithoutRange(TarCom, What_Weapon_Should_I_Use(TarCom));
+		if (error == FIRE_ILLEGAL || error == FIRE_CANT) {
+			Assign_Target(NULL);
+		}
+	}
+
+	if (tclass->TurretRecoil) {
+		TurretRecoil.Update();
+		BarrelRecoil.Update();
+	}
+
+	if (tclass->IsChargeTurret && tclass->HasMultipleTurrets() && !tclass->IsGattling) {
+		int n = 0;
+		if (ChargeTurretDelay > 0) {
+			n = tclass->TurretCount * Arm.Value() / ChargeTurretDelay;
+			if (n >= tclass->TurretCount) {
+				n = tclass->TurretCount - 1;
+			} else if (n < 0) {
+				n = 0;
+			}
+		}
+		CurrentTurretNumber = n;
+	}
+	Door.AI();
+	if (UnusedCooldown) {
+		--UnusedCooldown;
+	}
+	if (TarCom && ShouldLoseTargetNow && Is_Passive_Mission()) {
+		Assign_Target(NULL);
+	}
+	++MissionAccumulateTime;
+	MissionClass::AI();
+	if (TargetingTimer.Value() == 0) {
+		if (MegaMissionIsAttackMove()) {
+			UpdateAttackMove();
+		} else if (Is_Moving_Guarding_Or_Harvesting()) {
+			Acquire_Opportunity_Target();
+		}
+	}
+	if (AttachedBomb && !IsInLimbo && AttachedBomb->Time_To_Explode()) {
+		MTCombat::Invalidate_Wave();
+		AttachedBomb->Detonate();
+	}
+	if (SlaveManager) {
+		MTCombat::Invalidate_Wave();
+		SlaveManager->AI();
+	}
+	if (CaptureManager) {
+		MTCombat::Invalidate_Wave();
+		CaptureManager->HandleOverload();
+	}
+	if (!IsActive) {
+		return;
+	}
+	tclass = Techno_Type_Class();
+
+	if ((native_kind == RTTI_NONE
+		|| (Strength != 0 && Strength != tclass->MaxStrength
+			&& (tclass->IsSelfHealing || Veterancy.Is_Veteran() || Veterancy.Is_Elite())))
+		&& Should_Self_Heal_Now()) {
+		Strength++;
+		if (HealthRatio > Rule->ConditionYellow || HeightAGL < -10) {
+			if (ParticleSystems[ATTACHED_PARTICLE_DAMAGE] != NULL) {
+				ParticleSystems[ATTACHED_PARTICLE_DAMAGE]->Delete_Me();
+			}
+		}
+	}
+
+	if (native_kind == RTTI_NONE) {
+		tclass = Techno_Type_Class();
+	}
+	bool const skip_self_heal = Strength >= tclass->MaxStrength || Strength == 0;
+	if (!skip_self_heal) {
+		if (RTTI == RTTI_UNIT && !tclass->Organic) {
+			if (Frame % Rule->SelfHealUnitFrames == 0 && House->DoUnitsSelfHeal()) {
+				int const step = House->GetUnitSelfHealStep();
+				int const diff = tclass->MaxStrength - Strength;
+				Strength += step < diff ? step : diff;
+				if ((HealthRatio > Rule->ConditionYellow || HeightAGL < -10) &&
+					ParticleSystems[ATTACHED_PARTICLE_DAMAGE]) {
+					ParticleSystems[ATTACHED_PARTICLE_DAMAGE]->Delete_Me();
+				}
+			}
+		} else if ((RTTI == RTTI_INFANTRY || (RTTI == RTTI_UNIT && tclass->Organic)) &&
+				   Frame % Rule->SelfHealInfantryFrames == 0 && House->DoInfantrySelfHeal()) {
+			int const step = House->GetInfSelfHealStep();
+			int const diff = tclass->MaxStrength - Strength;
+			Strength += step < diff ? step : diff;
+		}
+	}
+	if (native_kind == RTTI_NONE || native_kind == RTTI_BUILDING
+		|| Cloak != UNCLOAKED || IsCloakable || Veterancy.Is_Veteran() || Veterancy.Is_Elite()) {
+		CloakType const old_cloak = Cloak;
+		Cloaking_AI();
+		if (Cloak != old_cloak) {
+			MTCombat::Invalidate_Wave();
+		}
+	}
+	if (SpawnManager) {
+		MTCombat::Invalidate_Wave();
+		SpawnManager->AI();
+	}
+
+	auto const cell_cloaked_for_owner = [&]() -> bool {
+		CellClass const & cloak_cptr = Map[Center_Coord().As_Cell()];
+		HousesType const owner_id = House->HeapID;
+		return static_cast<unsigned>(owner_id) < 32u
+			? (cloak_cptr.CloakedBy & (1u << owner_id)) != 0
+			: cloak_cptr.Is_Cloaked(owner_id);
+	};
+	if (Cloak == UNCLOAKED && cell_cloaked_for_owner()) {
+		MTCombat::Invalidate_Wave();
+		Sensed();
+	}
+	if (Cloak == CLOAKED && !cell_cloaked_for_owner()) {
+		MTCombat::Invalidate_Wave();
+		Sensed();
+	}
+
+	if (TarCom != NULL) {
+		if (Session.Type == GAME_NORMAL && !House->Is_Player_Control() && !House->CanOverpower(TarCom) &&
+			Combat_Damage() < 0) {
+			Assign_Target(NULL);
+		}
+		if (TarCom != NULL && Session.Type != GAME_NORMAL && House->IsHuman) {
+			if (Combat_Damage() < 0 && !House->CanOverpower(TarCom)) {
+				Assign_Target(NULL);
+			}
+		}
+		if (TarCom != NULL && TarCom->RTTI == RTTI_AIRCRAFT) {
+			AircraftClass * tarcom = (AircraftClass *)TarCom;
+			if (RTTI == RTTI_UNIT && Combat_Damage() < 0 &&
+				(tarcom->HeightAGL > 0 || Map[tarcom->Get_Coord()].Cell_Building() != NULL)) {
+				Assign_Target(NULL);
+			}
+		}
+		if (RTTI != RTTI_AIRCRAFT && TarCom != NULL && !Is_In_Team()) {
+			FootClass * foot = NULL;
+			if (Is_Foot()) {
+				foot = (FootClass *)this;
+			}
+			if (foot == NULL || foot->NavCom == NULL) {
+				if (!Is_In_Same_Zone_As((ObjectClass *)TarCom) || InOpenToppedTransport) {
+					if (Is_Foot()) {
+						foot->Approach_Target();
+					}
+					if (foot == NULL || foot->NavCom == NULL) {
+						int primary = What_Weapon_Should_I_Use(TarCom);
+						if (!In_Range(TarCom, primary)) {
+							Assign_Target(NULL);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if (RTTI != RTTI_BUILDING) {
+		AnimationBase::Graphic_Logic();
+	}
+
+	unsigned int oldflash = FlashCount;
+	if (oldflash != 0) {
+		bool was_flash_on = ((oldflash / 2) % 2) == 1;
+		if (FlashBase::Process()) {
+			Mark(MARK_CHANGE);
+		}
+		if (oldflash != FlashCount && RTTI == RTTI_BUILDING) {
+			if (was_flash_on != (((FlashCount / 2) % 2) == 1)) {
+				TacticalMap->Register_Dirty_Area(Get_Render_Rect(), false);
+				((BuildingClass *)this)->Update_Anim_Appearance();
+			}
+		}
+	}
+
+	if (tclass->IsDamageSparks && HealthRatio < Rule->ConditionYellow && HeightAGL > -10) {
+		DynamicVectorClass<ParticleSystemTypeClass const *> sparks;
+		for (int i = 0; i < tclass->DamageParticleSystems.Count(); i++) {
+			if (tclass->DamageParticleSystems[i]->BehavesLike == PSYS_BEHAVIOR_SPARK) {
+				sparks.Add(tclass->DamageParticleSystems[i]);
+			}
+		}
+
+		if (ParticleSystems[ATTACHED_PARTICLE_SPARK] == NULL && sparks.Count() > 0) {
+			double probability = HealthRatio < Rule->ConditionRed ? Rule->ConditionRedSparkingProbability
+																  : Rule->ConditionYellowSparkingProbability;
+			if (Random_Double(0.0, 1.0) < probability) {
+				ParticleSystems[ATTACHED_PARTICLE_SPARK] = new ParticleSystemClass(
+					sparks[Random_Pick(0, sparks.Count() - 1)], Coord(tclass->GetParticleSysOffset() + Center_Coord()), NULL, this);
+			}
+		}
+	}
+
+	Update_Radar_Position();
+
+	if ((int)EMPLockRemaining > 0) {
+		EMPLockRemaining--;
+		if (EMPLockRemaining == 0) {
+			MTCombat::Invalidate_Wave();
+			if (RTTI == RTTI_BUILDING) {
+				BuildingClass * building = (BuildingClass *)this;
+				if (building != NULL && !building->Class->IsInvisibleInGame) {
+					building->Power_On();
+					if (building->Class->IsRadar) {
+						building->House->RecalcRadar = true;
+					}
+				}
+			} else if (Is_Foot()) {
+				FootClass * foot = (FootClass *)this;
+				if (foot->Locomotion != NULL) {
+					foot->Locomotion->Power_On();
+				}
+				for (int i = 0; i < Anims.Count(); i++) {
+					AnimClass * anim = Anims[i];
+					if (anim != NULL && anim->OwnerObject == this && anim->Type == Rule->EMPulseSparkles) {
+						anim->RemainingIterations = 0;
+					}
+				}
+			}
+		}
+	}
+#else
 	if (IsMouseHovering) {
 		IsMouseHovering = false;
 	}
@@ -2413,6 +3051,7 @@ void TechnoClass::AI(void)
 			}
 		}
 	}
+#endif
 }
 
 // FUNCTION: GAMEMD 0x006FB010
@@ -3367,6 +4006,51 @@ FireErrorType TechnoClass::Can_Fire(AbstractClass * target, int weaponIndex, boo
 			return FIRE_CANT;
 		}
 	}
+#ifdef RA2_MODERN_BUILD
+	bool const cache_target_air = MTCombat::Is_Native_Cell(*target)
+		|| (MTCombat::Is_Native_Unit(*target)
+			&& MTCombat::Has_Drive_Locomotor(static_cast<UnitClass const *>(target)->Locomotion));
+	bool const target_in_air = target->In_Air();
+	if (target_in_air && !weapon->Bullet->IsAntiAircraft) {
+		return LocomotorTarget != target ? FIRE_ILLEGAL : FIRE_REARM;
+	}
+	if ((target->AbstractFlags & 4) && ((ObjectClass*)target)->In_Which_Layer() != LAYER_GROUND && !weapon->Bullet->IsAntiAircraft) {
+		return FIRE_ILLEGAL;
+	}
+	if (techno) {
+		CellClass* below = techno->Get_Cell_Ptr();
+		bool onWater;
+		if (cache_target_air) {
+			LandType const land = below->Land_Type();
+			onWater = land == LAND_WATER || land == LAND_BEACH;
+			if (target_in_air) {
+				onWater = false;
+			}
+		} else {
+			onWater = below->Land_Type() == LAND_WATER || techno->Get_Cell_Ptr()->Land_Type() == LAND_BEACH;
+			if (techno->In_Air()) {
+				onWater = false;
+			}
+		}
+		if (techno->IsOnBridge) {
+			onWater = false;
+		} else if (onWater && SelectNavalTargeting(target) == -1) {
+			return FIRE_ILLEGAL;
+		}
+		if (cache_target_air) {
+			if (!onWater && Techno_Type_Class()->LandTargeting == 1 && ((ObjectClass*)target)->On_Ground()) {
+				return FIRE_ILLEGAL;
+			}
+		} else if (((ObjectClass*)target)->On_Ground() && !onWater) {
+			if (Techno_Type_Class()->LandTargeting == 1) {
+				return FIRE_ILLEGAL;
+			}
+		}
+	} else {
+		if (!(cache_target_air ? target_in_air : target->In_Air()) && !weapon->Bullet->IsAntiGround) {
+			return FIRE_ILLEGAL;
+		}
+#else
 	if (target->In_Air() && !weapon->Bullet->IsAntiAircraft) {
 		return LocomotorTarget != target ? FIRE_ILLEGAL : FIRE_REARM;
 	}
@@ -3393,6 +4077,7 @@ FireErrorType TechnoClass::Can_Fire(AbstractClass * target, int weaponIndex, boo
 		if (!target->In_Air() && !weapon->Bullet->IsAntiGround) {
 			return FIRE_ILLEGAL;
 		}
+#endif
 		if (target->Fetch_RTTI() == RTTI_CELL
 			&& ((CellClass*)(target->Fetch_RTTI() == RTTI_CELL ? target : 0))->Land_Type() != LAND_WATER
 			&& ((CellClass*)(target->Fetch_RTTI() == RTTI_CELL ? target : 0))->Land_Type() != LAND_BEACH) {
@@ -8482,6 +9167,14 @@ void TechnoClass::Rock_From_Impact(Coord const & coord, float force, bool flag)
 // FUNCTION: GAMEMD 0x0070B570
 void TechnoClass::Try_To_Cloak(void)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!IsSinking && !IsCrashing && RockingSidewaysPerFrame == 0.0f && RockingForwardsPerFrame == 0.0f
+		&& AngleRotatedSideways == 0.0f && AngleRotatedForwards == 0.0f) {
+		AngleRotatedSideways = 0.0f;
+		AngleRotatedForwards = 0.0f;
+		return;
+	}
+#endif
 	bool positive = AngleRotatedSideways > 2e-05;
 	bool negative = AngleRotatedSideways < -2e-05;
 
@@ -9071,9 +9764,51 @@ int TechnoClass::Apparent_Brightness(int brightness) const
 	return(brightness);
 }
 
+#ifdef RA2_MODERN_BUILD
+namespace {
+
+bool Fast_Techno_Radar_Visible(TechnoClass const & tech, bool native_unit, DetectedType & detected)
+{
+	TechnoTypeClass const * const ttype = native_unit
+		? static_cast<UnitClass const &>(tech).Class
+		: tech.Techno_Type_Class();
+	if (ttype->IsInvisible || tech.IsSinking || !tech.IsActive || tech.IsInLimbo) {
+		return false;
+	}
+	if (tech.House->Is_Player_Control()) {
+		return tech.IsDiscoveredByPlayer ? true : false;
+	}
+	Coord const center = native_unit ? tech.PositionCoord : tech.Center_Coord();
+	if (!Map.In_Local_Radar(Cell(center), true)) {
+		return false;
+	}
+	int const height = tech.HeightAGL;
+	bool const ability_radar_invisible = (tech.Veterancy.Is_Veteran() || tech.Veterancy.Is_Elite())
+		&& tech.Has_Ability(ABILITY_RADAR_INVISIBLE);
+	bool const is_shrouded = Map.Is_Shrouded(tech.Get_Coord()) && MainWindow != NULL;
+	if (tech.Cloak != CLOAKED && height >= -20 && !ability_radar_invisible && !is_shrouded) {
+		return true;
+	}
+	bool const sensed = native_unit
+		? (PlayerPtr != NULL && Map[center].Is_Sensed(PlayerPtr->HeapID))
+		: tech.Is_Sensed_By_Player();
+	if (!sensed) {
+		return false;
+	}
+	if (PlayerPtr != NULL && !PlayerPtr->Is_Ally(tech.House) && !ability_radar_invisible && !is_shrouded) {
+		detected = (height < -20) ? DETECTED_SUBTERRANEAN : DETECTED_CLOAKED;
+	}
+	return true;
+}
+
+} // namespace
+#endif
 // FUNCTION: GAMEMD 0x0070D1D0
 bool TechnoClass::Is_Radar_Visible(DetectedType & detected) const
 {
+#ifdef RA2_MODERN_BUILD
+	return Fast_Techno_Radar_Visible(*this, MTCombat::Is_Native_Unit(*this), detected);
+#else
 	TechnoTypeClass const * ttype = Techno_Type_Class();
 	if (ttype->IsInvisible || IsSinking || !IsActive || IsInLimbo) {
 		return(false);
@@ -9104,6 +9839,7 @@ bool TechnoClass::Is_Radar_Visible(DetectedType & detected) const
 		detected = (height < -20) ? DETECTED_SUBTERRANEAN : DETECTED_CLOAKED;
 	}
 	return(true);
+#endif
 }
 
 // FUNCTION: GAMEMD 0x0070D420
@@ -9129,6 +9865,9 @@ bool TechnoClass::Is_Sensed_By_House(HouseClass const * house) const
 // FUNCTION: GAMEMD 0x0070D4A0
 void AbstractClass::BecomeUntargetable(void)
 {
+#ifdef RA2_MODERN_BUILD
+	MTCombat::Invalidate_Wave();
+#endif
 	TechnoClass * self = this == NULL ? NULL : ((AbstractFlags & 1) ? (TechnoClass *)this : NULL);
 	for (int i = Technos.Count() - 1; i >= 0; i--) {
 		TechnoClass * techno = Technos[i];
@@ -9195,6 +9934,9 @@ extern BulletClass * __fastcall Create_Bullet(BulletTypeClass const * type, Abst
 // FUNCTION: GAMEMD 0x0070D690
 int TechnoClass::FireDeathWeapon(int additional_damage)
 {
+#ifdef RA2_MODERN_BUILD
+	MTCombat::Invalidate_Wave();
+#endif
 	WeaponTypeClass const * weapon;
 	TechnoTypeClass const * type;
 	int damage;
@@ -9299,6 +10041,63 @@ void TechnoClass::GotHijacked(void)
 // FUNCTION: GAMEMD 0x0070D990
 void TechnoClass::Update_Radar_Position(bool force_update)
 {
+#ifdef RA2_MODERN_BUILD
+	bool const native_unit = MTCombat::Is_Native_Unit(*this);
+	Coord const center = native_unit ? PositionCoord : Center_Coord();
+	if (!IsDiscoveredByPlayer && Session.Type == GAME_NORMAL) {
+		IsDiscoveredByPlayer = !Map.Is_Shrouded(center);
+	}
+
+	Point2D point;
+	if (!native_unit && Fetch_RTTI() == RTTI_BUILDING && !force_update) {
+		point = RadarPos;
+	} else {
+		point = Map.Coord_To_Radar_Pixel(PositionCoord, false);
+	}
+
+	DetectedType detected = DETECTED_NONE;
+	bool visible = native_unit
+		? Fast_Techno_Radar_Visible(*this, true, detected)
+		: Is_Radar_Visible(detected);
+	Rect radar_rect = Map.RadarSurface->Get_Rect();
+
+	if (detected != DETECTED_NONE && visible) {
+		if (!Is_Foot() || ((FootClass *)this)->CurrentTube < 0) {
+			RadarEventClass::Create(RADAREVENT_ENEMY_SENSED, (native_unit ? PositionCoord : Get_Coord()).As_Cell());
+		}
+	}
+
+	if (!radar_rect.Is_Point_Within(point)) {
+		if (visible) {
+			visible = Map.In_Local_Radar(Get_Target_Cell_Ptr());
+			if (visible) {
+				point = Map.Coord_To_Radar_Pixel(PositionCoord, true);
+			}
+		}
+	}
+
+	if (IsInLimbo && visible) {
+		visible = false;
+	}
+
+	if (IsRadarTracked) {
+		if (point != RadarPos || !visible) {
+			Radar_Untrack();
+		}
+	}
+
+	RadarPos = point;
+
+	if (!IsRadarTracked && visible) {
+		Radar_Track();
+	}
+
+	if (House == PlayerPtr && RadarFlashTimer > 0) {
+		if (((int)RadarFlashTimer) % Rule->FlashFrameTime == 0) {
+			Plot_On_Radar();
+		}
+	}
+#else
 	if (!IsDiscoveredByPlayer && Session.Type == GAME_NORMAL) {
 		IsDiscoveredByPlayer = !Map.Is_Shrouded(Center_Coord());
 	}
@@ -9354,6 +10153,7 @@ void TechnoClass::Update_Radar_Position(bool force_update)
 			Plot_On_Radar();
 		}
 	}
+#endif
 }
 
 // FUNCTION: GAMEMD 0x0070DC50

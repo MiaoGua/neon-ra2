@@ -236,16 +236,19 @@ void LogicClass::AI(void)
 
 #ifdef RA2_MODERN_BUILD
 	MTPathfinder::Precompute_Tick_Paths(*this);
+	MTCombat::LogicScope combat_logic_scope;
 #endif
 	for (index = 0; index < Count(); index++) {
 #ifdef RA2_MODERN_BUILD
 		if (index % MTCombat::WaveSize == 0) MTCombat::Begin_Wave(*this, index);
-		ObjectClass * obj = (*this)[index];
+		ObjectClass * const obj = (*this)[index];
+		MTCombat::Before_Logic_Object(obj);
 		if (obj->Is_Techno() || Terrains.Count() == 0) {
 			obj->AI();
 		} else {
 			MTWorldOpt::Run_Object_AI(obj);
 		}
+		MTCombat::After_Logic_Object(obj);
 #else
 		(*this)[index]->AI();
 #endif

@@ -328,6 +328,9 @@ void UnitClass::Tunnel_AI(void)
 	}
 }
 
+#ifdef RA2_MODERN_BUILD
+#include "mt_combat.h"
+#endif
 // FUNCTION: GAMEMD 0x007360C0
 void UnitClass::AI(void)
 {
@@ -346,6 +349,7 @@ void UnitClass::AI(void)
 
 	if (DrainTarget != NULL) {
 #ifdef RA2_MODERN_BUILD
+		MTCombat::Invalidate_Wave();
 		if (::Frame % 16 == 2) {
 #else
 		if (Unsorted::CurrentFrame % 16 == 2) {
@@ -356,13 +360,49 @@ void UnitClass::AI(void)
 		}
 	}
 	if (DrainAnim != NULL && DrainTarget == NULL) {
+#ifdef RA2_MODERN_BUILD
+		MTCombat::Invalidate_Wave();
+#endif
 		Stop_Power_Drain();
 	}
 
 	if (TemporalTargetingMe != NULL) {
+#ifdef RA2_MODERN_BUILD
+		MTCombat::Invalidate_Wave();
+#endif
 		TemporalTargetingMe->AI();
 	}
 
+#ifdef RA2_MODERN_BUILD
+	bool const native_unit = MTCombat::Is_Native_Unit(*this);
+	if (!native_unit || BeingWarpedOut || WarpingOut) {
+		if (IsBeingWarpedOut() || IsWarpingIn()) {
+			MTCombat::Invalidate_Wave();
+			if (::Frame % 24 == 0 && Rule->ChronoSparkle1 != NULL) {
+				new AnimClass(Rule->ChronoSparkle1, PositionCoord + Coord(0x78, 0x78, 0), 0, 1, ShapeFlags_Type(0x600), 0, false);
+			}
+		}
+
+		if (IsWarpingIn() || (IsBeingWarpedOut() && IsImmobilized)) {
+			MTCombat::Invalidate_Wave();
+			Locomotion->Process();
+			if (!IsActive) {
+				return;
+			}
+		}
+
+		if ((IsWarpingIn() && TemporalTargetingMe != NULL) || IsBeingWarpedOut()) {
+			MTCombat::Invalidate_Wave();
+			if (TarCom != NULL) {
+				Assign_Target(NULL);
+			}
+			if (NavCom != NULL) {
+				Assign_Destination(NULL, true);
+			}
+			return;
+		}
+	}
+#else
 	if (IsBeingWarpedOut() || IsWarpingIn()) {
 #ifdef RA2_MODERN_BUILD
 		if (::Frame % 24 == 0 && Rule->ChronoSparkle1 != NULL) {
@@ -389,8 +429,12 @@ void UnitClass::AI(void)
 		}
 		return;
 	}
+#endif
 
 	if (DeathCounter != -1) {
+#ifdef RA2_MODERN_BUILD
+		MTCombat::Invalidate_Wave();
+#endif
 		if (DeathCounter++ >= Class->MaxDeathCounter) {
 			Explode();
 			Mark(MARK_UP);
@@ -400,6 +444,9 @@ void UnitClass::AI(void)
 	}
 
 	if (CurrentTube >= TUBE_FIRST) {
+#ifdef RA2_MODERN_BUILD
+		MTCombat::Invalidate_Wave();
+#endif
 		Tunnel_AI();
 		Update_Radar_Position();
 		return;
@@ -420,16 +467,39 @@ void UnitClass::AI(void)
 		}
 	}
 
+#ifdef RA2_MODERN_BUILD
+	auto const can_skip_empty_mission_queue = [&]() -> bool {
+		if (!native_unit || MissionQueue != MISSION_NONE || !MTCombat::Has_Drive_Locomotor(Locomotion)) return false;
+		if (RadioLinks.Length() > 0 && HasAnyLink()) return false;
+		Cell const pc = PositionCoord.As_Cell();
+		if (unsigned(pc.X) >= MAP_CELL_W || unsigned(pc.Y) >= MAP_CELL_H) return false;
+		int const idx = pc.Y * MAP_CELL_W + pc.X;
+		if (idx >= Map.Array.Length()) return false;
+		CellClass const * const c = Map.Array[idx];
+		if (c == NULL || c->CellID != pc) return false;
+		return c->OccupierPtr == NULL || (c->OccupierPtr == this && Next == NULL);
+	};
+	if (!can_skip_empty_mission_queue() && Ready_To_Next_Mission()) {
+		Commence();
+	}
+#else
 	if (Ready_To_Next_Mission()) {
 		Commence();
 	}
+#endif
 	BASECLASS::AI();
 
 	if (Class->CanDisguise && !Class->PermaDisguise) {
+#ifdef RA2_MODERN_BUILD
+		MTCombat::Invalidate_Wave();
+#endif
 		UpdateDisguise();
 	}
 
 	if (IsSinking) {
+#ifdef RA2_MODERN_BUILD
+		MTCombat::Invalidate_Wave();
+#endif
 		Coord coord = PositionCoord;
 		Set_Coord(coord - Coord(0, 0, 5));
 		if (Get_Height_AGL() < -400) {
@@ -465,6 +535,9 @@ void UnitClass::AI(void)
 	}
 
 	if (Class->SmallVisceroid || Class->LargeVisceroid) {
+#ifdef RA2_MODERN_BUILD
+		MTCombat::Invalidate_Wave();
+#endif
 		Visceroid_AI();
 	}
 
@@ -476,9 +549,15 @@ void UnitClass::AI(void)
 		}
 	}
 
+#ifdef RA2_MODERN_BUILD
+	if (!can_skip_empty_mission_queue() && Ready_To_Next_Mission()) {
+		Commence();
+	}
+#else
 	if (Ready_To_Next_Mission()) {
 		Commence();
 	}
+#endif
 
 	if (Cloak == CLOAKED && Flagged != HOUSE_NONE) {
 		Do_Shimmer();
@@ -526,6 +605,78 @@ void UnitClass::AI(void)
 // FUNCTION: GAMEMD 0x00736990
 void UnitClass::Rotation_AI(void)
 {
+#ifdef RA2_MODERN_BUILD
+	bool const native_single_turret = !Class->HasMultipleTurrets() && MTCombat::Is_Native_Unit(*this);
+	auto const fast_turret_weapon = [&]() -> WeaponDataStruct const * {
+		if (!native_single_turret) return GetTurretWeapon();
+		if (Veterancy.Is_Elite() && Class->EliteWeapons[0].Weapon != NULL) {
+			return (WeaponDataStruct const *)&Class->EliteWeapons[0];
+		}
+		return (WeaponDataStruct const *)&Class->Weapons[0];
+	};
+	if (TarCom != NULL && !IsRotating) {
+		DirType dir = GetTargetDirection(TarCom);
+
+		if (Class->IsTurretEquipped) {
+			WeaponDataStruct const * weapon = fast_turret_weapon();
+			if (weapon != NULL && weapon->Weapon != NULL && !weapon->Weapon->OmniFire) {
+				if (((YRWeaponDataStruct const *)weapon)->TurretLocked) {
+					SecondaryFacing.Set_Desired(PrimaryFacing.Current());
+				} else {
+					SecondaryFacing.Set_Desired(dir);
+				}
+			}
+		} else {
+			if (Class->Speed == SPEED_TRACK && NavCom == NULL && !Locomotion->Is_Moving() && PrimaryFacing.Current() == dir) {
+				PrimaryFacing.Set_Desired(dir);
+			}
+		}
+	}
+
+	bool rotating_known = false;
+	bool rotating_value = false;
+	if (Class->TurretSpins) {
+		SecondaryFacing.Set_Desired((Dir256)(SecondaryFacing.Current().As_Dir256() + DIR_STEP_32));
+	} else {
+		IsRotating = false;
+		if (Class->IsTurretEquipped) {
+			if (SecondaryFacing.Is_Rotating()) {
+				IsRotating = true;
+				rotating_known = true;
+				rotating_value = true;
+			} else if (TarCom == NULL) {
+				bool ready = true;
+				if (Frame - LastFireBulletFrame < Rule->GuardAreaTargetingDelay + 5) {
+					ready = false;
+				}
+				if (BunkerLinkedItem != NULL) {
+					ready = false;
+				}
+				if (!(Class->IsSimpleDeployer && Deployed) && ready) {
+					WeaponDataStruct const * weapon = fast_turret_weapon();
+					bool locked = weapon != NULL && weapon->Weapon != NULL && ((YRWeaponDataStruct const *)weapon)->TurretLocked;
+					if (NavCom != NULL && !locked) {
+						if (!IsAttackedByLocomotor) {
+							SecondaryFacing.Set_Desired(GetTargetDirection(NavCom));
+						}
+					} else {
+						SecondaryFacing.Set_Desired(PrimaryFacing.Current());
+					}
+				} else {
+					rotating_known = true;
+					rotating_value = false;
+				}
+			} else {
+				rotating_known = true;
+				rotating_value = false;
+			}
+		}
+	}
+
+	if (Class->IsTurretEquipped) {
+		TurretIsRotating = rotating_known ? rotating_value : SecondaryFacing.Is_Rotating();
+	}
+#else
 	if (TarCom != NULL && !IsRotating) {
 		DirType dir = GetTargetDirection(TarCom);
 
@@ -580,12 +731,16 @@ void UnitClass::Rotation_AI(void)
 	if (Class->IsTurretEquipped) {
 		TurretIsRotating = SecondaryFacing.Is_Rotating();
 	}
+#endif
 }
 
 // FUNCTION: GAMEMD 0x00736C10
 bool UnitClass::Edge_Of_World_AI(void)
 {
 	if (Get_Mission() == MISSION_GUARD && !Map.In_Radar(Get_Coord()) && IsInPlayfield) {
+#ifdef RA2_MODERN_BUILD
+		MTCombat::Invalidate_Wave();
+#endif
 		if (Team != NULL) {
 			Team->IsLeaveMap = true;
 		}
@@ -599,12 +754,25 @@ bool UnitClass::Edge_Of_World_AI(void)
 // FUNCTION: GAMEMD 0x00736CA0
 void UnitClass::Reload(void)
 {
+#ifdef RA2_MODERN_BUILD
+	bool const native_unit = MTCombat::Is_Native_Unit(*this);
+	bool const native_drive = native_unit && MTCombat::Has_Drive_Locomotor(Locomotion);
+	if (!Class->MobileFire && (!native_drive || ReloadTimer > 0) && Locomotion->Is_Moving()) {
+		if (ReloadTimer > 0) {
+			ReloadTimer = ReloadTimer + 1;
+		}
+	}
+	if (!native_unit || (Class->MaxAmmo != -1 && Ammo < Class->MaxAmmo)) {
+		TechnoClass::Reload();
+	}
+#else
 	if (!Class->MobileFire && Locomotion->Is_Moving()) {
 		if (ReloadTimer > 0) {
 			ReloadTimer = ReloadTimer + 1;
 		}
 	}
 	TechnoClass::Reload();
+#endif
 }
 
 // FUNCTION: GAMEMD 0x00736D50
@@ -637,6 +805,186 @@ bool UnitClass::Deploy_To_Fire(void) const
 // FUNCTION: GAMEMD 0x00736DF0
 void UnitClass::Firing_AI(void)
 {
+#ifdef RA2_MODERN_BUILD
+	bool const native_self = MTCombat::Is_Native_Unit(*this);
+	WeaponTypeClass const * const w0 = TarCom == NULL ? NULL : (native_self
+		? (Veterancy.Is_Elite() && Class->EliteWeapons[0].Weapon != NULL
+			? Class->EliteWeapons[0].Weapon
+			: Class->Weapons[0].Weapon)
+		: Get_Class_Weapon_Data(0)->Weapon);
+	if (TarCom != NULL && w0 != NULL) {
+		if (native_self && !IsFiring && !Class->IsGattling && !Class->DeployToFire && !Class->DeployFire
+			&& Class->DeploysInto == NULL && !Class->HasMultipleTurrets()
+			&& Class->Weapons[1].Weapon == NULL && Class->EliteWeapons[1].Weapon == NULL
+			&& DeathCounter < 0 && DirectRockerLinkedUnit == NULL
+			&& SpawnManager == NULL && Cloak == UNCLOAKED && Arm.Value() == 0 && FiringSyncDelay == -1
+			&& !BeingWarpedOut && !WarpingOut && LocomotorTarget == NULL && TemporalImUsing == NULL
+			&& Transporter == NULL && !InOpenToppedTransport && BunkerLinkedItem == NULL && !IsOnBridge
+			&& w0->Bullet != NULL && w0->Range > 0 && w0->Range <= 262144
+			&& Class->AirRangeBonus <= 262144
+			&& (long long)w0->Attack + w0->AmbientDamage >= 0
+			&& !w0->CellRangefinding && !w0->Spawner && !w0->IsMagBeam && !w0->UseFireParticles
+			&& !w0->IsRailgun && !w0->UseSparkParticles && !w0->IsSonic
+			&& MTCombat::Has_Drive_Locomotor(Locomotion) && MTCombat::Is_Native_Unit(*TarCom)) {
+			UnitClass const * const target_unit = static_cast<UnitClass const *>(TarCom);
+			if (!target_unit->IsOnBridge && target_unit->Cloak == UNCLOAKED && !target_unit->Disguised
+				&& MTCombat::Has_Drive_Locomotor(target_unit->Locomotion)) {
+				Cell const src_cell_id = PositionCoord.As_Cell();
+				Cell const tgt_cell_id = target_unit->PositionCoord.As_Cell();
+				if (unsigned(src_cell_id.X) < MAP_CELL_W && unsigned(src_cell_id.Y) < MAP_CELL_H
+					&& unsigned(tgt_cell_id.X) < MAP_CELL_W && unsigned(tgt_cell_id.Y) < MAP_CELL_H) {
+					int const src_idx = src_cell_id.Y * MAP_CELL_W + src_cell_id.X;
+					int const tgt_idx = tgt_cell_id.Y * MAP_CELL_W + tgt_cell_id.X;
+					int const map_len = Map.Array.Length();
+					if (src_idx < map_len && tgt_idx < map_len) {
+						CellClass const * const src_cell = Map.Array[src_idx];
+						CellClass const * const tgt_cell = Map.Array[tgt_idx];
+						if (src_cell != NULL && tgt_cell != NULL
+							&& src_cell->CellID == src_cell_id && tgt_cell->CellID == tgt_cell_id
+							&& (!w0->Bullet->SubjectToElevation
+								|| (Rule->ElevationIncrement > 0
+									&& Rule->ElevationIncrementBonus >= 0.0
+									&& Rule->ElevationBonusCap >= 0.0
+									&& Rule->ElevationBonusCap <= 256.0))) {
+							long long max_r = static_cast<long long>(w0->Range)
+								+ (Class->AirRangeBonus > 0 ? static_cast<long long>(Class->AirRangeBonus) : 0LL);
+							if (w0->Bullet->SubjectToElevation) {
+								long long const dh = src_cell->Height > tgt_cell->Height
+									? (static_cast<long long>(src_cell->Height) - static_cast<long long>(tgt_cell->Height) + 4LL)
+									: 4LL;
+								max_r += ((static_cast<long long>(Rule->ElevationBonusCap) + 1LL) << 8)
+									+ dh * LEVEL_LEPTON_H;
+							}
+							max_r += (max_r >> 11) + 4LL;
+							long long const dx = static_cast<long long>(PositionCoord.X)
+								- static_cast<long long>(target_unit->PositionCoord.X);
+							long long const dy = static_cast<long long>(PositionCoord.Y)
+								- static_cast<long long>(target_unit->PositionCoord.Y);
+							if ((dx < 0 ? -dx : dx) > max_r || (dy < 0 ? -dy : dy) > max_r) {
+								return;
+							}
+						}
+					}
+				}
+			}
+		}
+
+		int primary = (native_self && !Class->HasMultipleTurrets() && !Class->DeployFire
+			&& Class->Weapons[1].Weapon == NULL && Class->EliteWeapons[1].Weapon == NULL)
+			? 0 : What_Weapon_Should_I_Use(TarCom);
+		FireErrorType ok = Can_Fire(TarCom, primary, true);
+
+		if ((ok == FIRE_OK || ok == FIRE_FACING) && Deploy_To_Fire()) {
+			QueueMission(MISSION_UNLOAD, false);
+			return;
+		}
+
+		switch (ok) {
+			case FIRE_ILLEGAL:
+				if (Combat_Damage(primary) < 0) {
+					AbstractClass * obj = TarCom;
+					if (obj != NULL && (obj->AbstractFlags & 2) && obj->Fetch_RTTI() == RTTI_UNIT) {
+						if (((ObjectClass *)obj)->HealthRatio >= Rule->ConditionGreen) {
+							Assign_Target(NULL);
+						}
+					} else {
+						Assign_Target(NULL);
+					}
+				}
+				break;
+
+			case FIRE_OK:
+				MTCombat::Invalidate_Wave();
+				if (!Class->IsFireAnim) {
+					IsFiring = false;
+				}
+
+				if (Class->LargeVisceroid || Class->SmallVisceroid) {
+					Set_Stage(Visceroid_Fire_List[GetTargetDirection(TarCom).As_Dir8()]);
+					Set_Rate(5);
+				}
+
+				Fire_At(TarCom, primary);
+				break;
+
+			case FIRE_FACING:
+				if (!Class->HasTurret && Class->IsTurretEquipped) {
+					SecondaryFacing.Set_Desired(GetTargetDirection(TarCom));
+				} else {
+					if (NavCom == NULL && !Locomotion->Is_Moving()) {
+						PrimaryFacing.Set_Desired(GetTargetDirection(TarCom));
+						SecondaryFacing.Set_Desired(PrimaryFacing.Desired());
+					}
+				}
+				break;
+
+			case FIRE_CLOAKED:
+				MTCombat::Invalidate_Wave();
+				IsFiring = false;
+				if (TechnoClass::In_Range(TarCom, primary)) {
+					Do_Uncloak(false);
+				}
+				break;
+
+			case FIRE_RANGE:
+			case FIRE_MUST_DEPLOY:
+				IsFiring = false;
+				break;
+
+			case FIRE_CANT:
+				if (SpawnManager != NULL) {
+					MTCombat::Invalidate_Wave();
+					SpawnManager->ResetTarget();
+				}
+				break;
+		}
+
+		if (native_self) {
+			if (Class->IsGattling) {
+				if (ok == FIRE_OK || ok == FIRE_REARM || ok == FIRE_FACING || ok == FIRE_ROTATING) {
+					GattlingRateUp(1);
+				} else {
+					GattlingRateDown(1);
+				}
+				if (Get_Gattling_Value() > 0) {
+					TurretAnimFrame++;
+				}
+			} else if (ok == FIRE_OK || ok == FIRE_REARM) {
+				TurretAnimFrame++;
+			}
+		} else {
+			if (Class->IsGattling && (ok == FIRE_OK || ok == FIRE_REARM || ok == FIRE_FACING || ok == FIRE_ROTATING)) {
+				GattlingRateUp(1);
+			} else if (Techno_Type_Class()->IsGattling) {
+				GattlingRateDown(1);
+			}
+			if (Techno_Type_Class()->IsGattling) {
+				if (Get_Gattling_Value() > 0) {
+					TurretAnimFrame++;
+				}
+			} else if (ok == FIRE_OK || ok == FIRE_REARM) {
+				TurretAnimFrame++;
+			}
+		}
+		return;
+	}
+
+	if (native_self) {
+		if (Class->IsGattling) {
+			GattlingRateDown(1);
+			if (Get_Gattling_Value() > 0) {
+				TurretAnimFrame++;
+			}
+		}
+	} else {
+		if (Techno_Type_Class()->IsGattling) {
+			GattlingRateDown(1);
+		}
+		if (Techno_Type_Class()->IsGattling && Get_Gattling_Value() > 0) {
+			TurretAnimFrame++;
+		}
+	}
+#else
 	if (TarCom != NULL && Get_Class_Weapon_Data(0)->Weapon != NULL) {
 		int primary = What_Weapon_Should_I_Use(TarCom);
 		FireErrorType ok = Can_Fire(TarCom, primary, true);
@@ -725,6 +1073,7 @@ void UnitClass::Firing_AI(void)
 	if (Techno_Type_Class()->IsGattling && Get_Gattling_Value() > 0) {
 		TurretAnimFrame++;
 	}
+#endif
 }
 
 // FUNCTION: GAMEMD 0x00737180
