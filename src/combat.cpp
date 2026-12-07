@@ -121,13 +121,38 @@ int __fastcall Explosion_Damage(
 {
 	int distance;
 	ObjectClass *object;
+#ifndef RA2_MODERN_BUILD
 	DynamicVectorClass<DamageGroup *> groups;
+#endif
 	int i;
 
 	if (!strength || Scen->Special.IsInert || warhead == 0) {
 		return 1;
 	}
 
+#ifdef RA2_MODERN_BUILD
+	DamageGroup stack_groups[32];
+	DamageGroup * groups_buf = stack_groups;
+	int group_count = 0;
+	int group_cap = 32;
+	auto append_group = [&](ObjectClass * target_obj, int target_dist) {
+		if (group_count >= group_cap) {
+			int const next_cap = group_cap * 2;
+			DamageGroup * grown = new DamageGroup[next_cap];
+			for (int idx = 0; idx < group_count; idx++) {
+				grown[idx] = groups_buf[idx];
+			}
+			if (groups_buf != stack_groups) {
+				delete[] groups_buf;
+			}
+			groups_buf = grown;
+			group_cap = next_cap;
+		}
+		groups_buf[group_count].Target = target_obj;
+		groups_buf[group_count].Distance = target_dist;
+		group_count++;
+	};
+#endif
 	int range = (int)(warhead->SpreadFactor * 256.0f);
 	bool crush = false;
 
@@ -168,11 +193,15 @@ int __fastcall Explosion_Damage(
 						blocked = true;
 					}
 
+#ifdef RA2_MODERN_BUILD
+					append_group(techno, distance);
+#else
 					DamageGroup *group = new DamageGroup;
 					group->Target = techno;
 					group->Distance =
 						coord.Distance_To(techno->PositionCoord);
 					groups.Add(group);
+#endif
 				}
 			}
 		}
@@ -235,6 +264,38 @@ int __fastcall Explosion_Damage(
 					}
 				}
 
+#ifdef RA2_MODERN_BUILD
+				int group_distance;
+				if (object->Fetch_RTTI() == RTTI_BUILDING) {
+					if (m == 0) {
+						if (coord.Z - cptr->Center_Coord().Z >
+							LEVEL_LEPTON_H * 2) {
+							group_distance =
+								Distance(coord, cptr->Center_Coord()) -
+								LEVEL_LEPTON_H * 2;
+						} else {
+							group_distance = 0;
+						}
+					} else {
+						group_distance =
+							Distance(coord, cptr->Center_Coord());
+					}
+				} else {
+					group_distance =
+						Distance(coord, object->Target_Coord());
+				}
+
+				if (close && m == 0 && object) {
+					if (object->Is_Techno() &&
+						((TechnoClass *)object)->IsIronCurtained() &&
+						!((TechnoClass *)object)->ForceShielded &&
+						group_distance < 0x55) {
+						blocked = true;
+					}
+				}
+
+				append_group(object, group_distance);
+#else
 				DamageGroup *group = new DamageGroup;
 				group->Target = object;
 
@@ -267,13 +328,20 @@ int __fastcall Explosion_Damage(
 				}
 
 				groups.Add(group);
+#endif
 			}
 		}
 	}
 
+#ifdef RA2_MODERN_BUILD
+	for (int j = 0; j < group_count; j++) {
+		object = groups_buf[j].Target;
+		distance = groups_buf[j].Distance;
+#else
 	for (int j = 0; j < groups.Count(); j++) {
 		object = groups[j]->Target;
 		distance = groups[j]->Distance;
+#endif
 
 		if (object->IsActive &&
 			(object->Fetch_RTTI() != RTTI_BUILDING ||
@@ -300,11 +368,17 @@ int __fastcall Explosion_Damage(
 		}
 	}
 
+#ifdef RA2_MODERN_BUILD
+	if (groups_buf != stack_groups) {
+		delete[] groups_buf;
+	}
+#else
 	for (int k = 0; k < groups.Count(); k++) {
 		delete groups[k];
 	}
 
 	groups.Delete_All();
+#endif
 
 	if (blocked) {
 		return 2;
@@ -314,6 +388,45 @@ int __fastcall Explosion_Damage(
 		strength * 0.01 < 4.0 ? strength * 0.01 : 4.0;
 
 	if (warhead->IsRocker && force > 0.3) {
+#ifdef RA2_MODERN_BUILD
+		int const rocker_radius = warhead->SpreadFactor > 0.0f ? 3 : 0;
+		if (rocker_radius > 0 || source != NULL) {
+			for (int x = cell.X - rocker_radius; x <= cell.X + rocker_radius; x++) {
+				for (int y = cell.Y - rocker_radius; y <= cell.Y + rocker_radius; y++) {
+					object = isbridge
+						? Map[Cell(x, y)].Cell_Bridge_Occupier()
+						: Map[Cell(x, y)].Cell_Occupier(false);
+
+					for (; object; object = object->Next) {
+						if (object->Is_Techno()) {
+							TechnoClass *techno = static_cast<TechnoClass *>(object);
+							if ((short)x == cell.X &&
+								(short)y == cell.Y &&
+								source) {
+								Coord tcoord = techno->PositionCoord;
+								Coord scoord = source->PositionCoord;
+
+								TPoint3D<float> dir(
+									(float)(scoord.X - tcoord.X),
+									(float)(scoord.Y - tcoord.Y),
+									(float)(scoord.Z - tcoord.Z));
+
+								dir = dir.Normalize() * 10.0f;
+								tcoord += Coord(
+									(int)dir.X, (int)dir.Y, (int)dir.Z);
+
+								techno->Rock_From_Impact(
+									tcoord, (float)force, false);
+							} else if (warhead->SpreadFactor > 0.0f) {
+								techno->Rock_From_Impact(
+									coord, (float)force, false);
+							}
+						}
+					}
+				}
+			}
+		}
+#else
 		for (int x = cell.X - 3; x <= cell.X + 3; x++) {
 			for (int y = cell.Y - 3; y <= cell.Y + 3; y++) {
 				object = isbridge
@@ -350,6 +463,7 @@ int __fastcall Explosion_Damage(
 				}
 			}
 		}
+#endif
 	}
 
 	bool ion = warhead == Rule->IonCannonWarhead;

@@ -6,6 +6,7 @@
 #include "always.h"
 #ifdef RA2_MODERN_BUILD
 #include "globals.h"
+#include "mt_world_opt.h"
 #endif
 #include "geometry.h"
 #include "object.h"
@@ -1338,7 +1339,23 @@ void ObjectClass::Delete_Me(void)
 		((TechnoClass *)this)->Kill_Cargo(NULL);
 	}
 	Detach_This_From_All(this, true);
+#ifdef RA2_MODERN_BUILD
+	RTTIType const self_rtti = Fetch_RTTI();
+	bool const non_target_rtti = self_rtti == RTTI_ANIM
+		|| self_rtti == RTTI_SMUDGE
+		|| self_rtti == RTTI_OVERLAY
+		|| self_rtti == RTTI_PARTICLE
+		|| self_rtti == RTTI_PARTICLESYSTEM
+		|| self_rtti == RTTI_VOXELANIM
+		|| self_rtti == RTTI_LIGHT
+		|| self_rtti == RTTI_WAVE;
+	{
+		MTWorldOpt::ScopedSkipSelfDetach skip_limbo_detach(non_target_rtti ? this : NULL);
+		Limbo();
+	}
+#else
 	Limbo();
+#endif
 	IsActive = false;
 	ObjectsToDelete.Add(this);
 }
@@ -1503,7 +1520,12 @@ TechnoTypeClass const * ObjectClass::Techno_Type_Class(void) const
 // FUNCTION: GAMEMD 0x005F6BD0
 int ObjectClass::Sort_Y(void) const
 {
+#ifdef RA2_MODERN_BUILD
+	Coord const coord = Render_Coord();
+	return(coord.Y + coord.X);
+#else
 	return(Render_Coord().Y + Render_Coord().X);
+#endif
 }
 
 // FUNCTION: GAMEMD 0x005F6C10

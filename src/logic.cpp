@@ -240,7 +240,12 @@ void LogicClass::AI(void)
 	for (index = 0; index < Count(); index++) {
 #ifdef RA2_MODERN_BUILD
 		if (index % MTCombat::WaveSize == 0) MTCombat::Begin_Wave(*this, index);
-		MTWorldOpt::Run_Object_AI((*this)[index]);
+		ObjectClass * obj = (*this)[index];
+		if (obj->Is_Techno() || Terrains.Count() == 0) {
+			obj->AI();
+		} else {
+			MTWorldOpt::Run_Object_AI(obj);
+		}
 #else
 		(*this)[index]->AI();
 #endif

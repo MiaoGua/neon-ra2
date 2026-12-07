@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <span>
 
+class AbstractClass;
+class AnimClass;
+class BulletClass;
 class INIClass;
 class ObjectClass;
 class HouseClass;
@@ -24,6 +27,17 @@ public:
 		unsigned short SourceIndex;
 	};
 
+	class ScopedSkipSelfDetach
+	{
+	public:
+		explicit ScopedSkipSelfDetach(AbstractClass const * target) noexcept;
+		~ScopedSkipSelfDetach() noexcept;
+		ScopedSkipSelfDetach(ScopedSkipSelfDetach const &) = delete;
+		ScopedSkipSelfDetach & operator=(ScopedSkipSelfDetach const &) = delete;
+	private:
+		AbstractClass const * Previous;
+	};
+
 	static void Configure_From_INI(INIClass const & ini);
 	static void Set_Idle_Sleep_Enabled(bool enabled);
 	static bool Is_Idle_Sleep_Enabled(void);
@@ -39,6 +53,13 @@ public:
 	static bool Can_Idle_Sleep(ObjectClass const * obj, int & out_wake_frame);
 	static void Run_Object_AI(ObjectClass * obj);
 	static std::span<SightOffset const> Sight_Offsets(int sight, bool outer_only);
+
+	static bool Should_Skip_Self_Detach(AbstractClass const * target) noexcept;
+
+	static void Register_Attached_Bullet_Anim(AnimClass * anim);
+	static void Unregister_Attached_Bullet_Anim(AnimClass * anim) noexcept;
+	static void Mark_Attached_Bullet_Anims_Dirty(void) noexcept;
+	static void Detach_Attached_Bullet_Anims(BulletClass const * bullet, bool all);
 };
 
 #endif

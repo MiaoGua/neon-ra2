@@ -849,6 +849,25 @@ void MapClass::RevealArea0(int, int, Coord * coord, int sightrange, HouseClass *
 void MapClass::RevealArea1(Coord * xcoord, int sightrange, HouseClass * house, bool incremental, bool dont_map, bool unfog, bool byheight, bool increase)
 {
 #ifdef RA2_MODERN_BUILD
+	if (sightrange <= 0) return;
+	if (house != NULL && PlayerPtr != NULL) {
+		if (house != PlayerPtr) {
+			if (house->RadarSpied != 0 && PlayerPtr->Class != NULL) {
+				int const ph = PlayerPtr->Class->House;
+				if (ph >= 0 && ph < 32 && (house->RadarSpied & (1u << static_cast<unsigned>(ph))) != 0) {
+					house = PlayerPtr;
+				}
+			}
+		}
+		if (house != PlayerPtr) {
+			if (house->Is_Ally(PlayerPtr) && Rule->IsAllyReveal) {
+				house = PlayerPtr;
+			}
+		}
+	}
+	if (house != PlayerPtr) {
+		return;
+	}
 	int cell_height = xcoord->Z / LEVEL_LEPTON_H;
 #else
 	int cell_height = xcoord->Z / Map_LeptonsPerLevel;
@@ -886,6 +905,7 @@ void MapClass::RevealArea1(Coord * xcoord, int sightrange, HouseClass * house, b
 	ptr2--;
 #endif
 
+#ifndef RA2_MODERN_BUILD
 	if (house != NULL && PlayerPtr != NULL) {
 		if (house != PlayerPtr) {
 			if ((house->RadarSpied & (1 << PlayerPtr->Class->House)) != 0) {
@@ -902,6 +922,7 @@ void MapClass::RevealArea1(Coord * xcoord, int sightrange, HouseClass * house, b
 	if (house != PlayerPtr) {
 		return;
 	}
+#endif
 
 	bool edge = (Session.Type == GAME_IPX || Session.Type == GAME_INTERNET) && Session.MPGameMode != NULL && !Session.MPGameMode->IsCooperative();
 
@@ -1003,6 +1024,25 @@ void MapClass::RevealArea1(Coord * xcoord, int sightrange, HouseClass * house, b
 void MapClass::RevealArea2(Coord * xcoord, int sightrange, HouseClass * house, bool incremental, bool dont_map, bool unfog, bool byheight, bool increase)
 {
 #ifdef RA2_MODERN_BUILD
+	if (sightrange <= 0) return;
+	if (house != NULL && PlayerPtr != NULL) {
+		if (house != PlayerPtr) {
+			if (house->RadarSpied != 0 && PlayerPtr->Class != NULL) {
+				int const ph = PlayerPtr->Class->House;
+				if (ph >= 0 && ph < 32 && (house->RadarSpied & (1u << static_cast<unsigned>(ph))) != 0) {
+					house = PlayerPtr;
+				}
+			}
+		}
+		if (house != PlayerPtr) {
+			if (house->Is_Ally(PlayerPtr) && Rule->IsAllyReveal) {
+				house = PlayerPtr;
+			}
+		}
+	}
+	if (house != PlayerPtr) {
+		return;
+	}
 	int cell_height = xcoord->Z / LEVEL_LEPTON_H;
 #else
 	int cell_height = xcoord->Z / Map_LeptonsPerLevel;
@@ -1044,6 +1084,7 @@ void MapClass::RevealArea2(Coord * xcoord, int sightrange, HouseClass * house, b
 	ptr2--;
 #endif
 
+#ifndef RA2_MODERN_BUILD
 	if (house != NULL && PlayerPtr != NULL) {
 		if (house != PlayerPtr) {
 			if ((house->RadarSpied & (1 << PlayerPtr->Class->House)) != 0) {
@@ -1060,6 +1101,7 @@ void MapClass::RevealArea2(Coord * xcoord, int sightrange, HouseClass * house, b
 	if (house != PlayerPtr) {
 		return;
 	}
+#endif
 
 #ifdef RA2_MODERN_BUILD
 	for (auto const & offset : offsets) {
@@ -1176,6 +1218,62 @@ static bool Parallel_Sight_Plane(SightPassHistory & history, Cell const & origin
 }
 
 #endif
+#ifdef RA2_MODERN_BUILD
+static signed char const Interior_Shadow_Table[1 << FACING_COUNT] = {
+	-1,33, 2, 2,34,37, 2, 2,
+	 4,26, 6, 6, 4,26, 6, 6,
+	35,45,17,17,38,41,17,17,
+	 4,26, 6, 6, 4,26, 6, 6,
+	 8,21,10,10,27,31,10,10,
+	12,23,14,14,12,23,14,14,
+	 8,21,10,10,27,31,10,10,
+	12,23,14,14,12,23,14,14,
+
+	32,36,25,25,44,40,25,25,
+	19,30,20,20,19,30,20,20,
+	39,43,29,29,42,46,29,29,
+	19,30,20,20,19,30,20,20,
+	 8,21,10,10,27,31,10,10,
+	12,23,14,14,12,23,14,14,
+	 8,21,10,10,27,31,10,10,
+	12,23,14,14,12,23,14,14,
+
+	 1, 1, 3, 3,16,16, 3, 3,
+	 5, 5, 7, 7, 5, 5, 7, 7,
+	24,24,18,18,28,28,18,18,
+	 5, 5, 7, 7, 5, 5, 7, 7,
+	 9, 9,11,11,22,22,11,11,
+	13,13,-2,-2,13,13,-2,-2,
+	 9, 9,11,11,22,22,11,11,
+	13,13,-2,-2,13,13,-2,-2,
+
+	 1, 1, 3, 3,16,16, 3, 3,
+	 5, 5, 7, 7, 5, 5, 7, 7,
+	24,24,18,18,28,28,18,18,
+	 5, 5, 7, 7, 5, 5, 7, 7,
+	 9, 9,11,11,22,22,11,11,
+	13,13,-2,-2,13,13,-2,-2,
+	 9, 9,11,11,22,22,11,11,
+	13,13,-2,-2,13,13,-2,-2
+};
+
+inline char Interior_Cell_Shadow(unsigned char const (&mapped)[27][27], CellClass const * cptr, int gx, int gy)
+{
+	if (!mapped[gy][gx]) {
+		return cptr->IsVisible ? static_cast<char>(-1) : static_cast<char>(-2);
+	}
+	unsigned const mask =
+		(mapped[gy - 1][gx - 1] ? 0u : 0x40u) |
+		(mapped[gy - 1][gx    ] ? 0u : 0x80u) |
+		(mapped[gy - 1][gx + 1] ? 0u : 0x01u) |
+		(mapped[gy    ][gx - 1] ? 0u : 0x20u) |
+		(mapped[gy    ][gx + 1] ? 0u : 0x02u) |
+		(mapped[gy + 1][gx - 1] ? 0u : 0x10u) |
+		(mapped[gy + 1][gx    ] ? 0u : 0x08u) |
+		(mapped[gy + 1][gx + 1] ? 0u : 0x04u);
+	return static_cast<char>(Interior_Shadow_Table[mask]);
+}
+#endif
 // FUNCTION: GAMEMD 0x00567DA0
 void MapClass::RevealArea3(Coord const & coord, int height, int radius, int skipreveal)
 {
@@ -1197,8 +1295,75 @@ void MapClass::RevealArea3(Coord const & coord, int height, int radius, int skip
 			ptr = &Unsorted::CellSpreadTable[RadiusCount[height - 1]];
 		}
 #ifdef RA2_MODERN_BUILD
-		char shadows[ARRAY_SIZE(Unsorted::CellSpreadTable)];
 		bool const parallel = Parallel_Sight_Plane(ShadowHistory, coord.As_Cell(), center, reach, radius);
+		int const left = center.X - reach;
+		int const right = center.X + reach;
+		int const top = center.Y - reach;
+		int const bottom = center.Y + reach;
+		CellClass * grid[27][27];
+		unsigned char mapped[27][27];
+		bool interior = left >= 0 && right < MAP_CELL_W && top >= 0 && bottom < MAP_CELL_H
+			&& (right + bottom * MAP_CELL_H) < Array.Length();
+		unsigned char all_mapped = 1;
+		if (interior) {
+			int const span = reach * 2 + 1;
+			for (int gy = 0; gy < span; ++gy) {
+				int const row_base = left + (top + gy) * MAP_CELL_H;
+				for (int gx = 0; gx < span; ++gx) {
+					CellClass * cptr = Array[row_base + gx];
+					if (cptr == NULL) {
+						interior = false;
+						break;
+					}
+					grid[gy][gx] = cptr;
+					unsigned char const is_mapped = cptr->IsMapped ? 1 : 0;
+					mapped[gy][gx] = is_mapped;
+					all_mapped &= is_mapped;
+				}
+				if (!interior) break;
+			}
+		}
+
+		if (interior) {
+			if (all_mapped) {
+				for (int i = 0; i < radius; ++i) {
+					Cell const & off = ptr[i];
+					CellClass * cptr = grid[off.Y + reach][off.X + reach];
+					if (cptr->ShadowFrame != static_cast<char>(-1)) {
+						cptr->ShadowFrame = static_cast<char>(-1);
+						cptr->VisibilityChanged = true;
+						TacticalMap->Flag_Cell(*cptr);
+					}
+				}
+				return;
+			}
+			char shadows[ARRAY_SIZE(Unsorted::CellSpreadTable)];
+			if (parallel) {
+				MTRuntime::Parallel_For(radius, 64, [&](int begin, int end, int) {
+					for (int i = begin; i < end; ++i) {
+						Cell const & off = ptr[i];
+						int const gx = off.X + reach;
+						int const gy = off.Y + reach;
+						shadows[i] = Interior_Cell_Shadow(mapped, grid[gy][gx], gx, gy);
+					}
+				});
+			}
+			for (int i = 0; i < radius; ++i) {
+				Cell const & off = ptr[i];
+				int const gx = off.X + reach;
+				int const gy = off.Y + reach;
+				CellClass * cptr = grid[gy][gx];
+				char const occ = parallel ? shadows[i] : Interior_Cell_Shadow(mapped, cptr, gx, gy);
+				if (occ != cptr->ShadowFrame) {
+					cptr->ShadowFrame = occ;
+					cptr->VisibilityChanged = true;
+					TacticalMap->Flag_Cell(*cptr);
+				}
+			}
+			return;
+		}
+
+		char shadows[ARRAY_SIZE(Unsorted::CellSpreadTable)];
 		if (parallel) {
 			MTRuntime::Parallel_For(radius, 64, [&](int begin, int end, int) {
 				for (int i = begin; i < end; ++i) {

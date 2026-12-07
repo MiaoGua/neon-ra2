@@ -239,9 +239,95 @@ SmudgeTypeClass * SmudgeTypeClass::Find_Or_Make(const char *name)
 	return(TFind_Or_Make<SmudgeTypeClass>(name, SmudgeTypes));
 }
 
+#ifdef RA2_MODERN_BUILD
+static bool Place_Filtered_Smudge(Coord const & coord, int width, int height, bool large, bool scorch_kind)
+{
+	Cell const origin = coord.As_Cell();
+	if (origin == CELL_NONE) {
+		return(false);
+	}
+	int const total = SmudgeTypes.Count();
+	if (total <= 0) {
+		return(false);
+	}
+
+	int origin_state = -1;
+	auto check_origin = [&]() -> bool {
+		if (origin_state >= 0) {
+			return origin_state != 0;
+		}
+		if (!Map.In_Radar(origin) || IsometricTileTypes.Count() <= 0) {
+			origin_state = 0;
+			return false;
+		}
+		CellClass * origin_cell = &Map[origin];
+		if (origin_cell->Ramp != 0 || origin_cell->Smudge != SMUDGE_NONE || origin_cell->Overlay != OVERLAY_NONE) {
+			origin_state = 0;
+			return false;
+		}
+		if (!large && origin_cell->Cell_Building() != NULL) {
+			origin_state = 0;
+			return false;
+		}
+		IsometricTileType ittype = origin_cell->ITType;
+		if (origin_cell->ITType < ISOTILE_FIRST || origin_cell->ITType >= IsometricTileTypes.Count()) {
+			ittype = ISOTILE_FIRST;
+		}
+		origin_state = IsometricTileTypes[ittype]->IsMorphable ? 1 : 0;
+		return origin_state != 0;
+	};
+
+	SmudgeTypeClass const * stack_list[64];
+	SmudgeTypeClass const * stack_large[64];
+	SmudgeTypeClass const ** list = total <= 64 ? stack_list : new SmudgeTypeClass const *[total];
+	SmudgeTypeClass const ** largelist = total <= 64 ? stack_large : new SmudgeTypeClass const *[total];
+	int list_count = 0;
+	int large_count = 0;
+
+	for (int i = 0; i < total; i++) {
+		SmudgeTypeClass const * smudge = SmudgeTypes[i];
+		bool const matches = scorch_kind ? smudge->IsScorch : smudge->IsCrater;
+		if (matches) {
+			bool can_place;
+			if (smudge->Width <= 0 || smudge->Height <= 0) {
+				can_place = true;
+			} else if (smudge->Width == 1 && smudge->Height == 1) {
+				can_place = check_origin();
+			} else {
+				can_place = check_origin() && smudge->Can_Place_Here(origin, large);
+			}
+			if (can_place) {
+				list[list_count++] = smudge;
+				if (!large) {
+					if ((smudge->Width == 1 && smudge->Height == 1) || (width > 60 && height > 50)) {
+						largelist[large_count++] = smudge;
+					}
+				} else if (smudge->Width > 1 && smudge->Height > 1) {
+					largelist[large_count++] = smudge;
+				}
+			}
+		}
+	}
+
+	if (large_count > 0) {
+		new SmudgeClass(largelist[Random_Pick(0, large_count - 1)], coord);
+	} else if (list_count > 0) {
+		new SmudgeClass(list[Random_Pick(0, list_count - 1)], coord);
+	}
+
+	if (list != stack_list) {
+		delete[] list;
+		delete[] largelist;
+	}
+	return(false);
+}
+#endif
 // FUNCTION: GAMEMD 0x006B59A0
 bool SmudgeTypeClass::Scorch_The_Ground(Coord const & coord, int width, int height, bool large)
 {
+#ifdef RA2_MODERN_BUILD
+	return Place_Filtered_Smudge(coord, width, height, large, true);
+#else
 	int i;
 
 	if (coord.As_Cell() == CELL_NONE) {
@@ -279,10 +365,14 @@ bool SmudgeTypeClass::Scorch_The_Ground(Coord const & coord, int width, int heig
 	}
 
 	return(false);
+#endif
 }
 // FUNCTION: GAMEMD 0x006B5C90
 bool SmudgeTypeClass::Crater_The_Ground(Coord const & coord, int width, int height, bool large)
 {
+#ifdef RA2_MODERN_BUILD
+	return Place_Filtered_Smudge(coord, width, height, large, false);
+#else
 	int i;
 
 	if (coord.As_Cell() == CELL_NONE) {
@@ -320,6 +410,7 @@ bool SmudgeTypeClass::Crater_The_Ground(Coord const & coord, int width, int heig
 	}
 
 	return(false);
+#endif
 }
 
 // FUNCTION: GAMEMD 0x006B5F80

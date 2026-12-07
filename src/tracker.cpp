@@ -22,6 +22,20 @@
 #include "tactical.h"
 #include "unit.h"
 #include "vector.h"
+#ifdef RA2_MODERN_BUILD
+#include "alphashp.h"
+#include "anim.h"
+#include "bullet.h"
+#include "bullettype.h"
+#include "globals.h"
+#include "house.h"
+#include "mt_world_opt.h"
+#include "particle.h"
+#include "ra2_ext_host.h"
+#include "team.h"
+#include "techno.h"
+#include "vanim.h"
+#endif
 
 #include <typeinfo>
 
@@ -151,6 +165,25 @@ static inline bool Is_Object(AbstractClass const * a)
 	return(flag != 0);
 }
 
+#ifdef RA2_MODERN_BUILD
+static void Finish_Fast_Object_Detach(ObjectClass const * obj, bool all)
+{
+	if (obj->IsAnimAttached) {
+		for (int i = 0; i < Anims.Count(); i++) {
+			Anims[i]->Detach(obj, all);
+		}
+	}
+	for (int i = 0; i < AlphaShapes.Count(); i++) {
+		AlphaShapes[i]->Detach(obj, all);
+	}
+	for (int i = 0; i < Teams.Count(); i++) {
+		Teams[i]->Detach(obj, all);
+	}
+	if (all && Houses.Count() > 0 && Houses[0] != NULL) {
+		RA2ExtHost::Game().Game_Detach(*obj, Frame);
+	}
+}
+#endif
 // FUNCTION: GAMEMD 0x007258D0
 void Detach_This_From_All(AbstractClass const * target, bool all)
 {
@@ -169,6 +202,11 @@ void Detach_This_From_All(AbstractClass const * target, bool all)
 	if (rtti == RTTI_PARTICLESYSTEM && target == GasSystem) {
 		GasSystem = NULL;
 	}
+#ifdef RA2_MODERN_BUILD
+	if (all && MTWorldOpt::Should_Skip_Self_Detach(target)) {
+		return;
+	}
+#endif
 
 	if (rtti == RTTI_HOUSE) {
 		for (index = 0; index < HousePtrTracker.Count(); index++) {
@@ -186,6 +224,75 @@ void Detach_This_From_All(AbstractClass const * target, bool all)
 	}
 
 	if (Is_Object(target)) {
+#ifdef RA2_MODERN_BUILD
+		ObjectClass const * obj = static_cast<ObjectClass const *>(target);
+		switch (rtti) {
+			case RTTI_SMUDGE:
+			case RTTI_OVERLAY:
+				Finish_Fast_Object_Detach(obj, all);
+				return;
+
+			case RTTI_PARTICLE: {
+				ParticleClass const * particle = static_cast<ParticleClass const *>(obj);
+				if (particle->System != NULL && ParticleSystems.ID(particle->System) != -1) {
+					particle->System->Detach(target, all);
+				}
+				Finish_Fast_Object_Detach(obj, all);
+				return;
+			}
+
+			case RTTI_BULLET: {
+				BulletClass const * bullet = static_cast<BulletClass const *>(obj);
+				MTWorldOpt::Detach_Attached_Bullet_Anims(bullet, all);
+				if (all && bullet->Class != NULL && bullet->Class->Scalable) {
+					BulletClass::ScalableBullets.Delete(const_cast<BulletClass *>(bullet));
+				}
+				for (index = 0; index < Bullets.Count(); index++) {
+					Bullets[index]->Detach(target, all);
+				}
+				for (index = 0; index < ParticleSystems.Count(); index++) {
+					ParticleSystems[index]->Detach(target, all);
+				}
+				Finish_Fast_Object_Detach(obj, all);
+				return;
+			}
+
+			case RTTI_VOXELANIM: {
+				for (index = 0; index < ParticleSystems.Count(); index++) {
+					ParticleSystems[index]->Detach(target, all);
+				}
+				Finish_Fast_Object_Detach(obj, all);
+				return;
+			}
+
+			case RTTI_PARTICLESYSTEM: {
+				ParticleSystemClass const * psys = static_cast<ParticleSystemClass const *>(obj);
+				AbstractClass * source = psys->Source_Object();
+				if (source != NULL) {
+					source->Detach(target, all);
+				} else if (Technos.Count() > 0) {
+					for (index = 0; index < Technos.Count(); index++) {
+						TechnoClass * techno = Technos[index];
+						for (int slot = 0; slot < 8; slot++) {
+							if (techno->ParticleSystems[slot] == target) {
+								techno->ParticleSystems[slot] = NULL;
+							}
+						}
+					}
+				} else {
+					for (index = 0; index < ObjectPtrTracker.Count(); index++) {
+						ObjectPtrTracker[index]->Detach(target, all);
+					}
+					return;
+				}
+				Finish_Fast_Object_Detach(obj, all);
+				return;
+			}
+
+			default:
+				break;
+		}
+#endif
 		for (index = 0; index < ObjectPtrTracker.Count(); index++) {
 			ObjectPtrTracker[index]->Detach(target, all);
 		}

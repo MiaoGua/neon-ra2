@@ -4,18 +4,23 @@
 #ifdef RA2_MODERN_BUILD
 
 #include "mt_world_opt.h"
+#include "anim.h"
+#include "bullet.h"
+#include "globals.h"
 #include "ini.h"
 #include "map.h"
 #include "scenario.h"
 #include "terrain.h"
 
 #include <shellapi.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <climits>
 #include <cstring>
 #include <cwchar>
 #include <typeinfo>
+#include <vector>
 
 namespace Unsorted { extern Cell CellSpreadTable[]; }
 
@@ -158,6 +163,78 @@ std::span<MTWorldOpt::SightOffset const> MTWorldOpt::Sight_Offsets(int sight, bo
 	if (sight > max_sight) sight = max_sight;
 	int const begin = outer_only && sight > 2 ? MapClass::RadiusCount[sight - 3] : 0;
 	return {offsets.data() + begin, static_cast<std::size_t>(MapClass::RadiusCount[sight] - begin)};
+}
+
+namespace {
+
+thread_local AbstractClass const * tl_skip_self_detach = nullptr;
+thread_local std::vector<AnimClass *> tl_attached_bullet_anims;
+thread_local bool tl_attached_bullet_anims_dirty = false;
+
+}
+
+MTWorldOpt::ScopedSkipSelfDetach::ScopedSkipSelfDetach(AbstractClass const * target) noexcept
+	: Previous(tl_skip_self_detach)
+{
+	if (target != nullptr) {
+		tl_skip_self_detach = target;
+	}
+}
+
+MTWorldOpt::ScopedSkipSelfDetach::~ScopedSkipSelfDetach() noexcept
+{
+	tl_skip_self_detach = Previous;
+}
+
+bool MTWorldOpt::Should_Skip_Self_Detach(AbstractClass const * target) noexcept
+{
+	return target != nullptr && tl_skip_self_detach == target;
+}
+
+void MTWorldOpt::Register_Attached_Bullet_Anim(AnimClass * anim)
+{
+	if (anim == nullptr) return;
+	if (std::find(tl_attached_bullet_anims.begin(), tl_attached_bullet_anims.end(), anim) == tl_attached_bullet_anims.end()) {
+		tl_attached_bullet_anims.push_back(anim);
+	}
+}
+
+void MTWorldOpt::Unregister_Attached_Bullet_Anim(AnimClass * anim) noexcept
+{
+	if (anim == nullptr || tl_attached_bullet_anims.empty()) return;
+	auto it = std::find(tl_attached_bullet_anims.begin(), tl_attached_bullet_anims.end(), anim);
+	if (it != tl_attached_bullet_anims.end()) {
+		tl_attached_bullet_anims.erase(it);
+	}
+}
+
+void MTWorldOpt::Mark_Attached_Bullet_Anims_Dirty(void) noexcept
+{
+	tl_attached_bullet_anims_dirty = true;
+}
+
+void MTWorldOpt::Detach_Attached_Bullet_Anims(BulletClass const * bullet, bool all)
+{
+	if (bullet == nullptr) return;
+	if (tl_attached_bullet_anims_dirty) {
+		tl_attached_bullet_anims_dirty = false;
+		tl_attached_bullet_anims.clear();
+		for (int i = 0; i < Anims.Count(); ++i) {
+			AnimClass * anim = Anims[i];
+			if (anim != nullptr && anim->AttachedBullet != nullptr) {
+				tl_attached_bullet_anims.push_back(anim);
+			}
+		}
+	}
+	if (tl_attached_bullet_anims.empty()) return;
+	for (std::size_t i = 0; i < tl_attached_bullet_anims.size();) {
+		AnimClass * anim = tl_attached_bullet_anims[i];
+		if (anim->AttachedBullet == bullet) {
+			anim->Detach(bullet, all);
+		} else {
+			++i;
+		}
+	}
 }
 
 #endif

@@ -6,6 +6,9 @@
 #define INCLUDE_COM
 #include "always.h"
 #ifdef RA2_MODERN_BUILD
+#include "mt_world_opt.h"
+#endif
+#ifdef RA2_MODERN_BUILD
 #include "side.h"
 #endif
 #include "animtype.h"
@@ -284,6 +287,10 @@ AnimClass::AnimClass(void) :
 	Reverse(false),
 	Bounce(),
 	TimeToDie(false),
+#ifdef RA2_MODERN_BUILD
+	AttachedBullet(NULL),
+	Owner(NULL),
+#endif
 	LoopDelay(0),
 	Accum(0.0),
 	HasExtras(false),
@@ -350,9 +357,7 @@ AnimClass::~AnimClass(void)
 		AnimClass::Limbo();
 	}
 
-#ifdef RA2_MODERN_BUILD
-	AbstractTypePtrTracker.Delete(this);
-#else
+#ifndef RA2_MODERN_BUILD
 	PointerExpiredNotification::NotifyInvalidType.Delete(this);
 #endif
 
@@ -365,6 +370,12 @@ AnimClass::~AnimClass(void)
 	StartSoundAudioController.Shutdown();
 	StopSoundAudioController.Shutdown();
 
+#ifdef RA2_MODERN_BUILD
+	if (AttachedBullet != NULL) {
+		MTWorldOpt::Unregister_Attached_Bullet_Anim(this);
+		AttachedBullet = NULL;
+	}
+#endif
 	OwnerObject = NULL;
 	Type = NULL;
 
@@ -827,6 +838,15 @@ void AnimClass::Attach_To(ObjectClass * owner)
 // FUNCTION: GAMEMD 0x00424C90
 void AnimClass::Set_Attached_Bullet(BulletClass * bullet)
 {
+#ifdef RA2_MODERN_BUILD
+	if (AttachedBullet != bullet) {
+		if (AttachedBullet != NULL && bullet == NULL) {
+			MTWorldOpt::Unregister_Attached_Bullet_Anim(this);
+		} else if (AttachedBullet == NULL && bullet != NULL) {
+			MTWorldOpt::Register_Attached_Bullet_Anim(this);
+		}
+	}
+#endif
 	AttachedBullet = bullet;
 }
 
@@ -948,10 +968,20 @@ void AnimClass::Detach(AbstractClass const * target, bool all)
 		Type = NULL;
 	}
 	if (AttachedBullet == target) {
+#ifdef RA2_MODERN_BUILD
+		if (AttachedBullet != NULL) {
+			MTWorldOpt::Unregister_Attached_Bullet_Anim(this);
+		}
+#endif
 		AttachedBullet = NULL;
 		Delete_Me();
 	}
 	if (Owner == target) {
+#ifdef RA2_MODERN_BUILD
+		if (AttachedBullet != NULL) {
+			MTWorldOpt::Unregister_Attached_Bullet_Anim(this);
+		}
+#endif
 		AttachedBullet = NULL;
 		Delete_Me();
 	}
@@ -999,6 +1029,9 @@ HRESULT STDMETHODCALLTYPE AnimClass::Load(IStream * stream)
 		Swizzle_Pointer(&Type);
 		Swizzle_Pointer(&OwnerObject);
 		Swizzle_Pointer(&AttachedBullet);
+#ifdef RA2_MODERN_BUILD
+		MTWorldOpt::Mark_Attached_Bullet_Anims_Dirty();
+#endif
 		Swizzle_Pointer(&Owner);
 
 		if (LightConvertIndex > -1) {
@@ -1080,7 +1113,31 @@ void AnimClass::Delete_Me(void)
 	if (OwnerObject != NULL) {
 		OwnerObject->AnimPointerExpired(this);
 	}
+#ifdef RA2_MODERN_BUILD
+	if (OwnerObject != NULL) {
+		ObjectClass * to = OwnerObject;
+		bool const keep_layer_sync = IsDown && (!GameActive || IsInLimbo);
+		if (keep_layer_sync) {
+			Map.Remove(this);
+		}
+		int index;
+		for (index = 0; index < Anims.Count(); index++) {
+			if (Anims[index] != this && Anims[index]->OwnerObject == OwnerObject) break;
+		}
+		if (index == Anims.Count()) {
+			to->Fire_Out();
+			to->IsAnimAttached = false;
+		}
+		Coord center = Center_Coord();
+		OwnerObject = NULL;
+		Set_Coord(center);
+		if (keep_layer_sync) {
+			Map.Submit(this);
+		}
+	}
+#else
 	Attach_To(NULL);
+#endif
 	StartSoundAudioController.EndLooping();
 	if (!IsInert && Type != NULL && Type->StopSound != -1) {
 		VocClass::PlayAt(Type->StopSound, Center_Coord(), &StopSoundAudioController);

@@ -117,7 +117,9 @@ ParticleSystemClass::ParticleSystemClass(ParticleSystemTypeClass const * type, C
 		CoordOffset = Coord(Position) - Source->Center_Coord();
 	}
 
+#ifndef RA2_MODERN_BUILD
 	ObjectPtrTracker.Add(this);
+#endif
 }
 
 // FUNCTION: GAMEMD 0x0062DF20
@@ -137,7 +139,9 @@ ParticleSystemClass::ParticleSystemClass(void) :
 {
 	SystemParticles.Clear();
 	ParticleSystems.Add(this);
+#ifndef RA2_MODERN_BUILD
 	ObjectPtrTracker.Add(this);
+#endif
 }
 
 // FUNCTION: GAMEMD 0x0062E070
@@ -146,17 +150,33 @@ ParticleSystemClass::~ParticleSystemClass(void)
 	Detach_This_From_All(this);
 	Limbo();
 
+#ifdef RA2_MODERN_BUILD
+	while (SystemParticles.Count()) {
+		delete SystemParticles[0];
+		if (SystemParticles.Count()) {
+			ParticleClass * next_part = SystemParticles[0];
+			ObjectsToDelete.Delete(next_part);
+			if (next_part != NULL && next_part->System == this) {
+				next_part->System = NULL;
+			}
+			SystemParticles.Delete(next_part);
+		}
+	}
+#else
 	while (SystemParticles.Count()) {
 		delete SystemParticles[0];
 		ObjectsToDelete.Delete(SystemParticles[0]);
 		SystemParticles.Delete(SystemParticles[0]);
 	}
+#endif
 
 	Class = NULL;
 
 	ParticleSystems.Delete(this);
+#ifndef RA2_MODERN_BUILD
 	AbstractTypePtrTracker.Delete(this);
 	ObjectPtrTracker.Delete(this);
+#endif
 }
 
 // FUNCTION: GAMEMD 0x0062E280

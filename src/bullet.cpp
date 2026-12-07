@@ -614,7 +614,11 @@ void BulletClass::AI(void)
 						}
 					}
 				}
+#ifdef RA2_MODERN_BUILD
+				if ((Warhead->IniName[0] == 'N' || Warhead->IniName[0] == 'n') && *Warhead == "NUKE") {
+#else
 				if (*Warhead == "NUKE") {
+#endif
 					if (HeightAGL < 0) {
 						HeightAGL = 0;
 					}
@@ -746,7 +750,11 @@ void BulletClass::Detach(AbstractClass const * target, bool all)
 
 	if (all && target->Fetch_RTTI() == RTTI_BULLET) {
 		BulletClass * bullet = (BulletClass *)target;
+#ifdef RA2_MODERN_BUILD
+		if (bullet->Class != NULL && bullet->Class->Scalable) {
+#else
 		if (bullet->Class->Scalable) {
+#endif
 			for (int i = 0; i < ScalableBullets.Count(); i++) {
 				if (bullet == ScalableBullets[i]) {
 					ScalableBullets.Delete(bullet);
@@ -1345,6 +1353,15 @@ bool BulletClass::Is_Homing(void) const
 // FUNCTION: GAMEMD 0x0046B050
 BulletClass * __fastcall Create_Bullet(BulletTypeClass const * type, AbstractClass * target, TechnoClass * payback, int strength, WarheadTypeClass const * warhead, int max_speed, bool bright)
 {
+#ifdef RA2_MODERN_BUILD
+	BulletClass * bullet = new BulletClass();
+	if (bullet == NULL) {
+		return(NULL);
+	}
+	bullet->AddRef();
+	bullet->Construct(type, target, payback, strength, warhead, max_speed, bright);
+	return(bullet);
+#else
 	LPVOID unk = NULL;
 	if (FAILED(CoCreateInstance(CLSID_BulletClass, NULL, CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER, IID_IUnknown, &unk))) {
 		return(NULL);
@@ -1353,6 +1370,7 @@ BulletClass * __fastcall Create_Bullet(BulletTypeClass const * type, AbstractCla
 	BulletClass * bullet = (BulletClass *)unk;
 	bullet->Construct(type, target, payback, strength, warhead, max_speed, bright);
 	return(bullet);
+#endif
 }
 
 // FUNCTION: GAMEMD 0x0046B0C0

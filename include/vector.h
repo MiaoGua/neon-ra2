@@ -10,6 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <new.h>
+#ifdef RA2_MODERN_BUILD
+#include <type_traits>
+#endif
 
 class	NoInitClass;
 
@@ -415,12 +418,27 @@ bool DynamicVectorClass<T>::Delete(T const & object)
 template<class T>
 bool DynamicVectorClass<T>::Delete_Index(int index)
 {
+#ifdef RA2_MODERN_BUILD
+	if (index < 0) return(false);
+#endif
 	if (index < ActiveCount) {
 		ActiveCount--;
 
+#ifdef RA2_MODERN_BUILD
+		if constexpr (std::is_trivially_copyable_v<T>) {
+			if (index < ActiveCount) {
+				std::memmove(&(*this)[index], &(*this)[index + 1], static_cast<std::size_t>(ActiveCount - index) * sizeof(T));
+			}
+		} else {
+			for (int i = index; i < ActiveCount; i++) {
+				(*this)[i] = (*this)[i+1];
+			}
+		}
+#else
 		for (int i = index; i < ActiveCount; i++) {
 			(*this)[i] = (*this)[i+1];
 		}
+#endif
 		return(true);
 	}
 	return(false);
