@@ -52,6 +52,7 @@
 #include <vector>
 
 namespace Unsorted { extern Cell CellSpreadTable[]; }
+extern int Session_WindowInputReplayMode;
 
 namespace {
 
@@ -167,7 +168,7 @@ EffectiveSmoothConfig Resolve_Smooth_Config() noexcept
 
 bool Session_Allows_Smooth_Scale(bool allow_multiplayer) noexcept
 {
-	if (Session.Play || Session.Record) return false;
+	if (Session.Play || Session.Record || Session_WindowInputReplayMode != 0) return false;
 	if (Session.Type != GAME_NORMAL && Session.Type != GAME_SKIRMISH && !allow_multiplayer) return false;
 	return true;
 }

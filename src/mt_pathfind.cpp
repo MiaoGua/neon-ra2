@@ -53,11 +53,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cfenv>
 #include <cfloat>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <string_view>
+
+extern int Session_WindowInputReplayMode;
 #include <memory>
 #include <mutex>
 #include <typeinfo>
@@ -2172,17 +2176,34 @@ bool Will_Call_Find_Path(FootClass * foot, SpeculativePathEntry & out_entry)
 	return true;
 }
 
+bool Env_Token_Equals_Ignore_Case(std::string_view a, std::string_view b)
+{
+	if (a.size() != b.size()) return false;
+	for (std::size_t i = 0; i < a.size(); ++i) {
+		unsigned char ca = static_cast<unsigned char>(a[i]);
+		unsigned char cb = static_cast<unsigned char>(b[i]);
+		if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+		if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+		if (ca != cb) return false;
+	}
+	return true;
+}
+
 bool Parse_Env_Bool(char const * name, bool & out)
 {
 	char const * const raw = std::getenv(name);
 	if (raw == nullptr || raw[0] == '\0') return false;
-	if (_stricmp(raw, "1") == 0 || _stricmp(raw, "true") == 0
-		|| _stricmp(raw, "yes") == 0 || _stricmp(raw, "on") == 0) {
+	std::string_view sv(raw);
+	while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+	while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+	if (sv.empty()) return false;
+	if (sv == "1" || Env_Token_Equals_Ignore_Case(sv, "true")
+		|| Env_Token_Equals_Ignore_Case(sv, "yes") || Env_Token_Equals_Ignore_Case(sv, "on")) {
 		out = true;
 		return true;
 	}
-	if (_stricmp(raw, "0") == 0 || _stricmp(raw, "false") == 0
-		|| _stricmp(raw, "no") == 0 || _stricmp(raw, "off") == 0) {
+	if (sv == "0" || Env_Token_Equals_Ignore_Case(sv, "false")
+		|| Env_Token_Equals_Ignore_Case(sv, "no") || Env_Token_Equals_Ignore_Case(sv, "off")) {
 		out = false;
 		return true;
 	}
@@ -2191,12 +2212,19 @@ bool Parse_Env_Bool(char const * name, bool & out)
 
 bool Parse_Env_Int(char const * name, int & out)
 {
-	char const * const raw = std::getenv(name);
+	char const * raw = std::getenv(name);
 	if (raw == nullptr || raw[0] == '\0') return false;
-	if (raw[0] == ' ' || raw[0] == '\t' || raw[0] == '\r' || raw[0] == '\n') return false;
+	while (*raw != '\0' && std::isspace(static_cast<unsigned char>(*raw))) {
+		++raw;
+	}
+	if (*raw == '\0') return false;
 	char * end = nullptr;
 	long const val = std::strtol(raw, &end, 10);
-	if (end == raw || *end != '\0') return false;
+	if (end == raw) return false;
+	while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) {
+		++end;
+	}
+	if (*end != '\0') return false;
 	out = static_cast<int>(val);
 	return true;
 }
@@ -2966,7 +2994,7 @@ bool Smooth_Gate_Open(SmoothConfigSnapshot const & cfg)
 	if (!cfg.Enabled) {
 		return false;
 	}
-	if (Session.Play || Session.Record) {
+	if (Session.Play || Session.Record || Session_WindowInputReplayMode != 0) {
 		return false;
 	}
 	if (Session.Type != GAME_NORMAL && Session.Type != GAME_SKIRMISH && !cfg.AllowMP) {
@@ -3898,7 +3926,7 @@ bool MTPathfinder::Allow_Multiplayer_Smooth_Scale(void)
 std::uint32_t MTPathfinder::Smooth_Config_Hash(void)
 {
 	SmoothConfigSnapshot const cfg = Load_Effective_Smooth_Config(State());
-	if (!cfg.Enabled) {
+	if (!Smooth_Gate_Open(cfg)) {
 		return 0u;
 	}
 	auto fnv_byte = [](std::uint32_t h, std::uint8_t b) -> std::uint32_t {

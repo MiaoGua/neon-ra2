@@ -45,6 +45,8 @@
 #include "session.h"
 #include "smudge.h"
 #include "tactical.h"
+
+extern int Session_WindowInputReplayMode;
 #include "terrain.h"
 #include "tracker.h"
 #include "unit.h"
@@ -204,6 +206,9 @@ bool Check_Settings(bool sleep_check)
 	Session.Record = true;
 	bool const gated_rec = !MTWorldOpt::Is_Smooth_Scale_Active();
 	Session.Record = false;
+	Session_WindowInputReplayMode = 1;
+	bool const gated_ipb = !MTWorldOpt::Is_Smooth_Scale_Active() && MTWorldOpt::Smooth_Config_Hash() == 0u;
+	Session_WindowInputReplayMode = 0;
 	Session.Type = GAME_SKIRMISH;
 	bool const skirmish_ok = MTWorldOpt::Is_Smooth_Scale_Active();
 	Session.Type = GAME_INTERNET;
@@ -212,7 +217,7 @@ bool Check_Settings(bool sleep_check)
 	bool const mp_opted_in = MTWorldOpt::Is_Smooth_Scale_Active();
 	MTWorldOpt::Set_Allow_Multiplayer_Smooth_Scale(false);
 	Session.Type = GAME_NORMAL;
-	if (!gated_play || !gated_rec || !skirmish_ok || !mp_gated || !mp_opted_in) return false;
+	if (!gated_play || !gated_rec || !gated_ipb || !skirmish_ok || !mp_gated || !mp_opted_in) return false;
 
 	// Environment variable overrides and master RA2_STRICT_RETAIL=1 precedence.
 	_putenv_s("RA2_SMOOTH_SCALE", "1");

@@ -55,6 +55,8 @@
 #include "unittype.h"
 #include "zbuffer.h"
 
+extern int Session_WindowInputReplayMode;
+
 #include "aircraft.h"
 #include "airctype.h"
 #include "building.h"
@@ -3805,8 +3807,14 @@ bool Test_Smooth_Scale_Config_Env_And_Session_Gate(void)
 		_putenv_s("RA2_SMOOTH_PATH_QUOTA", " 128 ");
 		_putenv_s("RA2_SMOOTH_SCALE", " yes ");
 		MTPathfinder::Configure_From_INI(ini);
+		TEST_CHECK(MTPathfinder::Is_Smooth_Scale_Mode() && MTPathfinder::Smooth_Path_Quota() == 128,
+			"Whitespace-padded environment tokens are trimmed identically across MT parsers");
+
+		_putenv_s("RA2_SMOOTH_PATH_QUOTA", "128abc");
+		_putenv_s("RA2_SMOOTH_SCALE", "maybe");
+		MTPathfinder::Configure_From_INI(ini);
 		TEST_CHECK(!MTPathfinder::Is_Smooth_Scale_Mode() && MTPathfinder::Smooth_Path_Quota() == 512,
-			"Whitespace-padded environment tokens are rejected cleanly");
+			"Malformed environment tokens are rejected cleanly");
 
 		SmoothConfigResetScope::Clear_Smooth_Env();
 		MTPathfinder::Set_Smooth_Scale_Mode(true);
@@ -3835,6 +3843,10 @@ bool Test_Smooth_Scale_Config_Env_And_Session_Gate(void)
 		Session.Play = true;
 		TEST_CHECK(!MTPathfinder::Is_Smooth_Scale_Active(), "Auto-disabled during VCR playback");
 		Session.Play = false;
+		Session_WindowInputReplayMode = 1;
+		TEST_CHECK(!MTPathfinder::Is_Smooth_Scale_Active() && MTPathfinder::Smooth_Config_Hash() == 0u,
+			"Auto-disabled during legacy session.ipb input replay/recording");
+		Session_WindowInputReplayMode = 0;
 
 		Session.Type = GAME_IPX;
 		TEST_CHECK(!MTPathfinder::Is_Smooth_Scale_Active(),

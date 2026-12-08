@@ -9,10 +9,12 @@
 #include "ini.h"
 
 #include <atomic>
+#include <cctype>
 #include <cfloat>
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -75,24 +77,17 @@ void Init_Worker_FPU_State(void)
 #endif
 }
 
-char Ascii_Lower(char c)
+bool Ascii_View_Equals_Ignore_Case(std::string_view a, std::string_view b)
 {
-	return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
-bool Ascii_Equals_Ignore_Case(char const * a, char const * b)
-{
-	if (a == nullptr || b == nullptr) {
-		return false;
+	if (a.size() != b.size()) return false;
+	for (std::size_t i = 0; i < a.size(); ++i) {
+		unsigned char ca = static_cast<unsigned char>(a[i]);
+		unsigned char cb = static_cast<unsigned char>(b[i]);
+		if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+		if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+		if (ca != cb) return false;
 	}
-	while (*a != '\0' && *b != '\0') {
-		if (Ascii_Lower(*a) != Ascii_Lower(*b)) {
-			return false;
-		}
-		++a;
-		++b;
-	}
-	return *a == '\0' && *b == '\0';
+	return true;
 }
 
 bool Parse_Env_Bool(char const * name, bool & out)
@@ -101,20 +96,23 @@ bool Parse_Env_Bool(char const * name, bool & out)
 	if (val == nullptr || val[0] == '\0') {
 		return false;
 	}
-	while (*val == ' ' || *val == '\t') {
-		++val;
+	std::string_view sv(val);
+	while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+	while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+	if (sv.empty()) {
+		return false;
 	}
-	if (Ascii_Equals_Ignore_Case(val, "1")
-		|| Ascii_Equals_Ignore_Case(val, "true")
-		|| Ascii_Equals_Ignore_Case(val, "yes")
-		|| Ascii_Equals_Ignore_Case(val, "on")) {
+	if (sv == "1"
+		|| Ascii_View_Equals_Ignore_Case(sv, "true")
+		|| Ascii_View_Equals_Ignore_Case(sv, "yes")
+		|| Ascii_View_Equals_Ignore_Case(sv, "on")) {
 		out = true;
 		return true;
 	}
-	if (Ascii_Equals_Ignore_Case(val, "0")
-		|| Ascii_Equals_Ignore_Case(val, "false")
-		|| Ascii_Equals_Ignore_Case(val, "no")
-		|| Ascii_Equals_Ignore_Case(val, "off")) {
+	if (sv == "0"
+		|| Ascii_View_Equals_Ignore_Case(sv, "false")
+		|| Ascii_View_Equals_Ignore_Case(sv, "no")
+		|| Ascii_View_Equals_Ignore_Case(sv, "off")) {
 		out = false;
 		return true;
 	}
@@ -127,12 +125,18 @@ bool Parse_Env_Int(char const * name, int & out)
 	if (val == nullptr || val[0] == '\0') {
 		return false;
 	}
+	while (*val != '\0' && std::isspace(static_cast<unsigned char>(*val))) {
+		++val;
+	}
+	if (*val == '\0') {
+		return false;
+	}
 	char * end = nullptr;
 	long const parsed = std::strtol(val, &end, 10);
 	if (end == val) {
 		return false;
 	}
-	while (*end == ' ' || *end == '\t') {
+	while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) {
 		++end;
 	}
 	if (*end != '\0') {
