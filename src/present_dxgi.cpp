@@ -6,6 +6,7 @@
 
 #include "present_dxgi.h"
 #include "gpu_render.h"
+#include "mt_async_sim.h"
 #include "mt_runtime.h"
 #include "wwmous.h"
 #include <d3d11.h>
@@ -24,6 +25,8 @@ namespace {
 using Microsoft::WRL::ComPtr;
 constexpr wchar_t SurfaceDialogProperty[] = L"RA2.SurfaceDialog";
 DisplayCounts Counts{};
+uint64_t CurrentSubmitSeq = 0;
+bool LastDisplaySkipped = false;
 
 LRESULT CALLBACK Canvas_Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
 {
@@ -118,6 +121,36 @@ uint64_t Adapter_Memory(IDXGIAdapter1 * adapter)
 	return desc.DedicatedVideoMemory ? desc.DedicatedVideoMemory : desc.SharedSystemMemory;
 }
 
+struct TrackedSwapChain {
+	ComPtr<IDXGISwapChain> Ptr;
+	struct ArrowProxy {
+		IDXGISwapChain * Raw;
+		HRESULT Present(UINT sync, UINT flags) const
+		{
+			HRESULT const hr = Raw->Present(sync, flags);
+			if (hr == DXGI_STATUS_OCCLUDED) {
+				LastDisplaySkipped = true;
+			}
+			return hr;
+		}
+		HRESULT GetBuffer(UINT buf, REFIID riid, void ** surface) const { return Raw->GetBuffer(buf, riid, surface); }
+		HRESULT ResizeBuffers(UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) const
+		{
+			return Raw->ResizeBuffers(count, w, h, fmt, flags);
+		}
+	};
+	IDXGISwapChain ** GetAddressOf() { return Ptr.GetAddressOf(); }
+	void Reset() { Ptr.Reset(); }
+	explicit operator bool() const { return Ptr != nullptr; }
+	ArrowProxy const * operator->() const
+	{
+		Proxy.Raw = Ptr.Get();
+		return &Proxy;
+	}
+private:
+	mutable ArrowProxy Proxy{nullptr};
+};
+
 struct DxgiOutput {
 	HMODULE D3D11 = nullptr;
 	HMODULE DXGI = nullptr;
@@ -126,7 +159,7 @@ struct DxgiOutput {
 	ComPtr<IDXGIAdapter1> Adapter;
 	ComPtr<ID3D11Device> Device;
 	ComPtr<ID3D11DeviceContext> Context;
-	ComPtr<IDXGISwapChain> Chain;
+	TrackedSwapChain Chain;
 	ComPtr<ID3D11Texture2D> Buffer;
 	ComPtr<ID3D11RenderTargetView> View;
 	GPURender Renderer;
@@ -236,17 +269,17 @@ void Copy_To_Packed(void const * rgb565, int pitch, RECT const & area)
 	auto bytes = static_cast<uint8_t const *>(rgb565);
 	size_t row_bytes = size_t(columns) * 2;
 	if (rows >= 32 && int64_t(rows) * columns >= 131072 &&
-		MTRuntime::Is_Render_Active() && !MTRuntime::In_Parallel_Region() && MTRuntime::Worker_Count() > 1) {
-		int const chunks = min(rows / 16, MTRuntime::Worker_Count() * 2);
+		MTRuntime::Is_Render_Pool_Active() && !MTRuntime::In_Parallel_Region() && MTRuntime::Render_Worker_Count() > 1) {
+		int const chunks = min(rows / 16, MTRuntime::Render_Worker_Count() * 2);
 		if (area.left == 0 && area.right == Width && pitch == Width * 2) {
-			MTRuntime::Parallel_For(chunks, 1, [&](int c0, int c1, int) {
+			MTRuntime::Render_Parallel_For(chunks, 1, [&](int c0, int c1, int) {
 				int const y0 = area.top + static_cast<int>((int64_t(c0) * rows) / chunks);
 				int const y1 = area.top + static_cast<int>((int64_t(c1) * rows) / chunks);
 				memcpy(Packed.get() + ptrdiff_t(y0) * Width, bytes + ptrdiff_t(y0) * pitch,
 					size_t(y1 - y0) * pitch);
 			});
 		} else {
-			MTRuntime::Parallel_For(chunks, 1, [&](int c0, int c1, int) {
+			MTRuntime::Render_Parallel_For(chunks, 1, [&](int c0, int c1, int) {
 				int const y0 = area.top + static_cast<int>((int64_t(c0) * rows) / chunks);
 				int const y1 = area.top + static_cast<int>((int64_t(c1) * rows) / chunks);
 				for (int y = y0; y < y1; ++y) {
@@ -339,6 +372,7 @@ bool DxgiOutput::Draw_GPU()
 
 bool DxgiOutput::Display(HWND after, RECT const & client)
 {
+	LastDisplaySkipped = false;
 	if (!Target.Position(after, client)) return false;
 	if (Chain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) {
 		++Counts.OccludedPresents;
@@ -364,8 +398,12 @@ bool DxgiOutput::Display(HWND after, RECT const & client)
 
 void Release_Presenter()
 {
+	bool const had_pending = FrameReady || RepaintPending;
 	Active = Backend::None;
 	FrameReady = RepaintPending = false;
+	if (had_pending) {
+		MTSimHost::Notify_Presenter_Pending_Canceled();
+	}
 	Output.Close();
 	GdiCanvas.Close();
 	Scene.reset();
@@ -412,7 +450,11 @@ bool Resize_Frame(int width, int height)
 	PrimaryPitch = 0;
 	UsingPrimary = false;
 	SceneDirty = CursorArea = {};
+	bool const had_pending = FrameReady || RepaintPending;
 	FrameReady = RepaintPending = false;
+	if (had_pending) {
+		MTSimHost::Notify_Presenter_Pending_Canceled();
+	}
 	Width = width;
 	Height = height;
 	return !ShutdownPending;
@@ -435,11 +477,15 @@ void Clear_Menu_Margins(RECT const & draw, RECT const & client)
 
 bool Display_Frame()
 {
+	LastDisplaySkipped = false;
 	++Counts.Frames;
 	if (!Window) return true;
 	RECT client;
 	if (!GetClientRect(Window, &client)) return false;
-	if (IsRectEmpty(&client) || IsIconic(Window)) return true;
+	if (IsRectEmpty(&client) || IsIconic(Window)) {
+		LastDisplaySkipped = true;
+		return true;
+	}
 	HWND after = Canvas_Position(Window, Active == Backend::DXGI ? Output.Target.Window : GdiCanvas.Window);
 	RECT draw = after == HWND_BOTTOM ? client : RECT{0, 0, Width, Height};
 	if (Active == Backend::DXGI) {
@@ -453,6 +499,7 @@ bool Display_Frame()
 			return true;
 		}
 		Active = Backend::GDI;
+		LastDisplaySkipped = false;
 		Output.Close();
 	}
 	HWND target = Window;
@@ -466,6 +513,7 @@ bool Display_Frame()
 	if (!dc) return false;
 	RECT clip;
 	if (GetClipBox(dc, &clip) == NULLREGION) {
+		LastDisplaySkipped = true;
 		ReleaseDC(target, dc);
 		return true;
 	}
@@ -523,11 +571,11 @@ void Convert_RGB565(void const * src, int src_pitch, void * dst, int dst_pitch, 
 	if (dirty && !IntersectRect(&clip, &clip, dirty)) return;
 	int rows = clip.bottom - clip.top;
 	int columns = clip.right - clip.left;
-	if (int64_t(rows) * columns >= 131072 && MTRuntime::Is_Render_Active()) {
-		int const workers = max(1, MTRuntime::Worker_Count());
+	if (int64_t(rows) * columns >= 131072 && MTRuntime::Is_Render_Pool_Active()) {
+		int const workers = max(1, MTRuntime::Render_Worker_Count());
 		if (rows == 1) {
 			int const chunks = min(max(1, columns / 32768), workers * 4);
-			MTRuntime::Parallel_For(chunks, 1, [&](int c0, int c1, int) {
+			MTRuntime::Render_Parallel_For(chunks, 1, [&](int c0, int c1, int) {
 				int const x0 = clip.left + static_cast<int>((int64_t(c0) * columns) / chunks);
 				int const x1 = clip.left + static_cast<int>((int64_t(c1) * columns) / chunks);
 				Convert_Rows(src, src_pitch, dst, dst_pitch, x0, x1, clip.top, clip.bottom);
@@ -536,7 +584,7 @@ void Convert_RGB565(void const * src, int src_pitch, void * dst, int dst_pitch, 
 		}
 		int const grain = max(1, min(32, 32768 / columns));
 		int const chunks = min(max(1, (rows + grain - 1) / grain), workers * 4);
-		MTRuntime::Parallel_For(chunks, 1, [&](int c0, int c1, int) {
+		MTRuntime::Render_Parallel_For(chunks, 1, [&](int c0, int c1, int) {
 			int const y0 = clip.top + static_cast<int>((int64_t(c0) * rows) / chunks);
 			int const y1 = clip.top + static_cast<int>((int64_t(c1) * rows) / chunks);
 			Convert_Rows(src, src_pitch, dst, dst_pitch, clip.left, clip.right, y0, y1);
@@ -642,19 +690,33 @@ bool Present(void const * rgb565, int pitch, RECT const * dirty)
 		UnionRect(&SceneDirty, &SceneDirty, &area);
 	}
 	FrameReady = true;
+	++CurrentSubmitSeq;
+	bool const submitted_full = full_dirty ||
+		(area.left == 0 && area.top == 0 && area.right == Width && area.bottom == Height);
+	MTSimHost::Notify_Presenter_Frame_Submitted(
+		CurrentSubmitSeq, area.left, area.top, area.right, area.bottom, submitted_full);
 	return Repaint();
 }
 
 bool Repaint()
 {
-	if (!FrameReady || Busy) return false;
+	if (Busy) {
+		return false;
+	}
+	if (!FrameReady) {
+		MTSimHost::Notify_Presenter_Pending_Canceled();
+		return false;
+	}
 	if (BatchDepth) {
 		RepaintPending = true;
+		MTSimHost::Notify_Presenter_Batch_Queued(CurrentSubmitSeq);
 		return true;
 	}
 	PresenterOperation operation;
 	Composite_Cursor();
-	return !ShutdownPending && Display_Frame() && !ShutdownPending;
+	bool const ok = !ShutdownPending && Display_Frame() && !ShutdownPending;
+	MTSimHost::Notify_Presenter_Flush_Result(CurrentSubmitSeq, ok, ok && LastDisplaySkipped);
+	return ok;
 }
 
 void Set_Cursor_Hook(CursorHook hook) { Cursor = hook; }

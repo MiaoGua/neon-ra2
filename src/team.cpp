@@ -5,6 +5,9 @@
 
 #define INCLUDE_COM
 #include "always.h"
+#ifdef RA2_MODERN_BUILD
+#include "mt_async_sim.h"
+#endif
 #include "geometry.h"
 #include "cast.h"
 
@@ -2003,6 +2006,13 @@ void TeamClass::TMission_LOOP(TeamMissionClass * mission, bool)
 // FUNCTION: GAMEMD 0x006EDE40
 void TeamClass::TMission_WIN(TeamMissionClass * mission, bool)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([]() { PlayerPtr->Flag_To_Win(); });
+		IsNextMission = true;
+		return;
+	}
+#endif
 	PlayerPtr->Flag_To_Win();
 	IsNextMission = true;
 }
@@ -2010,6 +2020,13 @@ void TeamClass::TMission_WIN(TeamMissionClass * mission, bool)
 // FUNCTION: GAMEMD 0x006EDE60
 void TeamClass::TMission_LOSE(TeamMissionClass * mission, bool)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([]() { PlayerPtr->Flag_To_Lose(); });
+		IsNextMission = true;
+		return;
+	}
+#endif
 	PlayerPtr->Flag_To_Lose();
 	IsNextMission = true;
 }
@@ -2031,7 +2048,14 @@ void TeamClass::TMission_PLAY_SOUND(TeamMissionClass * mission, bool)
 void TeamClass::TMission_PLAY_MOVIE(TeamMissionClass * mission, bool)
 {
 #ifdef RA2_MODERN_BUILD
-	Play_Movie(mission->Data.Movie, THEME_NONE, true, true, true);
+	VQType const vq = mission->Data.Movie;
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([vq]() {
+			Play_Movie(vq, THEME_NONE, true, true, true);
+		});
+	} else {
+		Play_Movie(vq, THEME_NONE, true, true, true);
+	}
 #else
 	Play_Movie_Call(mission->Data.Movie, THEME_NONE, true, true, true);
 #endif

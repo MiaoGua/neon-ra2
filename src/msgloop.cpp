@@ -4,6 +4,9 @@
 // Derived from Electronic Arts source code; EA's GPL Section 7 terms apply (COPYING.md).
 
 #include "always.h"
+#ifdef RA2_MODERN_BUILD
+#include "mt_async_sim.h"
+#endif
 #include "msgloop.h"
 #include "_tooltip.h"
 #include "cctooltip.h"
@@ -44,7 +47,11 @@ extern int MessageLoopCount;
 // FUNCTION: GAMEMD 0x005D4D50
 void Windows_Message_Handler(void)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MainWindow == 0 || MTSimHost::Is_Terminal_Shutdown()) return;
+#else
 	if (MainWindow == 0) return;
+#endif
 
 	MSG msg;
 
@@ -55,7 +62,11 @@ void Windows_Message_Handler(void)
 		}
 		CopyProtection::DispatchLauncherMessage(&msg);
 
+#ifdef RA2_MODERN_BUILD
+		if (ToolTips != NULL && !MTSimHost::Is_Async_Ingress_Guarded()) {
+#else
 		if (ToolTips != NULL) {
+#endif
 			ToolTips->Message_Handler(&msg);
 		}
 
@@ -83,6 +94,11 @@ void Windows_Message_Handler(void)
 
 		TranslateMessage(&msg);
 		DispatchMessage(&msg);
+#ifdef RA2_MODERN_BUILD
+		if (MainWindow == 0 || MTSimHost::Is_Terminal_Shutdown()) {
+			return;
+		}
+#endif
 	}
 }
 

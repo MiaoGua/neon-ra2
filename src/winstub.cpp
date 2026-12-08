@@ -43,6 +43,7 @@
 #include <math.h>
 #include "geometry.h"
 #ifdef RA2_MODERN_BUILD
+#include "mt_async_sim.h"
 #include "present_dxgi.h"
 #include <cstddef>
 #include <memory>
@@ -283,6 +284,12 @@ LRESULT CALLBACK Windows_Procedure(HWND hwnd, UINT message, UINT wParam, LONG lP
 {
 	if (PacketTransport) {
 		if (message == (UINT) PacketTransport->Protocol_Event_Message(INVALID_SOCKET) || message == 0x475) {
+#ifdef RA2_MODERN_BUILD
+			if (MTSimHost::Is_Async_Ingress_Guarded()) {
+				MTSimHost::Buffer_Async_Transport_Message(hwnd, message, wParam, lParam);
+				return(0);
+			}
+#endif
 			if (PacketTransport->Message_Handler(hwnd, message, wParam, lParam)) {
 				return(DefWindowProc(hwnd, message, wParam, lParam));
 			} else {
@@ -292,13 +299,35 @@ LRESULT CALLBACK Windows_Procedure(HWND hwnd, UINT message, UINT wParam, LONG lP
 	}
 
 #ifdef RA2_MODERN_BUILD
+	static bool s_MainWindowHadActiveDialog = false;
+	if (hwnd == MainWindow) {
+		if (_dialog_count > 0) {
+			s_MainWindowHadActiveDialog = true;
+		} else if (message != WM_DESTROY
+			&& message != WM_NCDESTROY
+			&& message != WM_SETFOCUS
+			&& message != WM_KILLFOCUS
+			&& message != WM_ACTIVATE
+			&& message != WM_ACTIVATEAPP
+			&& message != WM_NCACTIVATE
+			&& message != WM_ENABLE
+			&& message != WM_PARENTNOTIFY
+			&& message != WM_IME_SETCONTEXT
+			&& message != WM_IME_NOTIFY) {
+			s_MainWindowHadActiveDialog = false;
+		}
+	}
 	LPARAM map_param = lParam;
 	if (MouseCursor && (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ||
 		message == WM_RBUTTONDOWN || message == WM_RBUTTONUP)) {
 		Point2D point = Mouse_Message_Point(hwnd, lParam, MouseCursor);
 		map_param = MAKELPARAM(point.X, point.Y);
 	}
-	Map.Message_Handler(hwnd, message, wParam, map_param);
+	if (MTSimHost::Is_Async_Ingress_Guarded()) {
+		MTSimHost::Buffer_Async_Window_Message(hwnd, message, wParam, map_param);
+	} else {
+		Map.Message_Handler(hwnd, message, wParam, map_param);
+	}
 #else
 	Map.Message_Handler(hwnd, message, wParam, lParam);
 #endif
@@ -508,6 +537,11 @@ LRESULT CALLBACK Windows_Procedure(HWND hwnd, UINT message, UINT wParam, LONG lP
 			break;
 
 		case WM_CLOSE:
+			if (MTSimHost::Request_Deferred_Close(hwnd)) {
+				return 0;
+			}
+			ReadyToQuit = 1;
+			MTSimHost::Shutdown();
 			// WM_QUIT alone leaves the engine's nested menu and focus loops running.
 			DestroyWindow(hwnd);
 			exit(EXIT_SUCCESS); // Runs the registered Prog_End shutdown.
@@ -526,8 +560,29 @@ LRESULT CALLBACK Windows_Procedure(HWND hwnd, UINT message, UINT wParam, LONG lP
 
 		case WM_DESTROY:
 #ifdef RA2_MODERN_BUILD
+		{
+			if (MTSimHost::Should_Defer_Window_Destroy()) {
+				return(0);
+			}
+			int const prev_ready_to_quit = ReadyToQuit;
+			bool const had_active_dialog = s_MainWindowHadActiveDialog || (_dialog_count > 0);
+			s_MainWindowHadActiveDialog = false;
+			MTSimHost::Shutdown();
 			ModernPresenter::Shutdown();
-#endif
+			if (ToolTips != NULL) {
+				delete ToolTips;
+				ToolTips = NULL;
+			}
+			MainWindow = 0;
+			GameActive = 0;
+			ReadyToQuit = 2;
+			MTSimHost::Notify_Terminal_Shutdown();
+			if (prev_ready_to_quit == 0) {
+				MTSimHost::Complete_Unexpected_Window_Destroy(had_active_dialog);
+			}
+			return(0);
+		}
+#else
 			if (ToolTips != NULL) {
 				delete ToolTips;
 				ToolTips = NULL;
@@ -543,6 +598,7 @@ LRESULT CALLBACK Windows_Procedure(HWND hwnd, UINT message, UINT wParam, LONG lP
 					break;
 			}
 			return(0);
+#endif
 
 		case WM_SYSCOMMAND:
 #ifdef RA2_MODERN_BUILD
@@ -571,6 +627,13 @@ LRESULT CALLBACK Windows_Procedure(HWND hwnd, UINT message, UINT wParam, LONG lP
 		case WM_ACTIVATEAPP:
 			if (hwnd == MainWindow && GameInFocus != (wParam != 0)) {
 				GameInFocus = (wParam != 0);
+#ifdef RA2_MODERN_BUILD
+				if (MTSimHost::Is_Async_Ingress_Guarded()) {
+					MTSimHost::Defer_Focus_Change(GameInFocus);
+					SurfacesRestored = true;
+					return(0);
+				}
+#endif
 				if (!GameInFocus) {
 					Focus_Loss();
 					DebugString("Focus lost\n");
@@ -583,13 +646,28 @@ LRESULT CALLBACK Windows_Procedure(HWND hwnd, UINT message, UINT wParam, LONG lP
 			return(0);
 
 		case WM_RBUTTONUP:
+#ifdef RA2_MODERN_BUILD
+			if (!MTSimHost::Is_Async_Ingress_Guarded()) {
+				Map.Set_Scroll_Coasting_Allowed(false);
+			}
+#else
 			Map.Set_Scroll_Coasting_Allowed(false);
+#endif
 			break;
 
 		case WM_MOVING:
 			return(On_WM_MOVING(hwnd, wParam, lParam));
 
 		case WM_MOUSEWHEEL:
+#ifdef RA2_MODERN_BUILD
+			if (MTSimHost::Is_Async_Ingress_Guarded()) {
+				MTSimHost::Buffer_Async_Mouse_Wheel(GET_WHEEL_DELTA_WPARAM(wParam));
+				break;
+			}
+			if (MTSimHost::Should_Block_Live_Mouse_Wheel()) {
+				break;
+			}
+#endif
 			if (!_MouseWheel) {
 				_MouseWheel = true;
 				if (GET_WHEEL_DELTA_WPARAM(wParam) < 0) {
@@ -603,7 +681,9 @@ LRESULT CALLBACK Windows_Procedure(HWND hwnd, UINT message, UINT wParam, LONG lP
 	}
 
 #ifdef RA2_MODERN_BUILD
-	if (Keyboard && Keyboard->Message_Handler(hwnd, message, wParam, lParam)) {
+	if (Keyboard && (MTSimHost::Is_Async_Ingress_Guarded()
+		? MTSimHost::Buffer_Async_Keyboard_Message(hwnd, message, wParam, lParam)
+		: (Keyboard->Message_Handler(hwnd, message, wParam, lParam) != 0))) {
 #else
 	if (Keyboard->Message_Handler(hwnd, message, wParam, lParam)) {
 #endif

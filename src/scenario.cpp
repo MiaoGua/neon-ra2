@@ -4,6 +4,9 @@
 // Derived from Electronic Arts source code; EA's GPL Section 7 terms apply (COPYING.md).
 
 #include "always.h"
+#ifdef RA2_MODERN_BUILD
+#include "mt_async_sim.h"
+#endif
 #include "geometry.h"
 #include "scenario.h"
 #include "_bench.h"
@@ -543,6 +546,12 @@ void Resume_Scenario(void)
 // FUNCTION: GAMEMD 0x00684060
 void __fastcall Hold_Scenario(int seconds)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([=]() { Hold_Scenario(seconds); });
+		return;
+	}
+#endif
 	if (seconds) {
 		Scen->PauseTimer = seconds * 60;
 		if (Scen->IsGamePaused) {
@@ -569,6 +578,12 @@ void __fastcall Hold_Scenario(int seconds)
 // FUNCTION: GAMEMD 0x00684180
 void Release_Scenario(void)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([]() { Release_Scenario(); });
+		return;
+	}
+#endif
 	if (Scen->HoldCount == 0) {
 		return;
 	}
@@ -588,6 +603,12 @@ void Release_Scenario(void)
 // FUNCTION: GAMEMD 0x00684240
 void Lock_Scenario_Input(void)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([]() { Lock_Scenario_Input(); });
+		return;
+	}
+#endif
 	Map.Abort_Drag_Select();
 
 	if (!Get_Mouse_State()) {
@@ -607,6 +628,12 @@ void Lock_Scenario_Input(void)
 // FUNCTION: GAMEMD 0x00684290
 void Unlock_Scenario_Input(void)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([]() { Unlock_Scenario_Input(); });
+		return;
+	}
+#endif
 	if (Scen->IsInputLocked == true) {
 		while (Get_Mouse_State()) {
 			Show_Mouse();
@@ -626,6 +653,12 @@ void Unlock_Scenario_Input(void)
 // FUNCTION: GAMEMD 0x006842F0
 void Toggle_Display_Mode(bool ingame)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([=]() { Toggle_Display_Mode(ingame); });
+		return;
+	}
+#endif
 	if (ingame) {
 		if (VisibleRect.Width != Options.ScreenWidth || VisibleRect.Height != Options.ScreenHeight) {
 			DebugString("Toggle display mode to %d x %d\n", Options.ScreenWidth, Options.ScreenHeight);
@@ -637,6 +670,9 @@ void Toggle_Display_Mode(bool ingame)
 			Change_Display_Mode(Options.ShellWidth, Options.ShellHeight);
 		}
 	}
+#ifdef RA2_MODERN_BUILD
+	MTSimHost::Invalidate_Render_Snapshots();
+#endif
 }
 
 // FUNCTION: GAMEMD 0x00684370

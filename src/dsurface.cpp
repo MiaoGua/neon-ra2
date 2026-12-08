@@ -17,6 +17,7 @@
 #include "misc.h"
 #include "swap.h"
 #ifdef RA2_MODERN_BUILD
+#include "mt_async_sim.h"
 #include "mt_render.h"
 #include "mt_runtime.h"
 #endif
@@ -24,6 +25,7 @@
 #ifdef RA2_MODERN_BUILD
 #include "_surface.h"
 #include "present_dxgi.h"
+#include <atomic>
 #include <climits>
 #include <cstdint>
 #include <vector>
@@ -65,7 +67,10 @@ extern int VideoModeBitsPerPixel;
 extern Surface * Egos_EndCreditsSurface;
 
 namespace {
+std::atomic<std::uint64_t> g_NextCpuSurfaceAllocId{1};
+
 struct CpuSurface : DDSURFACEDESC {
+	std::uint64_t AllocId = g_NextCpuSurfaceAllocId.fetch_add(1, std::memory_order_relaxed);
 	HBITMAP Bitmap = nullptr;
 	HDC DrawingDC = nullptr;
 
@@ -163,6 +168,20 @@ private:
 	LPDIRECTDRAW MovieDevice = nullptr;
 };
 CpuPrimary *primary = nullptr;
+
+struct DSurfaceAllocProbe : DSurface {
+	static DDSURFACEDESC const * Get_Desc(DSurface const * s) { return s->*&DSurfaceAllocProbe::Description; }
+};
+}
+
+std::uint64_t MT_Get_Surface_Alloc_Id(Surface const * surface)
+{
+	auto const * ds = dynamic_cast<DSurface const *>(surface);
+	if (ds == nullptr) {
+		return 0;
+	}
+	auto const * desc = static_cast<CpuSurface const *>(DSurfaceAllocProbe::Get_Desc(ds));
+	return (desc != nullptr) ? desc->AllocId : 0;
 }
 
 #endif
@@ -634,7 +653,9 @@ bool DSurface::Unlock(void) const
 {
 #ifdef RA2_MODERN_BUILD
 	if (LockCount <= 0 || static_cast<CpuSurface *>(Description)->DrawingDC) return false;
-	if (--LockCount == 0 && IsPrimary) return ModernPresenter::Present(Description->lpSurface, Stride());
+	if (--LockCount == 0 && IsPrimary && !MTSimHost::Is_Composing_Primary_Subframe()) {
+		return ModernPresenter::Present(Description->lpSurface, Stride());
+	}
 	return true;
 #else
 	Restore_Surface(this);
@@ -743,16 +764,16 @@ bool DSurface::Blit_From(Rect const & dcliprect, Rect const & destrect, Surface 
 			non_overlapping = !(d_lo < s_hi && s_lo < d_hi);
 		}
 		if (non_overlapping && draw.Height >= 32 && int64_t(draw.Width) * draw.Height >= 131072 &&
-			MTRuntime::Is_Render_Active() && !MTRuntime::In_Parallel_Region() && MTRuntime::Worker_Count() > 1) {
-			int const chunks = min(draw.Height / 16, MTRuntime::Worker_Count() * 2);
+			MTRuntime::Is_Render_Pool_Active() && !MTRuntime::In_Parallel_Region() && MTRuntime::Render_Worker_Count() > 1) {
+			int const chunks = min(draw.Height / 16, MTRuntime::Render_Worker_Count() * 2);
 			if (dpitch > 0 && dpitch == draw.Width && spitch == draw.Width) {
-				MTRuntime::Parallel_For(chunks, 1, [&](int c0, int c1, int) {
+				MTRuntime::Render_Parallel_For(chunks, 1, [&](int c0, int c1, int) {
 					int const y0 = static_cast<int>((int64_t(c0) * draw.Height) / chunks);
 					int const y1 = static_cast<int>((int64_t(c1) * draw.Height) / chunks);
 					memcpy(dst + ptrdiff_t(y0) * dpitch, pixels + ptrdiff_t(y0) * spitch, size_t(y1 - y0) * row_bytes);
 				});
 			} else {
-				MTRuntime::Parallel_For(chunks, 1, [&](int c0, int c1, int) {
+				MTRuntime::Render_Parallel_For(chunks, 1, [&](int c0, int c1, int) {
 					int const y0 = static_cast<int>((int64_t(c0) * draw.Height) / chunks);
 					int const y1 = static_cast<int>((int64_t(c1) * draw.Height) / chunks);
 					for (int y = y0; y < y1; ++y) {
@@ -804,7 +825,7 @@ bool DSurface::Blit_From(Rect const & dcliprect, Rect const & destrect, Surface 
 		}
 	}
 	if (&ssource != primary) ssource.Unlock();
-	if (IsPrimary && !Is_Locked()) {
+	if (IsPrimary && !Is_Locked() && !MTSimHost::Is_Composing_Primary_Subframe()) {
 		RECT dirty = {draw.X, draw.Y, draw.X + draw.Width, draw.Y + draw.Height};
 		return ModernPresenter::Present(Description->lpSurface, Stride(), &dirty);
 	}
@@ -860,6 +881,16 @@ bool DSurface::Blit_From(Rect const & dcliprect, Rect const & destrect, Surface 
 // FUNCTION: GAMEMD 0x004BB5F0
 bool DSurface::Fill_Rect(Rect const & fillrect, int color)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTRenderQueue::Is_Recording(this) && Bytes_Per_Pixel() == 2) {
+		if (!fillrect.Is_Valid()) return false;
+		Rect const frect = Intersect(fillrect, Get_Rect());
+		if (!frect.Is_Valid()) return false;
+		if (MTRenderQueue::Try_Enqueue_Fill_Rect(*this, frect, static_cast<unsigned short>(color))) {
+			return true;
+		}
+	}
+#endif
 	return(DSurface::Fill_Rect(Get_Rect(), fillrect, color));
 }
 
@@ -867,6 +898,15 @@ bool DSurface::Fill_Rect(Rect const & fillrect, int color)
 bool DSurface::Fill_Rect(Rect const & cliprect, Rect const & fillrect, int color)
 {
 #ifdef RA2_MODERN_BUILD
+	if (MTRenderQueue::Is_Recording(this) && Bytes_Per_Pixel() == 2) {
+		if (!fillrect.Is_Valid()) return false;
+		Rect const crect = Intersect(cliprect, Get_Rect());
+		Rect const frect = Intersect(fillrect.Bias_To(cliprect), crect);
+		if (!frect.Is_Valid()) return false;
+		if (MTRenderQueue::Try_Enqueue_Fill_Rect(*this, frect, static_cast<unsigned short>(color))) {
+			return true;
+		}
+	}
 	if (MTRenderQueue::Should_Auto_Flush(this)) MTRenderQueue::Flush();
 	return BASECLASS::Fill_Rect(cliprect, fillrect, color);
 #else
@@ -1314,9 +1354,511 @@ bool DSurface::Draw_Depth_Glow_Line(Rect const & cliprect, Point2D const & start
 
 int __fastcall Brighten_Hicolor_Pixel(RGBClass const * rgb, int red_add, int green_add, int blue_add);
 
+#ifdef RA2_MODERN_BUILD
+bool MT_Rasterize_Depth_Antialiased_Line(
+	Surface & surface,
+	Rect const & cliprect,
+	Point2D const & startpoint,
+	Point2D const & endpoint,
+	RGBClass & color,
+	int start_depth,
+	int end_depth,
+	bool write_depth,
+	bool blend_red,
+	bool blend_green,
+	bool blend_blue,
+	float intensity,
+	int z_bias_x,
+	int z_bounds_y,
+	int a_bias_x,
+	int a_bounds_y,
+	Rect const * neighbor_bounds)
+{
+	if (DepthBuffer == NULL || AlphaBuffer == NULL || surface.Bytes_Per_Pixel() != 2) {
+		return(false);
+	}
+
+	static int GradientTable[257];
+	static bool onetime = false;
+	int r1, g1, b1, r2, g2, b2;
+
+	if (!onetime) {
+		onetime = true;
+		for (int i = 0; i <= 256; i++) {
+			GradientTable[i] = (int)((pow((double)i / 128.0 - 1.0, 3.0) + 1.0) * 128.0);
+		}
+	}
+
+	Rect surfrect = surface.Get_Rect();
+	surfrect.X += 1;
+	surfrect.Y += 1;
+	surfrect.Width -= 2;
+	surfrect.Height -= 2;
+
+	Rect clip = Intersect(cliprect, surfrect);
+	if (!clip.Is_Valid()) {
+		return(false);
+	}
+
+	int red = color.Get_Red();
+	int green = color.Get_Green();
+	int blue = color.Get_Blue();
+
+	Point2D start = Bias_To(startpoint, clip);
+	Point2D end = Bias_To(endpoint, clip);
+	int astart = start_depth;
+	int aend = end_depth;
+	if (start.X > end.X) {
+		swap(start, end);
+		astart = end_depth;
+		aend = start_depth;
+	}
+
+	Point2D origend = end;
+	int px = start.X;
+	int py = start.Y;
+
+	if (!Clip_Line_To_Rect(start, end, clip)) {
+		return(false);
+	}
+
+	int alpha_end = aend;
+	int alpha_start = astart;
+
+	if (end.X != origend.X || end.Y != origend.Y) {
+		unsigned int amount = abs((int)((double)Distance(Point2D(px, py), end) / (double)Distance(Point2D(px, py), origend) * (double)(astart - aend)));
+		if (astart < aend) {
+			alpha_end = astart + amount;
+		} else {
+			alpha_end = astart - amount;
+		}
+	}
+
+	if (start.X != px || start.Y != py) {
+		unsigned int amount = abs((int)((double)Distance(start, origend) / (double)Distance(Point2D(px, py), origend) * (double)(astart - aend)));
+		if (aend > astart) {
+			alpha_start = aend - amount;
+		} else {
+			alpha_start = aend + amount;
+		}
+	}
+
+	Point2D z_pt(start.X + z_bias_x, start.Y - z_bounds_y);
+	Point2D a_pt(start.X + a_bias_x, start.Y - a_bounds_y);
+	int zwidth = DepthBuffer->Get_Buffer_Width();
+	int awidth = AlphaBuffer->Get_Buffer_Width();
+	if (z_pt.X < 0 || z_pt.X >= zwidth || a_pt.X < 0 || a_pt.X >= awidth) {
+		return(false);
+	}
+
+	void * buffer = surface.Lock(start);
+	if (buffer == NULL) {
+		return(false);
+	}
+
+	unsigned short * zbuffer = (unsigned short *)DepthBuffer->Get_Buffer_Offset(z_pt);
+	unsigned short * abuffer = (unsigned short *)AlphaBuffer->Get_Buffer_Offset(a_pt);
+	unsigned short z = (unsigned short)(alpha_start + (short)(DepthBuffer->Get_Bounds().Y + DepthBuffer->Get_Scroll()) - clip.Y - start.Y);
+	int zwrap = -1;
+
+	int dx = end.X - start.X;
+	int xcount = dx;
+	int dy = end.Y - start.Y;
+	int adelta = alpha_end - alpha_start;
+
+	int pitch = surface.Stride();
+	if (dy < 0) {
+		pitch = -pitch;
+		zwidth = -zwidth;
+		zwrap = 1;
+	}
+
+	int astep = (adelta < 0) ? -1 : 1;
+	int abs_dy = abs(dy);
+	int half_pitch = pitch / 2;
+	int abs_adelta = abs(adelta);
+	int dy2 = 2 * abs_dy;
+	int adelta2 = 2 * abs_adelta;
+
+	if (dx == 0 && abs_dy == 0) {
+		surface.Unlock();
+		return(false);
+	}
+
+	int const y_step = (dy < 0) ? -1 : 1;
+
+	if (abs_adelta > dx && abs_adelta > abs_dy) {
+		int weight = 256;
+		if (dx > abs_dy) {
+			int grad = (int)((double)abs_dy / (double)xcount * 256.0);
+			int xoff = 0;
+			int cur_y = start.Y;
+			if (dx > 0) {
+				do {
+					int cov = *abuffer;
+					if (z < *zbuffer && cov) {
+						int lidx = (int)((double)weight * intensity);
+						int oidx = (int)((double)(256 - weight) * intensity);
+						int f1 = GradientTable[lidx];
+						int bk1 = GradientTable[256 - lidx];
+						int f2 = GradientTable[oidx];
+						int bk2 = GradientTable[256 - oidx];
+
+						bool const neighbor_ok = (neighbor_bounds == nullptr)
+							|| neighbor_bounds->Is_Point_Within(Point2D(start.X + xoff, cur_y + y_step));
+						unsigned short const line_px = *(unsigned short *)((char *)buffer + 2 * xoff);
+						unsigned short const neighbor_px = neighbor_ok
+							? ((unsigned short *)buffer)[xoff + half_pitch]
+							: line_px;
+						RGBClass line = DSurface::Deconstruct_Hicolor_Pixel(line_px);
+						RGBClass neighbor = DSurface::Deconstruct_Hicolor_Pixel(neighbor_px);
+
+						r1 = neighbor.Get_Red();
+						g1 = neighbor.Get_Green();
+						b1 = neighbor.Get_Blue();
+						r2 = line.Get_Red();
+						g2 = line.Get_Green();
+						b2 = line.Get_Blue();
+						if (blend_red) {
+							r1 = (cov * (red * f1 + r1 * bk1)) >> 15;
+							r2 = (cov * (red * f2 + r2 * bk2)) >> 15;
+						}
+						if (blend_green) {
+							g1 = (cov * (green * f1 + g1 * bk1)) >> 15;
+							g2 = (cov * (green * f2 + g2 * bk2)) >> 15;
+						}
+						if (blend_blue) {
+							b1 = (cov * (blue * f1 + b1 * bk1)) >> 15;
+							b2 = (cov * (blue * f2 + b2 * bk2)) >> 15;
+						}
+
+						*(unsigned short *)((char *)buffer + 2 * xoff) = (unsigned short)DSurface::Build_Hicolor_Pixel(MIN(255, r1), MIN(255, g1), MIN(255, b1));
+						if (neighbor_ok) {
+							((unsigned short *)buffer)[xoff + half_pitch] = (unsigned short)DSurface::Build_Hicolor_Pixel(MIN(255, r2), MIN(255, g2), MIN(255, b2));
+						}
+						if (write_depth) {
+							*zbuffer = z;
+						}
+					}
+
+					weight -= grad;
+					if (weight < 0) {
+						weight += 256;
+						buffer = (unsigned char *)buffer + pitch;
+						cur_y += y_step;
+						zbuffer += zwidth;
+						abuffer += zwidth;
+						zbuffer = (zwidth > 0) ? Blit_Wrap_Z_Buffer(zbuffer) : DepthBuffer->Wrap_Underflow(zbuffer);
+						abuffer = (zwidth > 0) ? Blit_Wrap_A_Buffer(abuffer) : AlphaBuffer->Wrap_Underflow(abuffer);
+						z += zwrap;
+					}
+
+					xoff++;
+					zbuffer++;
+					zbuffer = Blit_Wrap_Z_Buffer(zbuffer);
+					abuffer++;
+					abuffer = Blit_Wrap_A_Buffer(abuffer);
+					z += astep;
+					xoff++;
+				} while (xoff < xcount);
+			}
+		} else {
+			int grad = (int)((double)xcount / (double)abs_dy * 256.0);
+			if (abs_dy > 0) {
+				int yadjust = zwrap + astep;
+				int byteoff = 0;
+				int cur_x = start.X;
+				int cur_y = start.Y;
+				int neg_grad = -grad;
+				int otherweight = 0;
+				int i = abs_dy;
+				do {
+					int cov = *abuffer;
+					if (z < *zbuffer && cov) {
+						int lidx = (int)((double)weight * intensity);
+						int oidx = (int)((double)otherweight * intensity);
+						int f1 = GradientTable[lidx];
+						int bk1 = GradientTable[256 - lidx];
+						int f2 = GradientTable[oidx];
+						int bk2 = GradientTable[256 - oidx];
+
+						bool const neighbor_ok = (neighbor_bounds == nullptr)
+							|| neighbor_bounds->Is_Point_Within(Point2D(cur_x + 1, cur_y));
+						unsigned short const line_px = *(unsigned short *)((char *)buffer + byteoff);
+						unsigned short const neighbor_px = neighbor_ok
+							? *(unsigned short *)((char *)buffer + byteoff + 2)
+							: line_px;
+						RGBClass line = DSurface::Deconstruct_Hicolor_Pixel(line_px);
+						RGBClass neighbor = DSurface::Deconstruct_Hicolor_Pixel(neighbor_px);
+
+						r1 = line.Get_Red();
+						g1 = line.Get_Green();
+						b1 = line.Get_Blue();
+						r2 = neighbor.Get_Red();
+						g2 = neighbor.Get_Green();
+						b2 = neighbor.Get_Blue();
+						if (blend_red) {
+							r1 = (cov * (red * f1 + r1 * bk1)) >> 15;
+							r2 = (cov * (red * f2 + r2 * bk2)) >> 15;
+						}
+						if (blend_green) {
+							g1 = (cov * (green * f1 + g1 * bk1)) >> 15;
+							g2 = (cov * (green * f2 + g2 * bk2)) >> 15;
+						}
+						if (blend_blue) {
+							b1 = (cov * (blue * f1 + b1 * bk1)) >> 15;
+							b2 = (cov * (blue * f2 + b2 * bk2)) >> 15;
+						}
+
+						unsigned short * pixel = (unsigned short *)((char *)buffer + byteoff);
+						pixel[0] = (unsigned short)DSurface::Build_Hicolor_Pixel(MIN(255, r1), MIN(255, g1), MIN(255, b1));
+						if (neighbor_ok) {
+							pixel[1] = (unsigned short)DSurface::Build_Hicolor_Pixel(MIN(255, r2), MIN(255, g2), MIN(255, b2));
+						}
+						if (write_depth) {
+							*zbuffer = z;
+						}
+					}
+
+					weight -= grad;
+					otherweight -= neg_grad;
+					if (otherweight > 256) {
+						weight += 256;
+						otherweight -= 256;
+						byteoff += 2;
+						++cur_x;
+						zbuffer++;
+						zbuffer = Blit_Wrap_Z_Buffer(zbuffer);
+						abuffer++;
+						abuffer = Blit_Wrap_A_Buffer(abuffer);
+					}
+
+					buffer = (unsigned char *)buffer + pitch;
+					cur_y += y_step;
+					zbuffer += zwidth;
+					abuffer += zwidth;
+					zbuffer = (zwidth > 0) ? Blit_Wrap_Z_Buffer(zbuffer) : DepthBuffer->Wrap_Underflow(zbuffer);
+					abuffer = (zwidth > 0) ? Blit_Wrap_A_Buffer(abuffer) : AlphaBuffer->Wrap_Underflow(abuffer);
+					z += yadjust;
+					i--;
+				} while (i != 0);
+			}
+		}
+	} else {
+		int weight = 256;
+		if (dx > abs_dy) {
+			int dx2 = xcount << 1;
+			int adda = adelta2 - dx;
+			int grad = (int)((double)abs_dy / (double)xcount * 256.0);
+			int xoff = 0;
+			int cur_y = start.Y;
+			if (dx > 0) {
+				int neg_grad = -grad;
+				int neighoff = 2 * half_pitch;
+				int otherweight = 0;
+				do {
+					int cov = *abuffer;
+					if (z < *zbuffer && cov) {
+						int lidx = (int)((double)weight * intensity);
+						int oidx = (int)((double)otherweight * intensity);
+						int f1 = GradientTable[lidx];
+						int bk1 = GradientTable[256 - lidx];
+						int f2 = GradientTable[oidx];
+						int bk2 = GradientTable[256 - oidx];
+
+						bool const neighbor_ok = (neighbor_bounds == nullptr)
+							|| neighbor_bounds->Is_Point_Within(Point2D(start.X + xoff, cur_y + y_step));
+						unsigned short const line_px = *(unsigned short *)((char *)buffer + 2 * xoff);
+						unsigned short const neighbor_px = neighbor_ok
+							? *(unsigned short *)((char *)buffer + neighoff)
+							: line_px;
+						RGBClass line = DSurface::Deconstruct_Hicolor_Pixel(line_px);
+						RGBClass neighbor = DSurface::Deconstruct_Hicolor_Pixel(neighbor_px);
+
+						r1 = neighbor.Get_Red();
+						g1 = neighbor.Get_Green();
+						b1 = neighbor.Get_Blue();
+						r2 = line.Get_Red();
+						g2 = line.Get_Green();
+						b2 = line.Get_Blue();
+						if (blend_red) {
+							r1 = (cov * (red * f1 + r1 * bk1)) >> 15;
+							r2 = (cov * (red * f2 + r2 * bk2)) >> 15;
+						}
+						if (blend_green) {
+							g1 = (cov * (green * f1 + g1 * bk1)) >> 15;
+							g2 = (cov * (green * f2 + g2 * bk2)) >> 15;
+						}
+						if (blend_blue) {
+							b1 = (cov * (blue * f1 + b1 * bk1)) >> 15;
+							b2 = (cov * (blue * f2 + b2 * bk2)) >> 15;
+						}
+
+						*(unsigned short *)((char *)buffer + 2 * xoff) = (unsigned short)DSurface::Build_Hicolor_Pixel(MIN(255, r1), MIN(255, g1), MIN(255, b1));
+						if (neighbor_ok) {
+							*(unsigned short *)((char *)buffer + neighoff) = (unsigned short)DSurface::Build_Hicolor_Pixel(MIN(255, r2), MIN(255, g2), MIN(255, b2));
+						}
+						if (write_depth) {
+							*zbuffer = z;
+						}
+					}
+
+					weight -= grad;
+					otherweight -= neg_grad;
+					if (otherweight > 256) {
+						weight += 256;
+						otherweight -= 256;
+						buffer = (unsigned char *)buffer + pitch;
+						cur_y += y_step;
+						zbuffer += zwidth;
+						abuffer += zwidth;
+						zbuffer = (zwidth > 0) ? Blit_Wrap_Z_Buffer(zbuffer) : DepthBuffer->Wrap_Underflow(zbuffer);
+						abuffer = (zwidth > 0) ? Blit_Wrap_A_Buffer(abuffer) : AlphaBuffer->Wrap_Underflow(abuffer);
+						z += zwrap;
+					}
+
+					if (adda > 0) {
+						z += astep;
+						adda -= dx2;
+					}
+
+					adda += adelta2;
+					zbuffer++;
+					zbuffer = Blit_Wrap_Z_Buffer(zbuffer);
+					abuffer++;
+					abuffer = Blit_Wrap_A_Buffer(abuffer);
+					xoff++;
+					neighoff += 2;
+				} while (xoff < xcount);
+			}
+		} else {
+			int adda = adelta2 - abs_dy;
+			int grad = (int)((double)xcount / (double)abs_dy * 256.0);
+			if (abs_dy > 0) {
+				int byteoff = 0;
+				int cur_x = start.X;
+				int cur_y = start.Y;
+				int neg_grad = -grad;
+				int otherweight = 0;
+				int i = abs_dy;
+				do {
+					int cov = *abuffer;
+					if (z < *zbuffer && cov) {
+						int lidx = (int)((double)weight * intensity);
+						int oidx = (int)((double)otherweight * intensity);
+						int f1 = GradientTable[lidx];
+						int bk1 = GradientTable[256 - lidx];
+						int f2 = GradientTable[oidx];
+						int bk2 = GradientTable[256 - oidx];
+
+						bool const neighbor_ok = (neighbor_bounds == nullptr)
+							|| neighbor_bounds->Is_Point_Within(Point2D(cur_x + 1, cur_y));
+						unsigned short const line_px = *(unsigned short *)((char *)buffer + byteoff);
+						unsigned short const neighbor_px = neighbor_ok
+							? *(unsigned short *)((char *)buffer + byteoff + 2)
+							: line_px;
+						RGBClass line = DSurface::Deconstruct_Hicolor_Pixel(line_px);
+						RGBClass neighbor = DSurface::Deconstruct_Hicolor_Pixel(neighbor_px);
+
+						r1 = line.Get_Red();
+						g1 = line.Get_Green();
+						b1 = line.Get_Blue();
+						r2 = neighbor.Get_Red();
+						g2 = neighbor.Get_Green();
+						b2 = neighbor.Get_Blue();
+						if (blend_red) {
+							r1 = (cov * (red * f1 + r1 * bk1)) >> 15;
+							r2 = (cov * (red * f2 + r2 * bk2)) >> 15;
+						}
+						if (blend_green) {
+							g1 = (cov * (green * f1 + g1 * bk1)) >> 15;
+							g2 = (cov * (green * f2 + g2 * bk2)) >> 15;
+						}
+						if (blend_blue) {
+							b1 = (cov * (blue * f1 + b1 * bk1)) >> 15;
+							b2 = (cov * (blue * f2 + b2 * bk2)) >> 15;
+						}
+
+						unsigned short * pixel = (unsigned short *)((char *)buffer + byteoff);
+						pixel[0] = (unsigned short)DSurface::Build_Hicolor_Pixel(MIN(255, r1), MIN(255, g1), MIN(255, b1));
+						if (neighbor_ok) {
+							pixel[1] = (unsigned short)DSurface::Build_Hicolor_Pixel(MIN(255, r2), MIN(255, g2), MIN(255, b2));
+						}
+						if (write_depth) {
+							*zbuffer = z;
+						}
+					}
+
+					weight -= grad;
+					otherweight -= neg_grad;
+					if (otherweight > 256) {
+						weight += 256;
+						otherweight -= 256;
+						byteoff += 2;
+						++cur_x;
+						zbuffer++;
+						zbuffer = Blit_Wrap_Z_Buffer(zbuffer);
+						abuffer++;
+						abuffer = Blit_Wrap_A_Buffer(abuffer);
+					}
+
+					if (adda > 0) {
+						z += astep;
+						adda -= dy2;
+					}
+
+					adda += adelta2;
+					buffer = (unsigned char *)buffer + pitch;
+					cur_y += y_step;
+					zbuffer += zwidth;
+					zbuffer = (zwidth > 0) ? Blit_Wrap_Z_Buffer(zbuffer) : DepthBuffer->Wrap_Underflow(zbuffer);
+					abuffer += zwidth;
+					abuffer = (zwidth > 0) ? Blit_Wrap_A_Buffer(abuffer) : AlphaBuffer->Wrap_Underflow(abuffer);
+					z += zwrap;
+					i--;
+				} while (i != 0);
+			}
+		}
+	}
+
+	surface.Unlock();
+	return(true);
+}
+#endif
 // FUNCTION: GAMEMD 0x004BC750
 bool DSurface::Draw_Depth_Antialiased_Line(Rect const & cliprect, Point2D const & startpoint, Point2D const & endpoint, RGBClass & color, int start_depth, int end_depth, bool write_depth, bool blend_red, bool blend_green, bool blend_blue, float intensity)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTRenderQueue::Is_Recording(this) &&
+		MTRenderQueue::Try_Enqueue_Depth_Antialiased_Line(
+			*this, cliprect, startpoint, endpoint, color, start_depth, end_depth,
+			write_depth, blend_red, blend_green, blend_blue, intensity)) {
+		return true;
+	}
+	if (MTRenderQueue::Should_Auto_Flush(this)) {
+		MTRenderQueue::Flush();
+	}
+	if (DepthBuffer == NULL || AlphaBuffer == NULL) {
+		return false;
+	}
+	return MT_Rasterize_Depth_Antialiased_Line(
+		*this,
+		cliprect,
+		startpoint,
+		endpoint,
+		color,
+		start_depth,
+		end_depth,
+		write_depth,
+		blend_red,
+		blend_green,
+		blend_blue,
+		intensity,
+		0,
+		DepthBuffer->Get_Bounds().Y,
+		-AlphaBuffer->Get_Bounds().X,
+		AlphaBuffer->Get_Bounds().Y);
+#endif
 	static int GradientTable[257];
 	static bool onetime = false;
 	int r1, g1, b1, r2, g2, b2;
@@ -2608,6 +3150,16 @@ bool DSurface::Draw_Ping_Pong_Gradient_Line(Rect const & cliprect, Point2D const
 // FUNCTION: GAMEMD 0x004BFD30
 bool DSurface::Draw_Depth_Shaded_Line(Rect const & cliprect, Point2D const & startpoint, Point2D const & endpoint, unsigned color, int start_depth, int end_depth, bool write_depth)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTRenderQueue::Is_Recording(this) &&
+		MTRenderQueue::Try_Enqueue_Depth_Shaded_Line(
+			*this, cliprect, startpoint, endpoint, color, start_depth, end_depth, write_depth)) {
+		return true;
+	}
+	if (MTRenderQueue::Should_Auto_Flush(this)) {
+		MTRenderQueue::Flush();
+	}
+#endif
 	Rect clipped_rect = Intersect(cliprect, Get_Rect());
 	if (clipped_rect.Width == 0 && clipped_rect.Height == 0) {
 		return(false);

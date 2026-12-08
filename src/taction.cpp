@@ -5,6 +5,9 @@
 
 #define INCLUDE_COM
 #include "always.h"
+#ifdef RA2_MODERN_BUILD
+#include "mt_async_sim.h"
+#endif
 #include "geometry.h"
 #include "taction.h"
 #include "_keyboar.h"
@@ -681,22 +684,52 @@ bool TActionClass::TAction_WAKEUP_GROUP(HouseClass * , ObjectClass * , TriggerCl
 }
 
 // FUNCTION: GAMEMD 0x006E0440
+#ifdef RA2_MODERN_BUILD
+bool TActionClass::TAction_ANNOUNCE_WIN(HouseClass * house, ObjectClass * object, TriggerClass * trig, Cell const & cell)
+{
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		bool res = false;
+		MTSimHost::Run_On_Main_Thread([&]() { res = this->TAction_ANNOUNCE_WIN(house, object, trig, cell); });
+		return res;
+	}
+#else
 bool TActionClass::TAction_ANNOUNCE_WIN(HouseClass * , ObjectClass * , TriggerClass * , Cell const & )
 {
+#endif
 	PlayerPtr->Flag_To_Win(true);
 	return(true);
 }
 
 // FUNCTION: GAMEMD 0x006E0460
+#ifdef RA2_MODERN_BUILD
+bool TActionClass::TAction_ANNOUNCE_LOSE(HouseClass * house, ObjectClass * object, TriggerClass * trig, Cell const & cell)
+{
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		bool res = false;
+		MTSimHost::Run_On_Main_Thread([&]() { res = this->TAction_ANNOUNCE_LOSE(house, object, trig, cell); });
+		return res;
+	}
+#else
 bool TActionClass::TAction_ANNOUNCE_LOSE(HouseClass * , ObjectClass * , TriggerClass * , Cell const & )
 {
+#endif
 	PlayerPtr->Flag_To_Lose(true);
 	return(true);
 }
 
 // FUNCTION: GAMEMD 0x006E0480
+#ifdef RA2_MODERN_BUILD
+bool TActionClass::TAction_FORCE_END(HouseClass * house, ObjectClass * object, TriggerClass * trig, Cell const & cell)
+{
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		bool res = false;
+		MTSimHost::Run_On_Main_Thread([&]() { res = this->TAction_FORCE_END(house, object, trig, cell); });
+		return res;
+	}
+#else
 bool TActionClass::TAction_FORCE_END(HouseClass * , ObjectClass * , TriggerClass * , Cell const & )
 {
+#endif
 	PlayerPtr->Flag_To_End();
 	return(true);
 }
@@ -1173,8 +1206,19 @@ bool TActionClass::TAction_SET_TIMER_TEXT(HouseClass * , ObjectClass * , Trigger
 }
 
 // FUNCTION: GAMEMD 0x006E16D0
+#ifdef RA2_MODERN_BUILD
+bool TActionClass::TAction_PLAY_MOVIE(HouseClass * house, ObjectClass * object, TriggerClass * trig, Cell const & cell)
+{
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		bool res = false;
+		MTSimHost::Run_On_Main_Thread([&]() { res = this->TAction_PLAY_MOVIE(house, object, trig, cell); });
+		return res;
+	}
+	MTSimHost::Invalidate_Render_Snapshots();
+#else
 bool TActionClass::TAction_PLAY_MOVIE(HouseClass * , ObjectClass * , TriggerClass * , Cell const & )
 {
+#endif
 	Load_Interface_Art();
 	MouseCursor->Release_Mouse();
 	Toggle_Display_Mode(false);
@@ -1186,19 +1230,42 @@ bool TActionClass::TAction_PLAY_MOVIE(HouseClass * , ObjectClass * , TriggerClas
 	Toggle_Display_Mode(true);
 	MouseCursor->Capture_Mouse();
 	Free_Interface_Art();
+#ifdef RA2_MODERN_BUILD
+	MTSimHost::Invalidate_Render_Snapshots();
+#endif
 	return(true);
 }
 
 // FUNCTION: GAMEMD 0x006E1720
+#ifdef RA2_MODERN_BUILD
+bool TActionClass::TAction_PLAY_INGAME_MOVIE(HouseClass * house, ObjectClass * object, TriggerClass * trig, Cell const & cell)
+{
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		bool res = false;
+		MTSimHost::Run_On_Main_Thread([&]() { res = this->TAction_PLAY_INGAME_MOVIE(house, object, trig, cell); });
+		return res;
+	}
+#else
 bool TActionClass::TAction_PLAY_INGAME_MOVIE(HouseClass * , ObjectClass * , TriggerClass * , Cell const & )
 {
+#endif
 	Play_Ingame_Movie(Data.Movie, false);
 	return(true);
 }
 
 // FUNCTION: GAMEMD 0x006E1740
+#ifdef RA2_MODERN_BUILD
+bool TActionClass::TAction_PLAY_INGAME_MOVIE_PAUSE(HouseClass * house, ObjectClass * object, TriggerClass * trig, Cell const & cell)
+{
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		bool res = false;
+		MTSimHost::Run_On_Main_Thread([&]() { res = this->TAction_PLAY_INGAME_MOVIE_PAUSE(house, object, trig, cell); });
+		return res;
+	}
+#else
 bool TActionClass::TAction_PLAY_INGAME_MOVIE_PAUSE(HouseClass * , ObjectClass * , TriggerClass * , Cell const & )
 {
+#endif
 	Play_Ingame_Movie(Data.Movie, true);
 	return(true);
 }
@@ -1355,8 +1422,18 @@ bool TActionClass::TAction_DZ(HouseClass * , ObjectClass * , TriggerClass * , Ce
 }
 
 // FUNCTION: GAMEMD 0x006E1DC0
+#ifdef RA2_MODERN_BUILD
+bool TActionClass::TAction_WIN(HouseClass * house, ObjectClass * object, TriggerClass * trig, Cell const & cell)
+{
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		bool res = false;
+		MTSimHost::Run_On_Main_Thread([&]() { res = this->TAction_WIN(house, object, trig, cell); });
+		return res;
+	}
+#else
 bool TActionClass::TAction_WIN(HouseClass * , ObjectClass * , TriggerClass * , Cell const & )
 {
+#endif
 	if (Data.House == PlayerPtr->Class->House) {
 		PlayerPtr->Flag_To_Win();
 	} else {
@@ -1366,8 +1443,18 @@ bool TActionClass::TAction_WIN(HouseClass * , ObjectClass * , TriggerClass * , C
 }
 
 // FUNCTION: GAMEMD 0x006E1E00
+#ifdef RA2_MODERN_BUILD
+bool TActionClass::TAction_LOSE(HouseClass * house, ObjectClass * object, TriggerClass * trig, Cell const & cell)
+{
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		bool res = false;
+		MTSimHost::Run_On_Main_Thread([&]() { res = this->TAction_LOSE(house, object, trig, cell); });
+		return res;
+	}
+#else
 bool TActionClass::TAction_LOSE(HouseClass * , ObjectClass * , TriggerClass * , Cell const & )
 {
+#endif
 	if (Data.House != PlayerPtr->Class->House) {
 		PlayerPtr->Flag_To_Win();
 	} else {
@@ -1499,8 +1586,18 @@ bool TActionClass::TAction_CHANGE_ZOOM(HouseClass * , ObjectClass * , TriggerCla
 }
 
 // FUNCTION: GAMEMD 0x006E21E0
+#ifdef RA2_MODERN_BUILD
+bool TActionClass::TAction_RESIZE_PLAYER_VIEW(HouseClass * house, ObjectClass * object, TriggerClass * trig, Cell const & cell)
+{
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		bool res = false;
+		MTSimHost::Run_On_Main_Thread([&]() { res = this->TAction_RESIZE_PLAYER_VIEW(house, object, trig, cell); });
+		return res;
+	}
+#else
 bool TActionClass::TAction_RESIZE_PLAYER_VIEW(HouseClass * , ObjectClass * , TriggerClass * , Cell const & )
 {
+#endif
 	Map.LocalRect = TriggerRect;
 	Map.Reset_Radar();
 
@@ -1605,8 +1702,18 @@ bool TActionClass::TAction_ION_STORM_STOP(HouseClass * , ObjectClass * , Trigger
 }
 
 // FUNCTION: GAMEMD 0x006E2660
+#ifdef RA2_MODERN_BUILD
+bool TActionClass::TAction_CLEAR_MODES(HouseClass * house, ObjectClass * object, TriggerClass * trig, Cell const & cell)
+{
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		bool res = false;
+		MTSimHost::Run_On_Main_Thread([&]() { res = this->TAction_CLEAR_MODES(house, object, trig, cell); });
+		return res;
+	}
+#else
 bool TActionClass::TAction_CLEAR_MODES(HouseClass * , ObjectClass * , TriggerClass * , Cell const & )
 {
+#endif
 	Map.PendingObjectPtr = NULL;
 	Map.PendingObject = NULL;
 	Map.PendingHouse = (HousesType)-1;
@@ -1621,8 +1728,18 @@ bool TActionClass::TAction_CLEAR_MODES(HouseClass * , ObjectClass * , TriggerCla
 }
 
 // FUNCTION: GAMEMD 0x006E26C0
+#ifdef RA2_MODERN_BUILD
+bool TActionClass::TAction_UNLOCK_INPUT(HouseClass * house, ObjectClass * object, TriggerClass * trig, Cell const & cell)
+{
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		bool res = false;
+		MTSimHost::Run_On_Main_Thread([&]() { res = this->TAction_UNLOCK_INPUT(house, object, trig, cell); });
+		return res;
+	}
+#else
 bool TActionClass::TAction_UNLOCK_INPUT(HouseClass * , ObjectClass * , TriggerClass * , Cell const & )
 {
+#endif
 	Unlock_Scenario_Input();
 	return(true);
 }
@@ -1665,8 +1782,19 @@ bool TActionClass::TAction_CENTER_ON_BASE(HouseClass * , ObjectClass * , Trigger
 }
 
 // FUNCTION: GAMEMD 0x006E2860
+#ifdef RA2_MODERN_BUILD
+bool TActionClass::TAction_ZOOM_IN(HouseClass * house, ObjectClass * object, TriggerClass * trig, Cell const & cell)
+{
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		bool res = false;
+		MTSimHost::Run_On_Main_Thread([&]() { res = this->TAction_ZOOM_IN(house, object, trig, cell); });
+		return res;
+	}
+	MTSimHost::Discard_Render_Snapshots();
+#else
 bool TActionClass::TAction_ZOOM_IN(HouseClass * , ObjectClass * , TriggerClass * , Cell const & )
 {
+#endif
 	TacticalMap->ZoomFactor = Rule->ZoomInFactor;
 #ifdef RA2_MODERN_BUILD
 	IgnoreInput = true;
@@ -1685,8 +1813,19 @@ bool TActionClass::TAction_ZOOM_IN(HouseClass * , ObjectClass * , TriggerClass *
 }
 
 // FUNCTION: GAMEMD 0x006E28E0
+#ifdef RA2_MODERN_BUILD
+bool TActionClass::TAction_ZOOM_OUT(HouseClass * house, ObjectClass * object, TriggerClass * trig, Cell const & cell)
+{
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		bool res = false;
+		MTSimHost::Run_On_Main_Thread([&]() { res = this->TAction_ZOOM_OUT(house, object, trig, cell); });
+		return res;
+	}
+	MTSimHost::Discard_Render_Snapshots();
+#else
 bool TActionClass::TAction_ZOOM_OUT(HouseClass * , ObjectClass * , TriggerClass * , Cell const & )
 {
+#endif
 	TacticalMap->ZoomFactor = 1;
 	Keyboard->Clear();
 #ifdef RA2_MODERN_BUILD
@@ -1912,8 +2051,18 @@ bool TActionClass::TAction_SET_AMBIENT_LIGHT(HouseClass * , ObjectClass * , Trig
 }
 
 // FUNCTION: GAMEMD 0x006E2F90
+#ifdef RA2_MODERN_BUILD
+bool TActionClass::TAction_SET_CHRONO_SCREEN_EFFECT(HouseClass * house, ObjectClass * object, TriggerClass * trig, Cell const & cell)
+{
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		bool res = false;
+		MTSimHost::Run_On_Main_Thread([&]() { res = this->TAction_SET_CHRONO_SCREEN_EFFECT(house, object, trig, cell); });
+		return res;
+	}
+#else
 bool TActionClass::TAction_SET_CHRONO_SCREEN_EFFECT(HouseClass * , ObjectClass * , TriggerClass * , Cell const & )
 {
+#endif
 	Start_Chrono_Screen_Effect(Data.Value);
 	return(true);
 }
@@ -2433,6 +2582,13 @@ bool TActionClass::TAction_TALK_BUBBLE(HouseClass * , ObjectClass * , TriggerCla
 // FUNCTION: GAMEMD 0x006E4080
 bool TActionClass::TAction_PAUSE_SCENARIO(HouseClass * , ObjectClass * , TriggerClass * , Cell const & )
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		int const secs = Data.Value;
+		MTSimHost::Run_On_Main_Thread([secs]() { Hold_Scenario(secs); });
+		return(true);
+	}
+#endif
 	Hold_Scenario(Data.Value);
 	return(true);
 }

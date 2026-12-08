@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 #include <utility>
@@ -169,7 +170,15 @@ void Apply(Entry & entry, Pose const & previous, RTTIType type)
 void MTInterp::Configure_From_INI(INIClass const & ini)
 {
 	Set_Enabled(ini.Get_Bool("MultiThreading", "EnableRenderInterpolation", true));
-	Set_Max_Render_FPS(ini.Get_Int("MultiThreading", "MaxRenderFPS", 144));
+	int fps = ini.Get_Int("MultiThreading", "MaxRenderFPS", 144);
+	if (char const * env_fps = std::getenv("RA2_MAX_RENDER_FPS"); env_fps != nullptr && env_fps[0] != '\0') {
+		char * end = nullptr;
+		long const parsed = std::strtol(env_fps, &end, 10);
+		if (end != env_fps && *end == '\0') {
+			fps = static_cast<int>(parsed);
+		}
+	}
+	Set_Max_Render_FPS(fps);
 }
 
 void MTInterp::Set_Enabled(bool value)
@@ -345,6 +354,78 @@ bool MTInterp::Painted_Offset(ObjectClass const & object, int & dx, int & dy)
 		}
 	}
 	return false;
+}
+
+bool MTInterp::Compute_Async_Velocity(ObjectClass const & object, int & out_vel_x, int & out_vel_y, int & out_vel_z_row0)
+{
+	out_vel_x = 0;
+	out_vel_y = 0;
+	out_vel_z_row0 = 0;
+	if (!enabled || !TacticalMap || captured_scene != Scen || !Trackable(&object)) {
+		return false;
+	}
+
+	RTTIType const type = object.Fetch_RTTI();
+	History const * hist = nullptr;
+	switch (type) {
+	case RTTI_UNIT:     hist = &histories[0]; break;
+	case RTTI_INFANTRY: hist = &histories[1]; break;
+	case RTTI_AIRCRAFT: hist = &histories[2]; break;
+	case RTTI_BULLET:   hist = &histories[3]; break;
+	default:            return false;
+	}
+
+	int const prev_slot = hist->Find_Previous(0, object.ID);
+	if (prev_slot < 0 || static_cast<std::size_t>(prev_slot) >= hist->Previous.size()) {
+		return false;
+	}
+	Pose const & prev = hist->Previous[static_cast<std::size_t>(prev_slot)];
+	if (prev.Type != type || prev.UniqueID != object.ID || prev.InLimbo || object.IsInLimbo
+		|| prev.Layer != object.In_Which_Layer() || prev.OnBridge != object.IsOnBridge
+		|| prev.Falling || object.IsFalling) {
+		return false;
+	}
+	if (type != RTTI_BULLET) {
+		if (prev.Health <= 0 || object.Strength <= 0 || prev.Sinking || prev.WarpingIn || prev.WarpingOut) {
+			return false;
+		}
+		auto const & techno = static_cast<TechnoClass const &>(object);
+		if (techno.IsSinking || techno.IsWarpingIn() || techno.IsBeingWarpedOut()) {
+			return false;
+		}
+	}
+
+	Coord const pos_curr = object.Position;
+	double const wx = static_cast<double>(pos_curr.X) - prev.X;
+	double const wy = static_cast<double>(pos_curr.Y) - prev.Y;
+	double const wz = static_cast<double>(pos_curr.Z) - prev.Z;
+	if (wx * wx + wy * wy + wz * wz > 512.0 * 512.0) {
+		return false;
+	}
+	if ((wx != 0.0 || wy != 0.0 || wz != 0.0) && Scen && Scen->Special.IsFogOfWar) {
+		if (Map.Is_Fogged(pos_curr) || Map.Is_Fogged(Coord(prev.X, prev.Y, prev.Z))) {
+			return false;
+		}
+	}
+
+	Coord const render_curr = object.Render_Coord();
+	Coord const render_bias = render_curr - pos_curr;
+	Coord const render_prev(prev.X + render_bias.X, prev.Y + render_bias.Y, prev.Z + render_bias.Z);
+
+	Point2D const px_curr = TacticalMap->Coord_To_Pixel_Absolute(render_curr);
+	Point2D const px_prev = TacticalMap->Coord_To_Pixel_Absolute(render_prev);
+	int const vx = px_curr.X - px_prev.X;
+	int const vy = px_curr.Y - px_prev.Y;
+	if ((vx == 0 && vy == 0) || std::abs(vx) > 96 || std::abs(vy) > 96) {
+		return false;
+	}
+
+	Point2D const flat_curr = TacticalMap->Coord_To_Pixel_Absolute(Coord(render_curr.X, render_curr.Y, 0));
+	Point2D const flat_prev = TacticalMap->Coord_To_Pixel_Absolute(Coord(render_prev.X, render_prev.Y, 0));
+	out_vel_x = vx;
+	out_vel_y = vy;
+	out_vel_z_row0 = -(flat_curr.Y - flat_prev.Y);
+	return true;
 }
 
 #endif

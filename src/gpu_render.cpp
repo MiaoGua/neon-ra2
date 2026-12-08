@@ -287,16 +287,16 @@ struct GPURender::State {
 		size_t row = size_t(width) * bpp;
 		bool const contiguous = pitch > 0 && size_t(pitch) == row && mapped.RowPitch == row;
 		if (height >= 64 && size_t(height) * row >= 524288 &&
-			MTRuntime::Is_Render_Active() && !MTRuntime::In_Parallel_Region() && MTRuntime::Worker_Count() > 1) {
-			int const chunks = std::min(height / 32, MTRuntime::Worker_Count());
+			MTRuntime::Is_Render_Pool_Active() && !MTRuntime::In_Parallel_Region() && MTRuntime::Render_Worker_Count() > 1) {
+			int const chunks = std::min(height / 32, MTRuntime::Render_Worker_Count());
 			if (contiguous) {
-				MTRuntime::Parallel_For(chunks, 1, [&](int c0, int c1, int) {
+				MTRuntime::Render_Parallel_For(chunks, 1, [&](int c0, int c1, int) {
 					int const y0 = static_cast<int>((int64_t(c0) * height) / chunks);
 					int const y1 = static_cast<int>((int64_t(c1) * height) / chunks);
 					std::memcpy(dst + size_t(y0) * row, src + size_t(y0) * row, size_t(y1 - y0) * row);
 				});
 			} else {
-				MTRuntime::Parallel_For(chunks, 1, [&](int c0, int c1, int) {
+				MTRuntime::Render_Parallel_For(chunks, 1, [&](int c0, int c1, int) {
 					int const y0 = static_cast<int>((int64_t(c0) * height) / chunks);
 					int const y1 = static_cast<int>((int64_t(c1) * height) / chunks);
 					for (int y = y0; y < y1; ++y) {

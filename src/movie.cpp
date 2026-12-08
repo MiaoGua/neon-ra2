@@ -5,6 +5,7 @@
 
 #include "always.h"
 #ifdef RA2_MODERN_BUILD
+#include "mt_async_sim.h"
 #include "theme.h"
 #include "audlevel.h"
 #include "auddsnd.h"
@@ -112,6 +113,18 @@ void Play_Movie(char const * name, ThemeType theme, bool clrscrn_after, bool str
 // FUNCTION: GAMEMD 0x005BED40
 void Play_Movie(char const * name, ThemeType theme, bool clrscrn_after, bool stretch, bool clrscrn_before, bool fullscreen)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([=]() {
+			Play_Movie(name, theme, clrscrn_after, stretch, clrscrn_before, fullscreen);
+		});
+		return;
+	}
+	if (MTSimHost::Has_Deferred_Close() || MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+		return;
+	}
+	MTSimHost::ScopedModalLoopGuard sync_movie_modal_guard(!MTSimHost::Is_In_Main_Thread_Checkpoint());
+#endif
 	char buffer[256];
 	if (!Movie_Find_Movie_File(name, buffer, true)) {
 		return;
@@ -142,19 +155,27 @@ void Play_Movie(char const * name, ThemeType theme, bool clrscrn_after, bool str
 		Movie_Audio_Suspend();
 		Audio_Pause_Channels();
 		AudioSetPrimaryFormat(0xAC44, 0x10, 2);
-		bink.Play();
-		AudioSetDeviceFormat();
-		Audio_Resume_Channels();
-		Movie_Audio_Resume();
-		if (clrscrn_after == true && HiddenSurface != NULL) {
-			HiddenSurface->Fill(0);
-			Update_Visible_Surface(true, HiddenSurface);
+		if (!MTSimHost::Has_Deferred_Close() && !MTSimHost::Is_Terminal_Shutdown() && MainWindow != NULL) {
+			bink.Play();
 		}
-		Keyboard->Clear();
-		if (MouseCursor != NULL) {
-			MouseCursor->Show_Mouse();
+		if (!MTSimHost::Is_Terminal_Shutdown() && MainWindow != NULL) {
+			AudioSetDeviceFormat();
+			Audio_Resume_Channels();
+			Movie_Audio_Resume();
 		}
-		Map.Flag_To_Redraw(GS_REDRAW_ALL);
+		if (!MTSimHost::Has_Deferred_Close() && !MTSimHost::Is_Terminal_Shutdown() && MainWindow != NULL) {
+			if (clrscrn_after == true && HiddenSurface != NULL) {
+				HiddenSurface->Fill(0);
+				Update_Visible_Surface(true, HiddenSurface);
+			}
+			if (Keyboard != NULL) {
+				Keyboard->Clear();
+			}
+			if (MouseCursor != NULL) {
+				MouseCursor->Show_Mouse();
+			}
+			Map.Flag_To_Redraw(GS_REDRAW_ALL);
+		}
 		return;
 #else
 		DebugString("Play_Movie() as Bink!\n");
@@ -204,6 +225,41 @@ void Play_Movie(char const * name, ThemeType theme, bool clrscrn_after, bool str
 				DebugString("Stretching movie %dx%d -> %dx%d\n", vqa->InitialRect.Width, vqa->InitialRect.Height, vqa->StretchRect.Width, vqa->StretchRect.Height);
 			}
 		}
+#ifdef RA2_MODERN_BUILD
+		if (MouseCursor != NULL) {
+			MouseCursor->Hide_Mouse();
+		}
+		if (clrscrn_before && HiddenSurface != NULL) {
+			HiddenSurface->Fill(0);
+			Update_Visible_Surface(true, HiddenSurface);
+		}
+		Movie_Audio_Suspend();
+		Audio_Pause_Channels();
+		AudioSetPrimaryFormat(0xAC44, 0x10, 2);
+		if (!MTSimHost::Has_Deferred_Close() && !MTSimHost::Is_Terminal_Shutdown() && MainWindow != NULL) {
+			Movie_Play(vqa, true, theme, false);
+		}
+		if (!MTSimHost::Is_Terminal_Shutdown() && MainWindow != NULL) {
+			AudioSetDeviceFormat();
+			Audio_Resume_Channels();
+			Movie_Audio_Resume();
+		}
+		Movie_Destroy(vqa);
+		delete vqa;
+		if (!MTSimHost::Has_Deferred_Close() && !MTSimHost::Is_Terminal_Shutdown() && MainWindow != NULL) {
+			if (clrscrn_after == true && HiddenSurface != NULL) {
+				HiddenSurface->Fill(0);
+				Update_Visible_Surface(true, HiddenSurface);
+			}
+			if (MouseCursor != NULL) {
+				MouseCursor->Show_Mouse();
+			}
+			Map.Flag_To_Redraw(GS_REDRAW_ALL);
+			if (Keyboard != NULL) {
+				Keyboard->Clear();
+			}
+		}
+#else
 		MouseCursor->Hide_Mouse();
 		if (clrscrn_before) {
 			HiddenSurface->Fill(0);
@@ -225,14 +281,45 @@ void Play_Movie(char const * name, ThemeType theme, bool clrscrn_after, bool str
 		MouseCursor->Show_Mouse();
 		Map.Flag_To_Redraw(GS_REDRAW_ALL);
 		Keyboard->Clear();
+#endif
 	}
 }
 
 // FUNCTION: GAMEMD 0x005BF180
 void __fastcall Play_Movie_Simple(char const * name)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([=]() { Play_Movie_Simple(name); });
+		return;
+	}
+	if (MTSimHost::Has_Deferred_Close() || MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+		return;
+	}
+	MTSimHost::ScopedModalLoopGuard sync_movie_modal_guard(!MTSimHost::Is_In_Main_Thread_Checkpoint());
+#endif
 	MovieHandle * movie = OwnerDraw_InitMovieHandle(name, HiddenSurface, NULL);
 	if (movie != NULL) {
+#ifdef RA2_MODERN_BUILD
+		if (HiddenSurface != NULL) {
+			HiddenSurface->Fill(0);
+			Update_Visible_Surface(true, HiddenSurface);
+		}
+		if (Keyboard != NULL) {
+			Keyboard->Clear();
+		}
+		Movie_Audio_Suspend();
+		if (!MTSimHost::Has_Deferred_Close() && !MTSimHost::Is_Terminal_Shutdown() && MainWindow != NULL) {
+			movie->Stop();
+		}
+		if (!MTSimHost::Is_Terminal_Shutdown() && MainWindow != NULL) {
+			Movie_Audio_Resume();
+			if (Keyboard != NULL) {
+				Keyboard->Clear();
+			}
+		}
+		delete movie;
+#else
 		HiddenSurface->Fill(0);
 		Update_Visible_Surface(true, HiddenSurface);
 		Keyboard->Clear();
@@ -241,12 +328,24 @@ void __fastcall Play_Movie_Simple(char const * name)
 		Movie_Audio_Resume();
 		Keyboard->Clear();
 		delete movie;
+#endif
 	}
 }
 
 // FUNCTION: GAMEMD 0x005BF260
 void Play_Movie(VQType vq, ThemeType theme, bool clrscrn_after, bool stretch, bool clrscrn_before)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([=]() {
+			Play_Movie(vq, theme, clrscrn_after, stretch, clrscrn_before);
+		});
+		return;
+	}
+	if (MTSimHost::Has_Deferred_Close() || MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+		return;
+	}
+#endif
 	if (vq >= 0 && vq < Movies.Count()) {
 		bool active = TacticalActive;
 		TacticalActive = false;
@@ -258,6 +357,15 @@ void Play_Movie(VQType vq, ThemeType theme, bool clrscrn_after, bool stretch, bo
 // FUNCTION: GAMEMD 0x005BF2B0
 void __fastcall Play_Ingame_Movie(char const * name, bool loop)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([=]() { Play_Ingame_Movie(name, loop); });
+		return;
+	}
+	if (MTSimHost::Has_Deferred_Close() || MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+		return;
+	}
+#endif
 	if (Session.Type == GAME_NORMAL) {
 		MovieHandle * movie = OwnerDraw_InitMovieHandle(name, SidebarSurface, NULL);
 		if (movie != NULL) {
@@ -280,6 +388,15 @@ void __fastcall Ingame_Movie_Subtitle(void * data)
 // FUNCTION: GAMEMD 0x005BF390
 void __fastcall Play_Ingame_Movie(VQType vq, bool loop)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([=]() { Play_Ingame_Movie(vq, loop); });
+		return;
+	}
+	if (MTSimHost::Has_Deferred_Close() || MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+		return;
+	}
+#endif
 	if (vq >= 0 && vq < Movies.Count()) {
 		char const * name = Movies[vq];
 		if (Session.Type == GAME_NORMAL) {
@@ -297,6 +414,12 @@ void __fastcall Play_Ingame_Movie(VQType vq, bool loop)
 // FUNCTION: GAMEMD 0x005BF450
 void Stop_Ingame_Movie(void)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([]() { Stop_Ingame_Movie(); });
+		return;
+	}
+#endif
 	for (int i = 0; i < IngameVQ.Count(); i++) {
 		if (IngameVQ[i] != NULL) {
 			delete IngameVQ[i];
@@ -309,6 +432,12 @@ void Stop_Ingame_Movie(void)
 // FUNCTION: GAMEMD 0x005BF500
 void __fastcall Pause_Ingame_Movie(bool pause)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([=]() { Pause_Ingame_Movie(pause); });
+		return;
+	}
+#endif
 	if (IngameVQ.Count() > 0) {
 		IngameVQ[0]->Pause(pause);
 	}

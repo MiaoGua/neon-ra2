@@ -4,6 +4,9 @@
 // Derived from Electronic Arts source code; EA's GPL Section 7 terms apply (COPYING.md).
 
 #include "always.h"
+#ifdef RA2_MODERN_BUILD
+#include "mt_async_sim.h"
+#endif
 #include "scroll.h"
 #include "_keyboar.h"
 #include "_map.h"
@@ -493,7 +496,13 @@ void ScrollClass::Message_Handler(HWND hwnd, UINT & message, UINT & wParam, LONG
 				if (!Planning_Left_Press(point) && IsMouseDown == false) {
 					Map.Mouse_Left_Up(cell, shadow, object, What_Action(cell, object, true));
 					Map.Mouse_Left_Press(point);
+#ifdef RA2_MODERN_BUILD
+					if (!MTSimHost::Is_Replaying_Barrier_Input()) {
+						SetCapture(MainWindow);
+					}
+#else
 					SetCapture(MainWindow);
+#endif
 					IsMouseDown = true;
 				}
 			}
@@ -509,7 +518,13 @@ void ScrollClass::Message_Handler(HWND hwnd, UINT & message, UINT & wParam, LONG
 				Resolve_Point(point, cell, coord, object, fog, shadow);
 				Map.Mouse_Left_Release(coord, cell, object, What_Action(cell, object, false));
 				IsMouseDown = false;
+#ifdef RA2_MODERN_BUILD
+				if (!MTSimHost::Is_Replaying_Barrier_Input()) {
+					ReleaseCapture();
+				}
+#else
 				ReleaseCapture();
+#endif
 			}
 			break;
 		}
@@ -527,7 +542,13 @@ void ScrollClass::Message_Handler(HWND hwnd, UINT & message, UINT & wParam, LONG
 			if (IsMouseDown == false) {
 				if (Resolve_Point(point, cell, coord, object, fog, shadow)) {
 					Map.Mouse_Right_Press(point);
+#ifdef RA2_MODERN_BUILD
+					if (!MTSimHost::Is_Replaying_Barrier_Input()) {
+						SetCapture(MainWindow);
+					}
+#else
 					SetCapture(MainWindow);
+#endif
 					IsMouseDown = true;
 				}
 			}
@@ -553,7 +574,13 @@ void ScrollClass::Message_Handler(HWND hwnd, UINT & message, UINT & wParam, LONG
 #endif
 				BASECLASS::Abort_Drag_Select();
 				IsMouseDown = false;
+#ifdef RA2_MODERN_BUILD
+				if (!MTSimHost::Is_Replaying_Barrier_Input()) {
+					ReleaseCapture();
+				}
+#else
 				ReleaseCapture();
+#endif
 			}
 			break;
 		}
@@ -772,7 +799,11 @@ void ScrollClass::Abort_Drag_Select(void)
 	BASECLASS::Abort_Drag_Select();
 	IsMouseDown = false;
 	HWND hwnd = GetCapture();
+#ifdef RA2_MODERN_BUILD
+	if (!MTSimHost::Is_Replaying_Barrier_Input() && hwnd == MainWindow) {
+#else
 	if (hwnd == MainWindow) {
+#endif
 		ReleaseCapture();
 	}
 }

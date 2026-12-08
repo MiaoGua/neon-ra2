@@ -35,6 +35,7 @@ public:
 	static bool Is_Subframe_Render(void);
 	static bool Painted_Facing(FacingClass const & facing, std::uint16_t & heading);
 	static bool Painted_Offset(ObjectClass const & object, int & dx, int & dy);
+	static bool Compute_Async_Velocity(ObjectClass const & object, int & out_vel_x, int & out_vel_y, int & out_vel_z_row0);
 	static void Begin_Subframe_Render(float alpha);
 	static void End_Subframe_Render(void);
 	static void Apply_Subframe_Poses(void);

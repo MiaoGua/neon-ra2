@@ -80,6 +80,7 @@ thread_local unsigned char const * g_WorkerRemapPtr = nullptr;
 thread_local bool g_InInternalLock = false;
 thread_local Surface const * g_LocalRecordingSurface = nullptr;
 thread_local bool g_LocalIsPassOwner = false;
+thread_local RenderCmdMeta g_CurrentCmdMeta{};
 
 struct InternalLockScope {
 	bool Prev;
@@ -131,7 +132,8 @@ enum class RleKernelKind : std::uint8_t {
 enum : std::uint8_t {
 	CMD_FLAG_HAS_ZSHAPE = 1u << 0,
 	CMD_WARP_SHIFT = 1u,
-	CMD_WARP_MASK = 3u
+	CMD_WARP_MASK = 3u,
+	CMD_FLAG_RLE_ARENA = 1u << 3
 };
 
 struct IsoDiamondPayload {
@@ -332,6 +334,10 @@ struct WaveDistortPayload {
 	std::int16_t ClipY;
 	std::int16_t ClipW;
 	std::int16_t ClipH;
+	std::int16_t SampleX0;
+	std::int16_t SampleY0;
+	std::int16_t SampleX1;
+	std::int16_t SampleY1;
 	std::int16_t XOff;
 	std::int16_t YOff;
 	std::int16_t TacticalY;
@@ -341,6 +347,7 @@ struct WaveDistortPayload {
 	std::uint8_t Direction;
 	bool ZUnwrapped;
 	bool IsMagnetic;
+	bool PreInset;
 };
 
 struct RenderCommand {
@@ -427,12 +434,17 @@ struct RenderViewState {
 	int ZWidth{0};
 	int ZHeight{0};
 	int ZBoundsY{0};
+	int ZBiasX{0};
 
 	std::uintptr_t AOrigin{0};
 	std::uintptr_t AEnd{0};
 	std::uintptr_t ASize{0};
 	int AWidth{0};
 	int ABoundsY{0};
+	int ABiasX{0};
+
+	int ClipX0{0};
+	int ClipX1{32767};
 
 	inline unsigned short * Target_Row_16(int x, int y) const
 	{
@@ -462,13 +474,13 @@ struct RenderViewState {
 
 	inline std::uintptr_t Z_Addr(int x, int y_rel) const
 	{
-		std::uintptr_t const raw = ZOrigin + (static_cast<std::intptr_t>(y_rel) * ZWidth + x) * 2;
+		std::uintptr_t const raw = ZOrigin + (static_cast<std::intptr_t>(y_rel) * ZWidth + (x + ZBiasX)) * 2;
 		return Wrap_Z_Addr(raw);
 	}
 
 	inline std::uintptr_t A_Addr(int x, int y_rel) const
 	{
-		std::uintptr_t const raw = AOrigin + (static_cast<std::intptr_t>(y_rel) * AWidth + x) * 2;
+		std::uintptr_t const raw = AOrigin + (static_cast<std::intptr_t>(y_rel) * AWidth + (x + ABiasX)) * 2;
 		return Wrap_A_Addr(raw);
 	}
 };
@@ -511,6 +523,7 @@ std::uint64_t Hash_Xlat_256(unsigned char const * xlat)
 
 struct MTRenderState {
 	bool Recording{false};
+	bool TargetLocked{false};
 	int BandHeight{DEFAULT_BAND_HEIGHT};
 	Surface * TargetSurface{nullptr};
 	Surface * ZSurface{nullptr};
@@ -522,16 +535,52 @@ struct MTRenderState {
 	std::uintptr_t AMemLo{0};
 	std::uintptr_t AMemHi{0};
 	Rect Viewport{0, 0, 0, 0};
+	int SurfaceOriginX{0};
+	int SurfaceOriginY{0};
 	int NumBands{0};
 	int LastRemapOffset{-1};
 	bool HasVoxelCacheRefs{false};
 
 	RenderViewState View;
 	std::vector<RenderCommand> Commands;
+	std::vector<RenderCmdMeta> CommandMeta;
 	std::vector<std::vector<int>> BandBuckets;
 	std::vector<int> CrossBandIndices;
 	std::vector<std::uint8_t> ScratchArena;
 	std::size_t ScratchUsed{0};
+
+	bool AsyncCaptureArmed{false};
+	bool AsyncCaptureIncomplete{false};
+	bool AsyncCaptureSucceeded{false};
+	bool AsyncFallbackBgCopied{false};
+	bool AsyncFallbackFailed{false};
+	bool AsyncFallbackMaterialized{true};
+	Surface * AsyncFallbackTileSurface{nullptr};
+	Rect AsyncFallbackTileRect{0, 0, 0, 0};
+
+	struct PinnedAsyncSnapshot {
+		bool Valid{false};
+		Rect RecordedViewport{0, 0, 0, 0};
+		int RecordedTargetWidth{0};
+		int RecordedTargetHeight{0};
+		std::vector<RenderCommand> Commands;
+		std::vector<RenderCmdMeta> CommandMeta;
+		std::vector<std::uint8_t> ScratchArena;
+		std::vector<PoseEntry> PoseEntries;
+		std::vector<std::uint32_t> PoseRowOffsets;
+		std::vector<PoseSpanRow> PoseSpanRows;
+		std::vector<std::uint8_t> PoseSpanData;
+		std::vector<std::uint8_t> CleanDepthBytes;
+		int CleanDepthRowBytes{0};
+		int CleanDepthRows{0};
+		bool HasDepthWrites{false};
+		bool DepthDirty{false};
+		std::vector<AlphaLightingRemapClass *> RetainedLightRemaps;
+		std::vector<RenderCommand> ReplayCommands;
+		std::vector<std::vector<int>> ReplayBandBuckets;
+		std::vector<int> ReplayCrossBandIndices;
+	} PinnedSnapshot;
+	bool ClearPoseVectorsBeforeNextPass{false};
 
 	std::array<std::uint16_t, POSE_HASH_CAPACITY> PoseHashSlots;
 	std::uint32_t PoseDirectoryCount{0};
@@ -838,6 +887,96 @@ struct MTRenderState {
 		RetainedLightRemaps.clear();
 	}
 
+	void Release_Pinned_Snapshot(void)
+	{
+		for (std::size_t i = 0; i < PinnedSnapshot.RetainedLightRemaps.size(); ++i) {
+			AlphaLightingRemapInit.Deinit(PinnedSnapshot.RetainedLightRemaps[i]);
+		}
+		PinnedSnapshot.RetainedLightRemaps.clear();
+		PinnedSnapshot.Commands.clear();
+		PinnedSnapshot.CommandMeta.clear();
+		PinnedSnapshot.ScratchArena.clear();
+		PinnedSnapshot.PoseEntries.clear();
+		PinnedSnapshot.PoseRowOffsets.clear();
+		PinnedSnapshot.PoseSpanRows.clear();
+		PinnedSnapshot.PoseSpanData.clear();
+		PinnedSnapshot.CleanDepthBytes.clear();
+		PinnedSnapshot.CleanDepthRowBytes = 0;
+		PinnedSnapshot.CleanDepthRows = 0;
+		PinnedSnapshot.HasDepthWrites = false;
+		PinnedSnapshot.DepthDirty = false;
+		PinnedSnapshot.RecordedTargetWidth = 0;
+		PinnedSnapshot.RecordedTargetHeight = 0;
+		PinnedSnapshot.Valid = false;
+		if (ClearPoseVectorsBeforeNextPass) {
+			Clear_All_Pose_Storage();
+			ClearPoseVectorsBeforeNextPass = false;
+		}
+	}
+
+	Rect Normalize_Surface_Rect(Rect const & r) const
+	{
+		return Rect(r.X - SurfaceOriginX, r.Y - SurfaceOriginY, r.Width, r.Height);
+	}
+
+	Point2D Normalize_Surface_Point(Point2D const & pt) const
+	{
+		return Point2D(pt.X - SurfaceOriginX, pt.Y - SurfaceOriginY);
+	}
+
+	bool Ensure_Async_Fallback_Background_Copied(void)
+	{
+		if (!AsyncCaptureArmed) {
+			return TargetLocked && (View.TargetBase != nullptr) && !AsyncFallbackFailed;
+		}
+		if (AsyncFallbackFailed) {
+			return false;
+		}
+		if (AsyncFallbackBgCopied) {
+			if (!TargetLocked || View.TargetBase == nullptr) {
+				AsyncFallbackFailed = true;
+				AsyncFallbackMaterialized = false;
+				return false;
+			}
+			return true;
+		}
+		if (AsyncFallbackTileSurface == nullptr || TargetSurface == nullptr) {
+			if (TargetLocked && TargetSurface != nullptr) {
+				InternalLockScope guard;
+				TargetSurface->Unlock();
+			}
+			TargetLocked = false;
+			View.TargetBase = nullptr;
+			AsyncFallbackFailed = true;
+			AsyncFallbackMaterialized = false;
+			return false;
+		}
+		InternalLockScope guard;
+		if (TargetLocked) {
+			TargetSurface->Unlock();
+			TargetLocked = false;
+			View.TargetBase = nullptr;
+		}
+		bool const blit_ok = TargetSurface->Blit_From(AsyncFallbackTileRect, *AsyncFallbackTileSurface, AsyncFallbackTileRect);
+		if (!blit_ok) {
+			AsyncFallbackFailed = true;
+			AsyncFallbackMaterialized = false;
+			return false;
+		}
+		void * const relocked = TargetSurface->Lock(Point2D(0, 0));
+		if (relocked == nullptr) {
+			TargetLocked = false;
+			View.TargetBase = nullptr;
+			AsyncFallbackFailed = true;
+			AsyncFallbackMaterialized = false;
+			return false;
+		}
+		View.TargetBase = static_cast<unsigned char *>(relocked);
+		TargetLocked = true;
+		AsyncFallbackBgCopied = true;
+		return true;
+	}
+
 	void Refresh_Ring_Origins(void)
 	{
 		InternalLockScope guard;
@@ -847,6 +986,7 @@ struct MTRenderState {
 		View.ZHeight = DepthBuffer->Get_Buffer_Height();
 		View.ZSize = static_cast<std::size_t>(View.ZWidth) * View.ZHeight * 2;
 		View.ZBoundsY = DepthBuffer->Bounds.Y;
+		View.ZBiasX = 0;
 
 		std::uintptr_t const z_start = reinterpret_cast<std::uintptr_t>(ZSurface->Lock(Point2D(0, 0)));
 		ZSurface->Unlock();
@@ -857,6 +997,9 @@ struct MTRenderState {
 		View.AEnd = AlphaBuffer->Get_Buffer_End();
 		View.AWidth = static_cast<int>(AlphaBuffer->Get_Buffer_Width());
 		View.ABoundsY = AlphaBuffer->Bounds.Y;
+		View.ABiasX = 0;
+		View.ClipX0 = Viewport.X;
+		View.ClipX1 = Viewport.X + Viewport.Width;
 		std::uintptr_t const a_start = reinterpret_cast<std::uintptr_t>(ASurface->Lock(Point2D(0, 0)));
 		ASurface->Unlock();
 		View.ASize = View.AEnd - a_start;
@@ -882,6 +1025,7 @@ struct MTRenderState {
 		}
 		int const cmd_idx = static_cast<int>(Commands.size());
 		RenderCommand & cmd = Commands.emplace_back(kind, y0, y1);
+		CommandMeta.push_back(g_CurrentCmdMeta);
 		if (cross_band) {
 			CrossBandIndices.push_back(cmd_idx);
 			StatCrossBandCommands.fetch_add(1, std::memory_order_relaxed);
@@ -915,6 +1059,9 @@ struct MTRenderState {
 				}
 			}
 			Commands.pop_back();
+			if (!CommandMeta.empty()) {
+				CommandMeta.pop_back();
+			}
 			StatEnqueued.store(--OwnerEnqueued, std::memory_order_relaxed);
 		}
 		HasVoxelCacheRefs = saved_has_voxel_refs;
@@ -1714,7 +1861,12 @@ void Execute_Rle_Sprite(
 	int z_fraction = cmd.Row0ZFraction;
 	char const * zshapelock = has_zshape ? cmd.ZShapeRow0 : kZeroZShape;
 
-	if (cmd.PoseRowsBase != POSE_NONE_U32) {
+	if ((parent_cmd.CmdFlags & CMD_FLAG_RLE_ARENA) != 0) {
+		sbuffer = st.ScratchArena.data() + static_cast<std::size_t>(cmd.PoseRowsBase);
+		for (int r = 0; r < row_begin; ++r) {
+			sbuffer += Rle_Row_Size(sbuffer);
+		}
+	} else if (cmd.PoseRowsBase != POSE_NONE_U32) {
 		sbuffer += st.PoseRowOffsets[static_cast<std::size_t>(cmd.PoseRowsBase) + row_begin];
 	} else {
 		for (int r = 0; r < row_begin; ++r) {
@@ -2208,7 +2360,7 @@ void Execute_Depth_Shaded_Line(DepthShadedLinePayload const & cmd, RenderViewSta
 	int const dz2 = 2 * abs_dz;
 
 	auto plot_if_in_band = [&](int x, int y, unsigned short z) {
-		if (y < band_y0 || y >= band_y1) {
+		if (y < band_y0 || y >= band_y1 || x < view.ClipX0 || x >= view.ClipX1) {
 			return;
 		}
 		int const v = *reinterpret_cast<unsigned short const *>(view.A_Addr(x, y - view.ABoundsY));
@@ -2323,17 +2475,21 @@ void Execute_Dashed_Line(DashedLinePayload const & cmd, RenderViewState const & 
 		if (cmd.StartY < band_y0 || cmd.StartY >= band_y1) {
 			return;
 		}
-		unsigned short * row = view.Target_Row_16(cmd.StartX, cmd.StartY);
+		unsigned short * row = view.Target_Row_16(0, cmd.StartY);
 		for (int i = 0; i <= cmd.EndX - cmd.StartX; ++i, offset += step) {
 			wrap_offset();
-			if ((cmd.PatternMask & (1u << offset)) != 0) {
-				row[i] = cmd.Color;
+			int const px = cmd.StartX + i;
+			if ((cmd.PatternMask & (1u << offset)) != 0 && px >= view.ClipX0 && px < view.ClipX1) {
+				row[px] = cmd.Color;
 			}
 		}
 		return;
 	}
 
 	if (cmd.StartX == cmd.EndX) {
+		if (cmd.StartX < view.ClipX0 || cmd.StartX >= view.ClipX1) {
+			return;
+		}
 		int const ystep = (cmd.StartY > cmd.EndY) ? -1 : 1;
 		int const dy = std::abs(cmd.EndY - cmd.StartY);
 		int cur_y = cmd.StartY;
@@ -2359,8 +2515,10 @@ void Execute_Dashed_Line(DashedLinePayload const & cmd, RenderViewState const & 
 		int delta = dy2 - dx;
 		for (int i = 0; i < dx; ++i, offset += step) {
 			wrap_offset();
-			if ((cmd.PatternMask & (1u << offset)) != 0 && cur_y >= band_y0 && cur_y < band_y1) {
-				*view.Target_Row_16(cmd.StartX + i, cur_y) = cmd.Color;
+			int const px = cmd.StartX + i;
+			if ((cmd.PatternMask & (1u << offset)) != 0 && cur_y >= band_y0 && cur_y < band_y1
+				&& px >= view.ClipX0 && px < view.ClipX1) {
+				*view.Target_Row_16(px, cur_y) = cmd.Color;
 			}
 			if (delta > 0) {
 				cur_y += ystep;
@@ -2373,8 +2531,10 @@ void Execute_Dashed_Line(DashedLinePayload const & cmd, RenderViewState const & 
 		int k = 0;
 		for (int i = 0; i < dy; ++i, offset += step) {
 			wrap_offset();
-			if ((cmd.PatternMask & (1u << offset)) != 0 && cur_y >= band_y0 && cur_y < band_y1) {
-				*view.Target_Row_16(cmd.StartX + k, cur_y) = cmd.Color;
+			int const px = cmd.StartX + k;
+			if ((cmd.PatternMask & (1u << offset)) != 0 && cur_y >= band_y0 && cur_y < band_y1
+				&& px >= view.ClipX0 && px < view.ClipX1) {
+				*view.Target_Row_16(px, cur_y) = cmd.Color;
 			}
 			if (delta > 0) {
 				++k;
@@ -2506,28 +2666,56 @@ void Execute_Wave_Distort(
 	int band_y0,
 	int band_y1)
 {
-	int const top = cmd.ZUnwrapped ? (cmd.ClipY + 3) : (cmd.ClipY + 2);
-	int const bottom = cmd.ZUnwrapped ? (cmd.ClipY + cmd.ClipH - 3) : (cmd.ClipY + cmd.ClipH - 2);
-	int const left = cmd.ZUnwrapped ? (cmd.ClipX + 3) : (cmd.ClipX + 2);
-	int const right = cmd.ZUnwrapped ? (cmd.ClipX + cmd.ClipW - 3) : (cmd.ClipX + cmd.ClipW - 2);
-
-	int const y_lo = std::max<int>(std::max<int>(cmd.StartY, top), band_y0);
-	int const y_hi = std::min<int>(std::min<int>(cmd.EndY, bottom), band_y1 - 1);
-	if (y_lo > y_hi) {
+	if (view.TargetWidth <= 0 || view.TargetHeight <= 0 || cmd.ClipW <= 0 || cmd.ClipH <= 0) {
+		return;
+	}
+	int const sample_x_lo = std::max(0, static_cast<int>(cmd.SampleX0));
+	int const sample_x_hi = std::min(view.TargetWidth - 1, static_cast<int>(cmd.SampleX1));
+	int const sample_y_lo = std::max(0, static_cast<int>(cmd.SampleY0));
+	int const sample_y_hi = std::min(view.TargetHeight - 1, static_cast<int>(cmd.SampleY1));
+	if (sample_x_lo > sample_x_hi || sample_y_lo > sample_y_hi) {
 		return;
 	}
 
-	int intensity_offsets[13];
-	std::memcpy(intensity_offsets, arena.data() + static_cast<std::size_t>(cmd.OffsetsArenaOffset), sizeof(intensity_offsets));
+	int const top = std::max<int>(sample_y_lo, cmd.PreInset ? cmd.ClipY : (cmd.ZUnwrapped ? (cmd.ClipY + 3) : (cmd.ClipY + 2)));
+	int const bottom = std::min<int>(sample_y_hi, cmd.PreInset ? (cmd.ClipY + cmd.ClipH - 1) : (cmd.ZUnwrapped ? (cmd.ClipY + cmd.ClipH - 3) : (cmd.ClipY + cmd.ClipH - 2)));
+	int const left = std::max<int>(sample_x_lo, cmd.PreInset ? cmd.ClipX : (cmd.ZUnwrapped ? (cmd.ClipX + 3) : (cmd.ClipX + 2)));
+	int const right = std::min<int>(sample_x_hi, cmd.PreInset ? (cmd.ClipX + cmd.ClipW - 1) : (cmd.ZUnwrapped ? (cmd.ClipX + cmd.ClipW - 3) : (cmd.ClipX + cmd.ClipW - 2)));
 
-	auto apply_pixel = [&](int x, int ypos, unsigned short * dest) {
+	int const y_lo = std::max<int>(std::max<int>(cmd.StartY, top), band_y0);
+	int const y_hi = std::min<int>(std::min<int>(cmd.EndY, bottom), band_y1 - 1);
+	if (y_lo > y_hi || left > right) {
+		return;
+	}
+
+	int step_dx = 0;
+	int step_dy = 0;
+	switch (cmd.Direction) {
+	case FACING_N:  step_dx =  0; step_dy = -1; break;
+	case FACING_NE: step_dx =  1; step_dy = -1; break;
+	case FACING_E:  step_dx =  1; step_dy =  0; break;
+	case FACING_SE: step_dx =  1; step_dy =  1; break;
+	case FACING_S:  step_dx =  0; step_dy =  1; break;
+	case FACING_SW: step_dx = -1; step_dy =  1; break;
+	case FACING_W:  step_dx = -1; step_dy =  0; break;
+	case FACING_NW: step_dx = -1; step_dy = -1; break;
+	default:        step_dx =  0; step_dy =  0; break;
+	}
+	static constexpr int intensity_steps[13] = {
+		0, 0,
+		1, 1, 1, 1, 1,
+		2, 2, 2,
+		3, 3, 3
+	};
+
+	auto apply_pixel = [&](int x, int y, int ypos, unsigned short * dest) {
 		int const radius = RadiusTable[ypos][std::abs(x - cmd.WaveStartMiddleX - cmd.XOff)];
 		if (cmd.IsMagnetic) {
-			int amplitude = std::abs(SineTable2[cmd.WaveEC + radius]);
-			if (amplitude >= 9) {
-				amplitude = 9;
-			}
-			unsigned short const color = dest[intensity_offsets[amplitude]];
+			int const amplitude = std::clamp(std::abs(SineTable2[cmd.WaveEC + radius]), 0, 9);
+			int const step = intensity_steps[amplitude];
+			int const sx = std::clamp(x + step * step_dx, sample_x_lo, sample_x_hi);
+			int const sy = std::clamp(y + step * step_dy, sample_y_lo, sample_y_hi);
+			unsigned short const color = *view.Target_Row_16(sx, sy);
 			int const mult = IntensityTable[amplitude];
 			RGBClass const rgb = DSurface::Deconstruct_Hicolor_Pixel(color);
 			int red = rgb.Get_Red();
@@ -2538,8 +2726,11 @@ void Execute_Wave_Distort(
 			*dest = static_cast<unsigned short>(DSurface::Build_Hicolor_Pixel(
 				std::min(255, red), green, std::min(255, blue)));
 		} else {
-			int const amplitude = std::abs(SineTable[cmd.WaveEC + radius]);
-			unsigned short const color = dest[intensity_offsets[amplitude]];
+			int const amplitude = std::clamp(std::abs(SineTable[cmd.WaveEC + radius]), 0, 12);
+			int const step = intensity_steps[amplitude];
+			int const sx = std::clamp(x + step * step_dx, sample_x_lo, sample_x_hi);
+			int const sy = std::clamp(y + step * step_dy, sample_y_lo, sample_y_hi);
+			unsigned short const color = *view.Target_Row_16(sx, sy);
 			int const mult = IntensityTable[amplitude];
 			RGBClass const rgb = DSurface::Deconstruct_Hicolor_Pixel(color);
 			int const red = rgb.Get_Red();
@@ -2569,7 +2760,7 @@ void Execute_Wave_Distort(
 			unsigned short * dest = view.Target_Row_16(xleft, y);
 			for (int x = xleft; x <= xstop; ++x, ++dest) {
 				if (*reinterpret_cast<unsigned short const *>(view.Z_Addr(x, y - cmd.TacticalY)) > zval) {
-					apply_pixel(x, ypos, dest);
+					apply_pixel(x, y, ypos, dest);
 				}
 			}
 		}
@@ -2587,7 +2778,7 @@ void Execute_Wave_Distort(
 			unsigned short * dest = view.Target_Row_16(xstop, y);
 			for (int x = xstop; x >= xleft; --x, --dest) {
 				if (*reinterpret_cast<unsigned short const *>(view.Z_Addr(x, y - cmd.TacticalY)) > zval) {
-					apply_pixel(x, ypos, dest);
+					apply_pixel(x, y, ypos, dest);
 				}
 			}
 		}
@@ -2686,12 +2877,47 @@ void Execute_Cross_Band_Command(RenderCommand const & cmd, MTRenderState & st)
 
 void Flush_Internal(MTRenderState & st, bool count_as_mid_pass)
 {
-	if (!g_LocalIsPassOwner || !st.Recording || st.Commands.empty()) {
+	if (!g_LocalIsPassOwner || !st.Recording) {
+		return;
+	}
+
+	if (count_as_mid_pass && st.AsyncCaptureArmed) {
+		st.AsyncCaptureIncomplete = true;
+		if (!st.Ensure_Async_Fallback_Background_Copied()) {
+			st.AsyncFallbackFailed = true;
+			st.AsyncFallbackMaterialized = false;
+		}
+	}
+
+	if (!st.TargetLocked || st.View.TargetBase == nullptr) {
+		st.AsyncFallbackFailed = true;
+		st.AsyncFallbackMaterialized = false;
+		if (st.AsyncCaptureArmed) {
+			st.AsyncCaptureIncomplete = true;
+			st.AsyncCaptureSucceeded = false;
+		}
+		for (int b = 0; b < st.NumBands; ++b) {
+			st.BandBuckets[static_cast<std::size_t>(b)].clear();
+		}
+		st.CrossBandIndices.clear();
+		st.Commands.clear();
+		st.CommandMeta.clear();
+		st.ScratchUsed = 0;
+		if (st.ClearPoseVectorsOnFlush || st.PoseEntries.size() >= POSE_MAX_ACTIVE) {
+			st.Clear_All_Pose_Storage();
+		}
+		st.LastRemapOffset = -1;
+		st.HasVoxelCacheRefs = false;
+		st.Release_Light_Remaps();
+		return;
+	}
+
+	if (st.Commands.empty()) {
 		return;
 	}
 
 	if (st.CrossBandIndices.empty()) {
-		MTRuntime::Parallel_For(st.NumBands, 1, [&](int b_begin, int b_end, int) {
+		MTRuntime::Render_Parallel_For(st.NumBands, 1, [&](int b_begin, int b_end, int) {
 			for (int b = b_begin; b < b_end; ++b) {
 				std::vector<int> const & bucket = st.BandBuckets[static_cast<std::size_t>(b)];
 				if (bucket.empty()) {
@@ -2712,7 +2938,7 @@ void Flush_Internal(MTRenderState & st, bool count_as_mid_pass)
 	} else {
 		std::vector<std::size_t> band_cursors(static_cast<std::size_t>(st.NumBands), 0u);
 		auto run_slice = [&](int up_to_cmd_idx) {
-			MTRuntime::Parallel_For(st.NumBands, 1, [&](int b_begin, int b_end, int) {
+			MTRuntime::Render_Parallel_For(st.NumBands, 1, [&](int b_begin, int b_end, int) {
 				for (int b = b_begin; b < b_end; ++b) {
 					std::vector<int> const & bucket = st.BandBuckets[static_cast<std::size_t>(b)];
 					std::size_t & cur = band_cursors[static_cast<std::size_t>(b)];
@@ -2754,6 +2980,7 @@ void Flush_Internal(MTRenderState & st, bool count_as_mid_pass)
 	}
 	st.CrossBandIndices.clear();
 	st.Commands.clear();
+	st.CommandMeta.clear();
 	st.ScratchUsed = 0;
 	if (st.ClearPoseVectorsOnFlush || st.PoseEntries.size() >= POSE_MAX_ACTIVE) {
 		st.Clear_All_Pose_Storage();
@@ -2784,21 +3011,77 @@ unsigned char const * MT_Resolve_Blit_Remap(unsigned char const * const * slot)
 
 void MTRenderQueue::Begin_Pass(Surface * target, Rect const & viewport)
 {
-	End_Pass();
+	MTRenderState & st_initial = State();
+	bool const capture_armed = st_initial.AsyncCaptureArmed;
+	if (!capture_armed) {
+		End_Pass();
+	} else if (st_initial.Recording) {
+		return;
+	}
 
-	if (!MTRuntime::Is_Render_Active() || target == nullptr || DepthBuffer == nullptr || AlphaBuffer == nullptr) {
+	auto abort_armed_capture = [&](bool target_unusable) {
+		if (st_initial.AsyncCaptureArmed) {
+			if (target_unusable || st_initial.AsyncFallbackFailed) {
+				st_initial.AsyncFallbackFailed = true;
+				st_initial.AsyncFallbackMaterialized = false;
+			} else if (!st_initial.AsyncFallbackBgCopied) {
+				if (st_initial.AsyncFallbackTileSurface != nullptr && target != nullptr) {
+					InternalLockScope guard;
+					bool const ok = target->Blit_From(
+						st_initial.AsyncFallbackTileRect,
+						*st_initial.AsyncFallbackTileSurface,
+						st_initial.AsyncFallbackTileRect);
+					void * const probe = ok ? target->Lock(Point2D(0, 0)) : nullptr;
+					if (probe != nullptr) {
+						target->Unlock();
+						st_initial.AsyncFallbackBgCopied = true;
+						st_initial.AsyncFallbackMaterialized = true;
+					} else {
+						st_initial.AsyncFallbackFailed = true;
+						st_initial.AsyncFallbackMaterialized = false;
+					}
+				} else {
+					st_initial.AsyncFallbackFailed = true;
+					st_initial.AsyncFallbackMaterialized = false;
+				}
+			}
+			st_initial.AsyncCaptureArmed = false;
+			st_initial.AsyncCaptureIncomplete = true;
+			st_initial.AsyncCaptureSucceeded = false;
+		} else if (target_unusable) {
+			st_initial.AsyncFallbackFailed = true;
+			st_initial.AsyncFallbackMaterialized = false;
+		}
+	};
+
+	bool const can_record = capture_armed
+		? (MTRuntime::Render_Enabled() && !MTRuntime::Is_Current_Thread_Sim_Role())
+		: (MTRuntime::Is_Render_Pool_Active() && !st_initial.AsyncFallbackFailed);
+	if (!can_record || target == nullptr || DepthBuffer == nullptr || AlphaBuffer == nullptr) {
+		abort_armed_capture(target == nullptr);
 		return;
 	}
 
 	Surface * z_surf = DepthBuffer->Get_Surface();
 	Surface * a_surf = AlphaBuffer->Get_Surface();
 	if (z_surf == nullptr || a_surf == nullptr) {
+		abort_armed_capture(false);
 		return;
 	}
 
 	Rect const surf_rect = target->Get_Rect();
-	Rect clamped = Intersect(viewport, surf_rect);
+	int origin_x = 0;
+	int origin_y = 0;
+	if (viewport.X > 0 && viewport.Width <= surf_rect.Width && (viewport.X + viewport.Width) > surf_rect.Width) {
+		origin_x = viewport.X;
+	}
+	if (viewport.Y > 0 && viewport.Height <= surf_rect.Height && (viewport.Y + viewport.Height) > surf_rect.Height) {
+		origin_y = viewport.Y;
+	}
+	Rect const local_viewport(viewport.X - origin_x, viewport.Y - origin_y, viewport.Width, viewport.Height);
+	Rect clamped = Intersect(local_viewport, surf_rect);
 	if (!clamped.Is_Valid() || target->Bytes_Per_Pixel() != 2) {
+		abort_armed_capture(!clamped.Is_Valid());
 		return;
 	}
 
@@ -2815,6 +3098,7 @@ void MTRenderQueue::Begin_Pass(Surface * target, Rect const & viewport)
 		|| (clamped.X + clamped.Width) > z_w
 		|| (clamped.X + clamped.Width) > a_w
 		|| (clamped.Y - z_by + clamped.Height) > z_h) {
+		abort_armed_capture(false);
 		return;
 	}
 
@@ -2822,22 +3106,27 @@ void MTRenderQueue::Begin_Pass(Surface * target, Rect const & viewport)
 	if (st.Recording) {
 		return;
 	}
+	st.Release_Pinned_Snapshot();
+
 	void * locked_target = nullptr;
 	void * locked_a = nullptr;
 	{
 		InternalLockScope guard;
 		locked_target = target->Lock(Point2D(0, 0));
 		if (locked_target == nullptr) {
+			abort_armed_capture(true);
 			return;
 		}
 		if (z_surf->Lock(Point2D(0, 0)) == nullptr) {
 			target->Unlock();
+			abort_armed_capture(false);
 			return;
 		}
 		locked_a = a_surf->Lock(Point2D(0, 0));
 		if (locked_a == nullptr) {
 			z_surf->Unlock();
 			target->Unlock();
+			abort_armed_capture(false);
 			return;
 		}
 	}
@@ -2849,6 +3138,7 @@ void MTRenderQueue::Begin_Pass(Surface * target, Rect const & viewport)
 		a_surf->Unlock();
 		z_surf->Unlock();
 		target->Unlock();
+		abort_armed_capture(false);
 		return;
 	}
 	int const a_h = static_cast<int>((a_end - a_start) / static_cast<unsigned int>(a_w * 2));
@@ -2857,13 +3147,17 @@ void MTRenderQueue::Begin_Pass(Surface * target, Rect const & viewport)
 		a_surf->Unlock();
 		z_surf->Unlock();
 		target->Unlock();
+		abort_armed_capture(false);
 		return;
 	}
 
 	st.TargetSurface = target;
+	st.TargetLocked = true;
 	st.ZSurface = z_surf;
 	st.ASurface = a_surf;
 	st.Viewport = clamped;
+	st.SurfaceOriginX = origin_x;
+	st.SurfaceOriginY = origin_y;
 	st.View.TargetBase = static_cast<unsigned char *>(locked_target);
 	st.View.TargetPitch = target->Stride();
 	st.View.TargetBpp = target->Bytes_Per_Pixel();
@@ -2884,6 +3178,8 @@ void MTRenderQueue::Begin_Pass(Surface * target, Rect const & viewport)
 
 	st.NumBands = (clamped.Height + st.BandHeight - 1) / st.BandHeight;
 	st.Commands.clear();
+	st.CommandMeta.clear();
+	g_CurrentCmdMeta = RenderCmdMeta{};
 	st.CrossBandIndices.clear();
 	st.ScratchUsed = 0;
 	st.Reset_Xlat_Mru();
@@ -2921,14 +3217,107 @@ void MTRenderQueue::End_Pass(void)
 		g_LocalIsPassOwner = false;
 		return;
 	}
-	Flush_Internal(st, false);
+
+	if (st.AsyncCaptureArmed) {
+		if (!st.AsyncCaptureIncomplete) {
+			st.PinnedSnapshot.Valid = true;
+			st.PinnedSnapshot.RecordedViewport = st.Viewport;
+			st.PinnedSnapshot.RecordedTargetWidth = st.View.TargetWidth;
+			st.PinnedSnapshot.RecordedTargetHeight = st.View.TargetHeight;
+			st.PinnedSnapshot.Commands.swap(st.Commands);
+			st.PinnedSnapshot.CommandMeta.swap(st.CommandMeta);
+			st.PinnedSnapshot.ScratchArena.assign(
+				st.ScratchArena.data(),
+				st.ScratchArena.data() + st.ScratchUsed);
+			st.PinnedSnapshot.RetainedLightRemaps.swap(st.RetainedLightRemaps);
+
+			bool need_pose_copy = false;
+			bool has_depth_writes = false;
+			for (std::size_t ci = 0; ci < st.PinnedSnapshot.Commands.size(); ++ci) {
+				RenderCommand const & sc = st.PinnedSnapshot.Commands[ci];
+				if (sc.Kind == RenderCmdKind::VoxelComposite
+					|| (sc.Kind == RenderCmdKind::RleSprite && (sc.CmdFlags & CMD_FLAG_RLE_ARENA) == 0 && sc.RleSprite.PoseRowsBase != POSE_NONE_U32)) {
+					need_pose_copy = true;
+				}
+				if ((sc.Kind == RenderCmdKind::DepthShadedLine && sc.DepthShadedLine.WriteDepth)
+					|| (sc.Kind == RenderCmdKind::DepthAntialiasedLine && sc.DepthAntialiasedLine.WriteDepth)
+					|| (sc.Kind == RenderCmdKind::BitSprite && sc.KernelKind == static_cast<std::uint8_t>(BlitKernelKind::Generic))
+					|| (sc.Kind == RenderCmdKind::RleSprite && sc.KernelKind == static_cast<std::uint8_t>(RleKernelKind::Generic))
+					|| (sc.Kind == RenderCmdKind::VoxelComposite && sc.KernelKind == static_cast<std::uint8_t>(BlitKernelKind::Generic))
+					|| (sc.Kind == RenderCmdKind::IsoDiamond && sc.IsoDiamond.UseZ)
+					|| (sc.Kind == RenderCmdKind::IsoExtra && sc.IsoExtra.UseZ)) {
+					has_depth_writes = true;
+				}
+			}
+
+			if (need_pose_copy) {
+				st.PinnedSnapshot.PoseEntries = st.PoseEntries;
+				for (std::size_t pi = 0; pi < st.PinnedSnapshot.PoseEntries.size(); ++pi) {
+					st.PinnedSnapshot.PoseEntries[pi].Packed = nullptr;
+				}
+				st.PinnedSnapshot.PoseRowOffsets = st.PoseRowOffsets;
+				st.PinnedSnapshot.PoseSpanRows = st.PoseSpanRows;
+				st.PinnedSnapshot.PoseSpanData = st.PoseSpanData;
+			}
+
+			st.PinnedSnapshot.HasDepthWrites = has_depth_writes;
+			st.PinnedSnapshot.DepthDirty = false;
+			if (has_depth_writes && st.ZSurface != nullptr && DepthBuffer != nullptr) {
+				int const zw = static_cast<int>(DepthBuffer->Get_Buffer_Width());
+				int const zh = DepthBuffer->Get_Buffer_Height();
+				int const row_bytes = zw * 2;
+				if (row_bytes > 0 && zh > 0 && st.ZMemLo != 0) {
+					int const z_pitch = st.ZSurface->Stride();
+					auto const * z_src = reinterpret_cast<std::uint8_t const *>(st.ZMemLo);
+					st.PinnedSnapshot.CleanDepthRowBytes = row_bytes;
+					st.PinnedSnapshot.CleanDepthRows = zh;
+					st.PinnedSnapshot.CleanDepthBytes.resize(static_cast<std::size_t>(row_bytes) * zh);
+					for (int r = 0; r < zh; ++r) {
+						std::memcpy(
+							st.PinnedSnapshot.CleanDepthBytes.data() + static_cast<std::size_t>(r) * row_bytes,
+							z_src + static_cast<std::ptrdiff_t>(r) * z_pitch,
+							static_cast<std::size_t>(row_bytes));
+					}
+				}
+			}
+
+			if (st.ClearPoseVectorsOnFlush || st.PoseEntries.size() >= POSE_MAX_ACTIVE) {
+				st.Clear_All_Pose_Storage();
+			}
+			for (int b = 0; b < st.NumBands; ++b) {
+				st.BandBuckets[static_cast<std::size_t>(b)].clear();
+			}
+			st.AsyncCaptureArmed = false;
+			st.AsyncCaptureSucceeded = true;
+			st.AsyncFallbackMaterialized = false;
+			st.AsyncFallbackTileSurface = nullptr;
+		} else {
+			bool const bg_ok = st.Ensure_Async_Fallback_Background_Copied();
+			Flush_Internal(st, false);
+			st.AsyncFallbackMaterialized = bg_ok && !st.AsyncFallbackFailed && st.TargetLocked && (st.View.TargetBase != nullptr);
+			if (!st.AsyncFallbackMaterialized) {
+				st.AsyncFallbackFailed = true;
+			}
+			st.AsyncCaptureArmed = false;
+			st.AsyncCaptureSucceeded = false;
+			st.AsyncFallbackTileSurface = nullptr;
+		}
+	} else {
+		Flush_Internal(st, false);
+	}
+
 	st.Release_Light_Remaps();
+	st.Commands.clear();
+	st.CommandMeta.clear();
+	g_CurrentCmdMeta = RenderCmdMeta{};
 	st.CrossBandIndices.clear();
 	st.ScratchUsed = 0;
 	st.LastRemapOffset = -1;
 	st.HasVoxelCacheRefs = false;
 	st.ResolvingMultipart = false;
 	st.Recording = false;
+	st.SurfaceOriginX = 0;
+	st.SurfaceOriginY = 0;
 	g_LocalRecordingSurface = nullptr;
 	g_LocalIsPassOwner = false;
 
@@ -2940,11 +3329,12 @@ void MTRenderQueue::End_Pass(void)
 		if (st.ZSurface != nullptr) {
 			st.ZSurface->Unlock();
 		}
-		if (st.TargetSurface != nullptr) {
+		if (st.TargetSurface != nullptr && st.TargetLocked) {
 			st.TargetSurface->Unlock();
 		}
 	}
 
+	st.TargetLocked = false;
 	st.TargetSurface = nullptr;
 	st.ZSurface = nullptr;
 	st.ASurface = nullptr;
@@ -2958,10 +3348,18 @@ void MTRenderQueue::End_Pass(void)
 
 bool MTRenderQueue::Is_Recording(Surface const * surface)
 {
-	if (surface == nullptr || surface != g_LocalRecordingSurface) {
+	if (g_InInternalLock || surface == nullptr || surface != g_LocalRecordingSurface) {
 		return false;
 	}
 	return !MTRuntime::In_Parallel_Region();
+}
+
+Rect MTRenderQueue::Normalize_Recording_Clip(Surface const * surface, Rect const & cliprect)
+{
+	if (!Is_Recording(surface)) {
+		return cliprect;
+	}
+	return State().Normalize_Surface_Rect(cliprect);
 }
 
 bool MTRenderQueue::In_Internal_Lock(void)
@@ -2978,7 +3376,11 @@ bool MTRenderQueue::Should_Auto_Flush(Surface const * surface, void const * stor
 		return false;
 	}
 	MTRenderState const & st = State();
-	if (!st.Recording || st.Commands.empty()) {
+	if (!st.Recording) {
+		return false;
+	}
+	bool const armed_watch = st.AsyncCaptureArmed && !st.AsyncCaptureIncomplete;
+	if (st.Commands.empty() && !armed_watch) {
 		return false;
 	}
 	if (surface == st.TargetSurface || surface == st.ZSurface || surface == st.ASurface) {
@@ -3058,7 +3460,7 @@ bool MTRenderQueue::Try_Enqueue_Iso_Tile(
 	Surface & surface,
 	int x,
 	int y,
-	Rect const & cliprect,
+	Rect const & cliprect_in,
 	int height,
 	bool use_z,
 	bool fill,
@@ -3071,6 +3473,9 @@ bool MTRenderQueue::Try_Enqueue_Iso_Tile(
 	}
 
 	MTRenderState & st = State();
+	Rect const cliprect = st.Normalize_Surface_Rect(cliprect_in);
+	x -= st.SurfaceOriginX;
+	y -= st.SurfaceOriginY;
 	Rect const eff_clip = Intersect(cliprect, st.Viewport);
 	if (eff_clip.Width != cliprect.Width || eff_clip.Height != cliprect.Height || eff_clip.X != cliprect.X || eff_clip.Y != cliprect.Y) {
 		if (!st.Viewport.Is_Point_Within(cliprect.Top_Left())
@@ -3237,7 +3642,7 @@ bool MTRenderQueue::Try_Enqueue_Iso_Tile(
 bool MTRenderQueue::Try_Enqueue_Shape(
 	Surface & surface,
 	ConvertClass & convert,
-	Rect const & bounds,
+	Rect const & bounds_in,
 	Rect const & ddrect,
 	Rect const & shape_full_rect,
 	Rect const & srect_in,
@@ -3258,6 +3663,7 @@ bool MTRenderQueue::Try_Enqueue_Shape(
 	}
 
 	MTRenderState & st = State();
+	Rect const bounds = st.Normalize_Surface_Rect(bounds_in);
 	Rect drect = ddrect;
 	Rect srect = srect_in;
 	Rect const scliprect = compressed ? srect_in : shape_full_rect;
@@ -3462,7 +3868,7 @@ bool MTRenderQueue::Try_Enqueue_Blit_Block(
 
 bool MTRenderQueue::Try_Enqueue_Bit_Blit(
 	Surface & dest,
-	Rect const & dcliprect,
+	Rect const & dcliprect_in,
 	Rect const & ddrect,
 	Surface const & source,
 	Rect const & scliprect,
@@ -3480,6 +3886,7 @@ bool MTRenderQueue::Try_Enqueue_Bit_Blit(
 	}
 
 	MTRenderState & st = State();
+	Rect const dcliprect = st.Normalize_Surface_Rect(dcliprect_in);
 	Rect drect = ddrect;
 	Rect srect = ssrect;
 	if (!drect.Is_Valid() || !dcliprect.Is_Valid() || !srect.Is_Valid() || !scliprect.Is_Valid()) {
@@ -3600,7 +4007,7 @@ bool MTRenderQueue::Try_Enqueue_Bit_Blit(
 
 bool MTRenderQueue::Can_Enqueue_Clipped_Sprite(
 	Surface const & dest,
-	Rect const & dcliprect,
+	Rect const & dcliprect_in,
 	Rect const & ddrect,
 	Rect const & scliprect,
 	Rect const & ssrect,
@@ -3609,6 +4016,8 @@ bool MTRenderQueue::Can_Enqueue_Clipped_Sprite(
 	if (!Is_Recording(&dest)) {
 		return false;
 	}
+	MTRenderState const & st = State();
+	Rect const dcliprect = st.Normalize_Surface_Rect(dcliprect_in);
 	Rect drect = ddrect;
 	Rect srect = ssrect;
 	if (!drect.Is_Valid() || !dcliprect.Is_Valid() || !srect.Is_Valid() || !scliprect.Is_Valid()) {
@@ -3627,7 +4036,6 @@ bool MTRenderQueue::Can_Enqueue_Clipped_Sprite(
 	if (check_zero_z_limit && width > static_cast<int>(sizeof(kZeroZShape))) {
 		return false;
 	}
-	MTRenderState const & st = State();
 	if (abs_x < st.Viewport.X || abs_y < st.Viewport.Y
 		|| (abs_x + width) > (st.Viewport.X + st.Viewport.Width)
 		|| (abs_y + height) > (st.Viewport.Y + st.Viewport.Height)) {
@@ -3641,7 +4049,7 @@ bool MTRenderQueue::Can_Enqueue_Clipped_Sprite(
 
 bool MTRenderQueue::Try_Enqueue_Voxel_Composite(
 	Surface & dest,
-	Rect const & dcliprect,
+	Rect const & dcliprect_in,
 	Rect const & ddrect,
 	Rect const & ssrect,
 	StaticBufferClass::Entry const * const * parts,
@@ -3666,6 +4074,7 @@ bool MTRenderQueue::Try_Enqueue_Voxel_Composite(
 	}
 
 	MTRenderState & st = State();
+	Rect const dcliprect = st.Normalize_Surface_Rect(dcliprect_in);
 	Rect drect = ddrect;
 	Rect srect = ssrect;
 	Rect const scliprect(0, 0, 256, 256);
@@ -3773,7 +4182,7 @@ bool MTRenderQueue::Try_Enqueue_Voxel_Composite(
 
 bool MTRenderQueue::Try_Enqueue_Rle_Blit(
 	Surface & dest,
-	Rect const & dcliprect,
+	Rect const & dcliprect_in,
 	Rect const & ddrect,
 	void const * rle_pixels,
 	Rect const & scliprect,
@@ -3792,6 +4201,7 @@ bool MTRenderQueue::Try_Enqueue_Rle_Blit(
 	}
 
 	MTRenderState & st = State();
+	Rect const dcliprect = st.Normalize_Surface_Rect(dcliprect_in);
 	Rect drect = ddrect;
 	Rect srect = ssrect;
 	if (!drect.Is_Valid() || !dcliprect.Is_Valid() || !srect.Is_Valid() || !scliprect.Is_Valid()) {
@@ -3853,8 +4263,30 @@ bool MTRenderQueue::Try_Enqueue_Rle_Blit(
 
 	unsigned char const * sbuffer = static_cast<unsigned char const *>(rle_pixels);
 	std::uint32_t rows_base = POSE_NONE_U32;
+	std::uint8_t extra_cmd_flags = 0;
 	warp ^= (topmargin & 1) * 3;
-	if (from_voxel_cache && topmargin <= scliprect.Height - height) {
+	if (from_voxel_cache && st.AsyncCaptureArmed) {
+		for (int i = 0; i < topmargin; ++i) {
+			sbuffer += Rle_Row_Size(sbuffer);
+		}
+		unsigned char const * end_ptr = sbuffer;
+		for (int r = 0; r < height; ++r) {
+			end_ptr += Rle_Row_Size(end_ptr);
+		}
+		std::size_t const slice_bytes = static_cast<std::size_t>(end_ptr - sbuffer);
+		try {
+			std::size_t const arena_off = st.Allocate_Scratch(slice_bytes);
+			if (arena_off > 0xFFFFFFFFu) {
+				return false;
+			}
+			std::memcpy(st.ScratchArena.data() + arena_off, sbuffer, slice_bytes);
+			sbuffer = nullptr;
+			rows_base = static_cast<std::uint32_t>(arena_off);
+			extra_cmd_flags = CMD_FLAG_RLE_ARENA;
+		} catch (std::bad_alloc const &) {
+			return false;
+		}
+	} else if (from_voxel_cache && topmargin <= scliprect.Height - height) {
 		try {
 			std::uint16_t const pose_idx = st.Find_Or_Create_Pose(sbuffer, scliprect.Width, scliprect.Height, nullptr);
 			if (pose_idx != POSE_SLOT_EMPTY) {
@@ -3867,17 +4299,19 @@ bool MTRenderQueue::Try_Enqueue_Rle_Blit(
 		} catch (std::bad_alloc const &) {
 			return false;
 		}
+		st.HasVoxelCacheRefs = true;
 	} else {
 		for (int i = 0; i < topmargin; ++i) {
 			sbuffer += Rle_Row_Size(sbuffer);
 		}
+		st.HasVoxelCacheRefs |= from_voxel_cache;
 	}
-	st.HasVoxelCacheRefs |= from_voxel_cache;
 
 	bool const cross_band = is_predator && !Predator_Row_Safe(st.View, abs_x, width);
 	RenderCommand & cmd = st.Record_Command(RenderCmdKind::RleSprite, abs_y, abs_y + height, cross_band);
 	cmd.KernelKind = static_cast<std::uint8_t>(Classify_Rle_Kernel(blitter, convert_hint));
-	cmd.CmdFlags = static_cast<std::uint8_t>((static_cast<unsigned int>(warp) & CMD_WARP_MASK) << CMD_WARP_SHIFT);
+	cmd.CmdFlags = static_cast<std::uint8_t>(
+		extra_cmd_flags | ((static_cast<unsigned int>(warp) & CMD_WARP_MASK) << CMD_WARP_SHIFT));
 	cmd.RleSprite.BlitterPtr = &blitter;
 	cmd.RleSprite.Row0Src = sbuffer;
 	cmd.RleSprite.PoseRowsBase = rows_base;
@@ -3899,11 +4333,15 @@ bool MTRenderQueue::Try_Enqueue_Rle_Blit(
 
 void MTRenderQueue::Flush_For_Voxel_Cache_Reset(void)
 {
-	if (!g_LocalIsPassOwner) {
+	if (MTRuntime::Is_Current_Thread_Sim_Role()) {
 		return;
 	}
 	MTRenderState & st = State();
 	if (!st.Recording) {
+		st.Clear_All_Pose_Storage();
+		return;
+	}
+	if (!g_LocalIsPassOwner) {
 		return;
 	}
 	if (st.HasVoxelCacheRefs && !st.Commands.empty()) {
@@ -4017,8 +4455,8 @@ bool MTRenderQueue::Try_Blit_Cached_Voxel_Color(Surface & dest, Rect const & cli
 
 bool MTRenderQueue::Try_Enqueue_Depth_Alpha_Pixel(
 	Surface & surface,
-	Rect const & cliprect,
-	Point2D const & pixel,
+	Rect const & cliprect_in,
+	Point2D const & pixel_in,
 	int zdepth,
 	int red,
 	int green,
@@ -4027,10 +4465,14 @@ bool MTRenderQueue::Try_Enqueue_Depth_Alpha_Pixel(
 	if (!Is_Recording(&surface)) {
 		return false;
 	}
+	MTRenderState & st = State();
+	Rect const cliprect = st.Normalize_Surface_Rect(cliprect_in);
+	Point2D const pixel = (cliprect.X != cliprect_in.X || cliprect.Y != cliprect_in.Y)
+		? st.Normalize_Surface_Point(pixel_in)
+		: pixel_in;
 	if (!cliprect.Is_Point_Within(pixel)) {
 		return true;
 	}
-	MTRenderState & st = State();
 	if (!st.Viewport.Is_Point_Within(pixel)) {
 		return false;
 	}
@@ -4047,7 +4489,7 @@ bool MTRenderQueue::Try_Enqueue_Depth_Alpha_Pixel(
 
 bool MTRenderQueue::Try_Enqueue_Depth_Shaded_Line(
 	Surface & surface,
-	Rect const & cliprect,
+	Rect const & cliprect_in,
 	Point2D const & startpoint,
 	Point2D const & endpoint,
 	unsigned color,
@@ -4059,6 +4501,8 @@ bool MTRenderQueue::Try_Enqueue_Depth_Shaded_Line(
 		return false;
 	}
 
+	MTRenderState & st = State();
+	Rect const cliprect = st.Normalize_Surface_Rect(cliprect_in);
 	Rect const clipped_rect = Intersect(cliprect, surface.Get_Rect());
 	if (clipped_rect.Width == 0 && clipped_rect.Height == 0) {
 		return true;
@@ -4114,7 +4558,6 @@ bool MTRenderQueue::Try_Enqueue_Depth_Shaded_Line(
 	int const max_x = std::max(start.X, end.X);
 	int const min_y = std::min(start.Y, end.Y);
 	int const max_y = std::max(start.Y, end.Y);
-	MTRenderState & st = State();
 	if (min_x < st.Viewport.X || max_x >= (st.Viewport.X + st.Viewport.Width)
 		|| min_y < st.Viewport.Y || max_y >= (st.Viewport.Y + st.Viewport.Height)) {
 		return false;
@@ -4136,7 +4579,7 @@ bool MTRenderQueue::Try_Enqueue_Depth_Shaded_Line(
 
 bool MTRenderQueue::Try_Enqueue_Depth_Antialiased_Line(
 	Surface & surface,
-	Rect const & cliprect,
+	Rect const & cliprect_in,
 	Point2D const & startpoint,
 	Point2D const & endpoint,
 	RGBClass const & color,
@@ -4152,6 +4595,7 @@ bool MTRenderQueue::Try_Enqueue_Depth_Antialiased_Line(
 		return false;
 	}
 	MTRenderState & st = State();
+	Rect const cliprect = st.Normalize_Surface_Rect(cliprect_in);
 	RenderCommand & cmd = st.Record_Command(RenderCmdKind::DepthAntialiasedLine, st.Viewport.Y, st.Viewport.Y + st.Viewport.Height, true);
 	cmd.DepthAntialiasedLine.ClipX = cliprect.X;
 	cmd.DepthAntialiasedLine.ClipY = cliprect.Y;
@@ -4182,11 +4626,11 @@ bool MTRenderQueue::Try_Enqueue_Fill_Rect(
 	if (!Is_Recording(&surface)) {
 		return false;
 	}
+	MTRenderState & st = State();
 	Rect const clipped = Intersect(rect, surface.Get_Rect());
 	if (!clipped.Is_Valid()) {
 		return true;
 	}
-	MTRenderState & st = State();
 	if (clipped.X < st.Viewport.X || clipped.Y < st.Viewport.Y
 		|| (clipped.X + clipped.Width) > (st.Viewport.X + st.Viewport.Width)
 		|| (clipped.Y + clipped.Height) > (st.Viewport.Y + st.Viewport.Height)) {
@@ -4214,8 +4658,9 @@ bool MTRenderQueue::Try_Enqueue_Dashed_Line(
 		return false;
 	}
 
-	Point2D start = startpoint;
-	Point2D end = endpoint;
+	MTRenderState & st = State();
+	Point2D start = st.Normalize_Surface_Point(startpoint);
+	Point2D end = st.Normalize_Surface_Point(endpoint);
 	int initial_offset = 1;
 	if (start.X > end.X) {
 		std::swap(start, end);
@@ -4231,7 +4676,6 @@ bool MTRenderQueue::Try_Enqueue_Dashed_Line(
 	int const max_x = std::max(start.X, end.X);
 	int const min_y = std::min(start.Y, end.Y);
 	int const max_y = std::max(start.Y, end.Y);
-	MTRenderState & st = State();
 	if (min_x < st.Viewport.X || max_x >= (st.Viewport.X + st.Viewport.Width)
 		|| min_y < st.Viewport.Y || max_y >= (st.Viewport.Y + st.Viewport.Height)) {
 		return false;
@@ -4261,13 +4705,17 @@ bool MTRenderQueue::Try_Enqueue_Ellipse(
 	Point2D point,
 	int radx,
 	int rady,
-	Rect const & cliprect,
+	Rect const & cliprect_in,
 	unsigned short color)
 {
 	if (!Is_Recording(&surface) || radx <= 0 || rady <= 0) {
 		return false;
 	}
 	MTRenderState & st = State();
+	Rect const cliprect = st.Normalize_Surface_Rect(cliprect_in);
+	if (cliprect.X != cliprect_in.X || cliprect.Y != cliprect_in.Y) {
+		point = st.Normalize_Surface_Point(point);
+	}
 	if (cliprect.X < st.Viewport.X || cliprect.Y < st.Viewport.Y
 		|| (cliprect.X + cliprect.Width) > (st.Viewport.X + st.Viewport.Width)
 		|| (cliprect.Y + cliprect.Height) > (st.Viewport.Y + st.Viewport.Height)) {
@@ -4294,7 +4742,7 @@ bool MTRenderQueue::Try_Enqueue_Ellipse(
 
 bool MTRenderQueue::Try_Enqueue_Wave_Laser(
 	Surface & surface,
-	Rect const & cliprect,
+	Rect const & cliprect_in,
 	Point2D const * spans,
 	int span_count,
 	int start_y,
@@ -4311,6 +4759,15 @@ bool MTRenderQueue::Try_Enqueue_Wave_Laser(
 		return true;
 	}
 	MTRenderState & st = State();
+	Rect const cliprect = st.Normalize_Surface_Rect(cliprect_in);
+	if (cliprect.X != cliprect_in.X) {
+		xoff -= st.SurfaceOriginX;
+	}
+	if (cliprect.Y != cliprect_in.Y) {
+		start_y -= st.SurfaceOriginY;
+		end_y -= st.SurfaceOriginY;
+		tactical_y -= st.SurfaceOriginY;
+	}
 
 	std::uintptr_t zoff = 0;
 	{
@@ -4379,7 +4836,7 @@ bool MTRenderQueue::Try_Enqueue_Wave_Laser(
 
 bool MTRenderQueue::Try_Enqueue_Wave_Distort(
 	Surface & surface,
-	Rect const & cliprect,
+	Rect const & cliprect_in,
 	Point2D const * spans,
 	int span_count,
 	int start_y,
@@ -4401,6 +4858,16 @@ bool MTRenderQueue::Try_Enqueue_Wave_Distort(
 		return true;
 	}
 	MTRenderState & st = State();
+	Rect const cliprect = st.Normalize_Surface_Rect(cliprect_in);
+	if (cliprect.X != cliprect_in.X) {
+		xoff -= st.SurfaceOriginX;
+	}
+	if (cliprect.Y != cliprect_in.Y) {
+		start_y -= st.SurfaceOriginY;
+		end_y -= st.SurfaceOriginY;
+		yoff -= st.SurfaceOriginY;
+		tactical_y -= st.SurfaceOriginY;
+	}
 
 	std::uintptr_t zoff = 0;
 	{
@@ -4493,6 +4960,10 @@ bool MTRenderQueue::Try_Enqueue_Wave_Distort(
 	cmd.WaveDistort.ClipY = static_cast<std::int16_t>(cliprect.Y);
 	cmd.WaveDistort.ClipW = static_cast<std::int16_t>(cliprect.Width);
 	cmd.WaveDistort.ClipH = static_cast<std::int16_t>(cliprect.Height);
+	cmd.WaveDistort.SampleX0 = static_cast<std::int16_t>(cliprect.X);
+	cmd.WaveDistort.SampleY0 = static_cast<std::int16_t>(cliprect.Y);
+	cmd.WaveDistort.SampleX1 = static_cast<std::int16_t>(cliprect.X + cliprect.Width - 1);
+	cmd.WaveDistort.SampleY1 = static_cast<std::int16_t>(cliprect.Y + cliprect.Height - 1);
 	cmd.WaveDistort.XOff = static_cast<std::int16_t>(xoff);
 	cmd.WaveDistort.YOff = static_cast<std::int16_t>(yoff);
 	cmd.WaveDistort.TacticalY = static_cast<std::int16_t>(tactical_y);
@@ -4503,6 +4974,7 @@ bool MTRenderQueue::Try_Enqueue_Wave_Distort(
 	cmd.WaveDistort.StartZVal = start_zval;
 	cmd.WaveDistort.ZUnwrapped = z_unwrapped;
 	cmd.WaveDistort.IsMagnetic = is_magnetic;
+	cmd.WaveDistort.PreInset = false;
 	return true;
 }
 
@@ -4515,10 +4987,10 @@ bool MTRenderQueue::Try_Parallel_Fill_Rect(
 	int bpp,
 	int color)
 {
-	if (!MTRuntime::Is_Render_Active() || MTRuntime::In_Parallel_Region() || locked_top_left == nullptr) {
+	if (!MTRuntime::Is_Render_Pool_Active() || MTRuntime::In_Parallel_Region() || locked_top_left == nullptr) {
 		return false;
 	}
-	if (MTRuntime::Worker_Count() <= 1 || height < 32 || (width * height) < PARALLEL_FILL_MIN_PIXELS) {
+	if (MTRuntime::Render_Worker_Count() <= 1 || height < 32 || (width * height) < PARALLEL_FILL_MIN_PIXELS) {
 		return false;
 	}
 	if (Should_Auto_Flush(&surface)) {
@@ -4527,7 +4999,7 @@ bool MTRenderQueue::Try_Parallel_Fill_Rect(
 
 	unsigned char * const base = static_cast<unsigned char *>(locked_top_left);
 	if (bpp == 1) {
-		MTRuntime::Parallel_For(height, 32, [&](int y0, int y1, int) {
+		MTRuntime::Render_Parallel_For(height, 32, [&](int y0, int y1, int) {
 			for (int y = y0; y < y1; ++y) {
 				std::memset(base + y * pitch, color, static_cast<std::size_t>(width));
 			}
@@ -4538,7 +5010,7 @@ bool MTRenderQueue::Try_Parallel_Fill_Rect(
 	if (bpp == 2) {
 		unsigned short const val16 = static_cast<unsigned short>(color);
 		std::uint32_t const val32 = (static_cast<std::uint32_t>(val16) << 16) | val16;
-		MTRuntime::Parallel_For(height, 32, [&](int y0, int y1, int) {
+		MTRuntime::Render_Parallel_For(height, 32, [&](int y0, int y1, int) {
 			for (int y = y0; y < y1; ++y) {
 				unsigned short * row = reinterpret_cast<unsigned short *>(base + y * pitch);
 				int rem = width;
@@ -4570,10 +5042,10 @@ bool MTRenderQueue::Try_Parallel_Blit_Plain(
 	Rect const & scliprect,
 	Rect const & ssrect)
 {
-	if (!MTRuntime::Is_Render_Active() || MTRuntime::In_Parallel_Region() || &dest == &source) {
+	if (!MTRuntime::Is_Render_Pool_Active() || MTRuntime::In_Parallel_Region() || &dest == &source) {
 		return false;
 	}
-	if (MTRuntime::Worker_Count() <= 1) {
+	if (MTRuntime::Render_Worker_Count() <= 1) {
 		return false;
 	}
 
@@ -4642,7 +5114,7 @@ bool MTRenderQueue::Try_Parallel_Blit_Plain(
 		return false;
 	}
 
-	MTRuntime::Parallel_For(height, 32, [&](int y0, int y1, int) {
+	MTRuntime::Render_Parallel_For(height, 32, [&](int y0, int y1, int) {
 		for (int y = y0; y < y1; ++y) {
 			std::memcpy(dbase + y * dpitch, sbase + y * spitch, row_bytes);
 		}
@@ -4653,6 +5125,755 @@ bool MTRenderQueue::Try_Parallel_Blit_Plain(
 		dest.Unlock();
 		source.Unlock();
 	}
+	return true;
+}
+
+void MTRenderQueue::Set_Current_Command_Meta(RenderCmdMeta const & meta)
+{
+	g_CurrentCmdMeta = meta;
+}
+
+RenderCmdMeta MTRenderQueue::Current_Command_Meta(void)
+{
+	return g_CurrentCmdMeta;
+}
+
+void MTRenderQueue::Clear_Current_Command_Meta(void)
+{
+	g_CurrentCmdMeta = RenderCmdMeta{};
+}
+
+void MTRenderQueue::Begin_Committed_Frame(void)
+{
+	if (MTRuntime::Is_Current_Thread_Sim_Role()) {
+		return;
+	}
+	End_Pass();
+	MTRenderState & st = State();
+	st.AsyncCaptureArmed = false;
+	st.AsyncCaptureIncomplete = false;
+	st.AsyncCaptureSucceeded = false;
+	st.AsyncFallbackBgCopied = false;
+	st.AsyncFallbackFailed = false;
+	st.AsyncFallbackMaterialized = true;
+	st.AsyncFallbackTileSurface = nullptr;
+	st.Release_Pinned_Snapshot();
+}
+
+void MTRenderQueue::Notify_Committed_Background_Blit(bool succeeded)
+{
+	if (MTRuntime::Is_Current_Thread_Sim_Role()) {
+		return;
+	}
+	MTRenderState & st = State();
+	if (succeeded) {
+		st.AsyncFallbackFailed = false;
+		st.AsyncFallbackMaterialized = true;
+	} else {
+		st.AsyncFallbackFailed = true;
+		st.AsyncFallbackMaterialized = false;
+	}
+}
+
+void MTRenderQueue::Arm_Async_Snapshot_Capture(Surface * fallback_tile_surface, Rect const & fallback_tile_rect)
+{
+	if (MTRuntime::Is_Current_Thread_Sim_Role()) {
+		return;
+	}
+	End_Pass();
+	MTRenderState & st = State();
+	st.AsyncCaptureArmed = true;
+	st.AsyncCaptureIncomplete = false;
+	st.AsyncCaptureSucceeded = false;
+	st.AsyncFallbackBgCopied = false;
+	st.AsyncFallbackFailed = false;
+	st.AsyncFallbackMaterialized = false;
+	st.AsyncFallbackTileSurface = fallback_tile_surface;
+	st.AsyncFallbackTileRect = fallback_tile_rect;
+}
+
+void MTRenderQueue::Mark_Async_Fallback_Materialized(void)
+{
+	if (MTRuntime::Is_Current_Thread_Sim_Role()) {
+		return;
+	}
+	MTRenderState & st = State();
+	st.AsyncFallbackFailed = false;
+	st.AsyncFallbackMaterialized = true;
+}
+
+bool MTRenderQueue::Last_Async_Snapshot_Captured(void)
+{
+	return State().AsyncCaptureSucceeded;
+}
+
+bool MTRenderQueue::Last_Async_Fallback_Valid(void)
+{
+	MTRenderState const & st = State();
+	return !st.AsyncFallbackFailed && st.AsyncFallbackMaterialized;
+}
+
+bool MTRenderQueue::Has_Async_Snapshot(void)
+{
+	return State().PinnedSnapshot.Valid;
+}
+
+std::size_t MTRenderQueue::Async_Snapshot_Command_Count(void)
+{
+	MTRenderState const & st = State();
+	return st.PinnedSnapshot.Valid ? st.PinnedSnapshot.Commands.size() : 0u;
+}
+
+void MTRenderQueue::Clear_Async_Snapshot(void)
+{
+	if (MTRuntime::Is_Current_Thread_Sim_Role()) {
+		return;
+	}
+	MTRenderState & st = State();
+	st.AsyncCaptureArmed = false;
+	st.AsyncCaptureIncomplete = false;
+	st.AsyncCaptureSucceeded = false;
+	st.AsyncFallbackBgCopied = false;
+	st.AsyncFallbackTileSurface = nullptr;
+	st.Release_Pinned_Snapshot();
+}
+
+bool MTRenderQueue::Replay_Async_Snapshot(
+	Surface & dest_surface,
+	Rect const & dest_clip,
+	float alpha,
+	int cam_dx,
+	int cam_dy,
+	int dest_bias_x,
+	int dest_bias_y)
+{
+	if (MTRuntime::Is_Current_Thread_Sim_Role() || MTRuntime::In_Parallel_Region()) {
+		return false;
+	}
+	MTRenderState & st = State();
+	if (st.Recording || !st.PinnedSnapshot.Valid || DepthBuffer == nullptr || AlphaBuffer == nullptr) {
+		return false;
+	}
+	if (dest_surface.Bytes_Per_Pixel() != 2) {
+		return false;
+	}
+
+	Surface * const z_surf = DepthBuffer->Get_Surface();
+	Surface * const a_surf = AlphaBuffer->Get_Surface();
+	if (z_surf == nullptr || a_surf == nullptr) {
+		return false;
+	}
+
+	int const z_offset_x = cam_dx - dest_bias_x;
+	int const z_offset_y = cam_dy - dest_bias_y;
+	Rect const vp = st.PinnedSnapshot.RecordedViewport;
+	Rect const valid_z_on_dest(vp.X - z_offset_x, vp.Y - z_offset_y, vp.Width, vp.Height);
+	Rect const eff_clip = Intersect(Intersect(dest_clip, dest_surface.Get_Rect()), valid_z_on_dest);
+	if (!eff_clip.Is_Valid()) {
+		return true;
+	}
+
+	int const band_h = (st.BandHeight > 0) ? st.BandHeight : DEFAULT_BAND_HEIGHT;
+	int const num_bands = (eff_clip.Height + band_h - 1) / band_h;
+	if (num_bands <= 0) {
+		return true;
+	}
+
+	void * locked_dest = nullptr;
+	void * locked_z = nullptr;
+	void * locked_a = nullptr;
+	{
+		InternalLockScope guard;
+		locked_dest = dest_surface.Lock(Point2D(0, 0));
+		if (locked_dest == nullptr) {
+			return false;
+		}
+		locked_z = z_surf->Lock(Point2D(0, 0));
+		if (locked_z == nullptr) {
+			dest_surface.Unlock();
+			return false;
+		}
+		locked_a = a_surf->Lock(Point2D(0, 0));
+		if (locked_a == nullptr) {
+			z_surf->Unlock();
+			dest_surface.Unlock();
+			return false;
+		}
+	}
+
+	struct UnlockGuard {
+		Surface * Dest;
+		Surface * Z;
+		Surface * A;
+		~UnlockGuard(void)
+		{
+			InternalLockScope guard;
+			A->Unlock();
+			Z->Unlock();
+			Dest->Unlock();
+		}
+	} unlock_guard{&dest_surface, z_surf, a_surf};
+
+	std::uintptr_t const a_start = reinterpret_cast<std::uintptr_t>(locked_a);
+	std::uintptr_t const a_end = AlphaBuffer->Get_Buffer_End();
+	if (a_end <= a_start) {
+		return false;
+	}
+
+	RenderViewState replay_view;
+	replay_view.TargetBase = static_cast<unsigned char *>(locked_dest);
+	replay_view.TargetPitch = dest_surface.Stride();
+	replay_view.TargetBpp = 2;
+	replay_view.TargetWidth = dest_surface.Get_Width();
+	replay_view.TargetHeight = dest_surface.Get_Height();
+	{
+		InternalLockScope guard;
+		replay_view.ZOrigin = DepthBuffer->Get_Buffer_Offset(Point2D(0, 0));
+		replay_view.ZEnd = DepthBuffer->Get_Buffer_End();
+		replay_view.ZWidth = static_cast<int>(DepthBuffer->Get_Buffer_Width());
+		replay_view.ZHeight = DepthBuffer->Get_Buffer_Height();
+		replay_view.ZSize = static_cast<std::size_t>(replay_view.ZWidth) * replay_view.ZHeight * 2;
+		replay_view.ZBoundsY = DepthBuffer->Bounds.Y - z_offset_y;
+		replay_view.ZBiasX = z_offset_x;
+
+		replay_view.AOrigin = AlphaBuffer->Get_Buffer_Offset(Point2D(0, 0));
+		replay_view.AEnd = AlphaBuffer->Get_Buffer_End();
+		replay_view.AWidth = static_cast<int>(AlphaBuffer->Get_Buffer_Width());
+		replay_view.ABoundsY = AlphaBuffer->Bounds.Y - z_offset_y;
+		replay_view.ABiasX = z_offset_x;
+		replay_view.ASize = a_end - a_start;
+	}
+	replay_view.ClipX0 = eff_clip.X;
+	replay_view.ClipX1 = eff_clip.X + eff_clip.Width;
+
+	auto & snap = st.PinnedSnapshot;
+	if (snap.Commands.empty()) {
+		return true;
+	}
+
+	snap.ReplayCommands.clear();
+	snap.ReplayCommands.reserve(snap.Commands.size());
+	snap.ReplayCrossBandIndices.clear();
+	if (snap.ReplayBandBuckets.size() < static_cast<std::size_t>(num_bands)) {
+		snap.ReplayBandBuckets.resize(static_cast<std::size_t>(num_bands));
+	}
+	for (int b = 0; b < num_bands; ++b) {
+		snap.ReplayBandBuckets[static_cast<std::size_t>(b)].clear();
+	}
+
+	int const clip_x0 = eff_clip.X;
+	int const clip_x1 = eff_clip.X + eff_clip.Width;
+	int const clip_y0 = eff_clip.Y;
+	int const clip_y1 = eff_clip.Y + eff_clip.Height;
+	float const clamped_alpha = std::clamp(alpha, 0.0f, 1.0f);
+	float const interp_t = clamped_alpha - 1.0f;
+
+	std::size_t const cmd_count = snap.Commands.size();
+	for (std::size_t i = 0; i < cmd_count; ++i) {
+		RenderCommand c = snap.Commands[i];
+		RenderCmdMeta const meta = (i < snap.CommandMeta.size()) ? snap.CommandMeta[i] : RenderCmdMeta{};
+
+		int ent_dx = 0;
+		int ent_dy = 0;
+		int ent_dz = 0;
+		if ((meta.Flags & RCMD_META_MOVING) != 0) {
+			ent_dx = static_cast<int>(std::lround(interp_t * static_cast<float>(meta.VelX)));
+			ent_dy = static_cast<int>(std::lround(interp_t * static_cast<float>(meta.VelY)));
+			ent_dz = static_cast<int>(std::lround(interp_t * static_cast<float>(meta.VelZRow0)));
+		} else if ((meta.Flags & RCMD_META_SCREEN_FIXED) != 0) {
+			ent_dx = cam_dx;
+			ent_dy = cam_dy;
+		}
+
+		int const sx = ent_dx - cam_dx + dest_bias_x;
+		int const sy = ent_dy - cam_dy + dest_bias_y;
+		int by0 = 0;
+		int by1 = 0;
+		bool is_cross_band = false;
+
+		switch (c.Kind) {
+		case RenderCmdKind::RleSprite: {
+			int x = c.RleSprite.AbsX + sx;
+			int const y = c.RleSprite.AbsY + sy;
+			int w = c.RleSprite.Width;
+			int const h = c.RleSprite.Height;
+			if (x + w <= clip_x0 || x >= clip_x1 || y + h <= clip_y0 || y >= clip_y1) {
+				continue;
+			}
+			if (x < clip_x0) {
+				int const cut = clip_x0 - x;
+				c.RleSprite.LeftMargin = static_cast<std::int16_t>(c.RleSprite.LeftMargin + cut);
+				if ((c.CmdFlags & CMD_FLAG_HAS_ZSHAPE) != 0 && c.RleSprite.ZShapeRow0 != nullptr) {
+					c.RleSprite.ZShapeRow0 += cut;
+				}
+				int warp = (c.CmdFlags >> CMD_WARP_SHIFT) & CMD_WARP_MASK;
+				warp ^= (cut & 1);
+				c.CmdFlags = static_cast<std::uint8_t>(
+					(c.CmdFlags & (CMD_FLAG_HAS_ZSHAPE | CMD_FLAG_RLE_ARENA))
+					| ((static_cast<unsigned>(warp) & CMD_WARP_MASK) << CMD_WARP_SHIFT));
+				x = clip_x0;
+				w -= cut;
+			}
+			if (x + w > clip_x1) {
+				w = clip_x1 - x;
+			}
+			if (w <= 0) {
+				continue;
+			}
+			c.RleSprite.AbsX = static_cast<std::int16_t>(x);
+			c.RleSprite.AbsY = static_cast<std::int16_t>(y);
+			c.RleSprite.Width = static_cast<std::int16_t>(w);
+			c.RleSprite.Row0Z += ent_dz;
+			by0 = std::max(y, clip_y0);
+			by1 = std::min(y + h, clip_y1);
+			if (c.KernelKind == static_cast<std::uint8_t>(RleKernelKind::Generic) && !Predator_Row_Safe(replay_view, x, w)) {
+				is_cross_band = true;
+			}
+			break;
+		}
+		case RenderCmdKind::BitSprite: {
+			int x = c.BitSprite.AbsX + sx;
+			int const y = c.BitSprite.AbsY + sy;
+			int w = c.BitSprite.Width;
+			int const h = c.BitSprite.Height;
+			if (x + w <= clip_x0 || x >= clip_x1 || y + h <= clip_y0 || y >= clip_y1) {
+				continue;
+			}
+			if (x < clip_x0) {
+				int const cut = clip_x0 - x;
+				if (c.BitSprite.ArenaOffset >= 0) {
+					c.BitSprite.ArenaOffset += cut;
+				} else if (c.BitSprite.SrcRow0 != nullptr) {
+					c.BitSprite.SrcRow0 += cut;
+				}
+				c.BitSprite.Row0Warp ^= static_cast<std::uint8_t>(cut & 1);
+				x = clip_x0;
+				w -= cut;
+			}
+			if (x + w > clip_x1) {
+				w = clip_x1 - x;
+			}
+			if (w <= 0) {
+				continue;
+			}
+			c.BitSprite.AbsX = static_cast<std::int16_t>(x);
+			c.BitSprite.AbsY = static_cast<std::int16_t>(y);
+			c.BitSprite.Width = static_cast<std::int16_t>(w);
+			c.BitSprite.Row0Z += ent_dz;
+			by0 = std::max(y, clip_y0);
+			by1 = std::min(y + h, clip_y1);
+			if (c.KernelKind == static_cast<std::uint8_t>(BlitKernelKind::Generic) && !Predator_Row_Safe(replay_view, x, w)) {
+				is_cross_band = true;
+			}
+			break;
+		}
+		case RenderCmdKind::VoxelComposite: {
+			int x = c.VoxelComposite.AbsX + sx;
+			int const y = c.VoxelComposite.AbsY + sy;
+			int w = c.VoxelComposite.Width;
+			int const h = c.VoxelComposite.Height;
+			if (x + w <= clip_x0 || x >= clip_x1 || y + h <= clip_y0 || y >= clip_y1) {
+				continue;
+			}
+			if (x < clip_x0) {
+				int const cut = clip_x0 - x;
+				c.VoxelComposite.SrcX = static_cast<std::int16_t>(c.VoxelComposite.SrcX + cut);
+				c.VoxelComposite.Row0Warp ^= static_cast<std::uint8_t>(cut & 1);
+				x = clip_x0;
+				w -= cut;
+			}
+			if (x + w > clip_x1) {
+				w = clip_x1 - x;
+			}
+			if (w <= 0) {
+				continue;
+			}
+			c.VoxelComposite.AbsX = static_cast<std::int16_t>(x);
+			c.VoxelComposite.AbsY = static_cast<std::int16_t>(y);
+			c.VoxelComposite.Width = static_cast<std::int16_t>(w);
+			c.VoxelComposite.Row0Z += ent_dz;
+			by0 = std::max(y, clip_y0);
+			by1 = std::min(y + h, clip_y1);
+			if (c.KernelKind == static_cast<std::uint8_t>(BlitKernelKind::Generic) && !Predator_Row_Safe(replay_view, x, w)) {
+				is_cross_band = true;
+			}
+			break;
+		}
+		case RenderCmdKind::FillRect: {
+			Rect const r = Intersect(Rect(c.FillRect.X + sx, c.FillRect.Y + sy, c.FillRect.Width, c.FillRect.Height), eff_clip);
+			if (!r.Is_Valid()) {
+				continue;
+			}
+			c.FillRect.X = r.X;
+			c.FillRect.Y = r.Y;
+			c.FillRect.Width = r.Width;
+			c.FillRect.Height = r.Height;
+			by0 = r.Y;
+			by1 = r.Y + r.Height;
+			break;
+		}
+		case RenderCmdKind::DepthAlphaPixel: {
+			c.DepthAlphaPixel.X += sx;
+			c.DepthAlphaPixel.Y += sy;
+			c.DepthAlphaPixel.ZDepth += ent_dz;
+			if (!eff_clip.Is_Point_Within(Point2D(c.DepthAlphaPixel.X, c.DepthAlphaPixel.Y))) {
+				continue;
+			}
+			by0 = c.DepthAlphaPixel.Y;
+			by1 = by0 + 1;
+			break;
+		}
+		case RenderCmdKind::DepthShadedLine: {
+			c.DepthShadedLine.StartX += sx;
+			c.DepthShadedLine.StartY += sy;
+			c.DepthShadedLine.EndX += sx;
+			c.DepthShadedLine.EndY += sy;
+			c.DepthShadedLine.InitialZ = static_cast<unsigned short>(c.DepthShadedLine.InitialZ + ent_dz);
+			int const min_x = std::min(c.DepthShadedLine.StartX, c.DepthShadedLine.EndX);
+			int const max_x = std::max(c.DepthShadedLine.StartX, c.DepthShadedLine.EndX);
+			int const min_y = std::min(c.DepthShadedLine.StartY, c.DepthShadedLine.EndY);
+			int const max_y = std::max(c.DepthShadedLine.StartY, c.DepthShadedLine.EndY);
+			if (max_x < clip_x0 || min_x >= clip_x1 || max_y < clip_y0 || min_y >= clip_y1) {
+				continue;
+			}
+			by0 = std::max(min_y, clip_y0);
+			by1 = std::min(max_y + 1, clip_y1);
+			break;
+		}
+		case RenderCmdKind::DashedLine: {
+			c.DashedLine.StartX += sx;
+			c.DashedLine.StartY += sy;
+			c.DashedLine.EndX += sx;
+			c.DashedLine.EndY += sy;
+			int const min_x = std::min(c.DashedLine.StartX, c.DashedLine.EndX);
+			int const max_x = std::max(c.DashedLine.StartX, c.DashedLine.EndX);
+			int const min_y = std::min(c.DashedLine.StartY, c.DashedLine.EndY);
+			int const max_y = std::max(c.DashedLine.StartY, c.DashedLine.EndY);
+			if (max_x < clip_x0 || min_x >= clip_x1 || max_y < clip_y0 || min_y >= clip_y1) {
+				continue;
+			}
+			by0 = std::max(min_y, clip_y0);
+			by1 = std::min(max_y + 1, clip_y1);
+			break;
+		}
+		case RenderCmdKind::Ellipse: {
+			Rect const rc = Intersect(Rect(c.Ellipse.ClipX + sx, c.Ellipse.ClipY + sy, c.Ellipse.ClipW, c.Ellipse.ClipH), eff_clip);
+			if (!rc.Is_Valid()) {
+				continue;
+			}
+			c.Ellipse.CenterX += sx;
+			c.Ellipse.CenterY += sy;
+			c.Ellipse.ClipX = rc.X;
+			c.Ellipse.ClipY = rc.Y;
+			c.Ellipse.ClipW = rc.Width;
+			c.Ellipse.ClipH = rc.Height;
+			by0 = std::max(rc.Y, c.Ellipse.CenterY - c.Ellipse.RadY);
+			by1 = std::min(rc.Y + rc.Height, c.Ellipse.CenterY + c.Ellipse.RadY + 1);
+			if (by0 >= by1) {
+				continue;
+			}
+			break;
+		}
+		case RenderCmdKind::WaveLaser: {
+			Rect const orig_box = c.WaveLaser.ZUnwrapped
+				? Rect(c.WaveLaser.ClipX + sx, c.WaveLaser.ClipY + sy, c.WaveLaser.ClipW, c.WaveLaser.ClipH)
+				: Rect(c.WaveLaser.ClipX + 2 + sx, c.WaveLaser.ClipY + 2 + sy, c.WaveLaser.ClipW - 3, c.WaveLaser.ClipH - 3);
+			if (!orig_box.Is_Valid()) {
+				continue;
+			}
+			Rect const rc = Intersect(orig_box, eff_clip);
+			if (!rc.Is_Valid()) {
+				continue;
+			}
+			c.WaveLaser.StartY += sy;
+			c.WaveLaser.EndY += sy;
+			c.WaveLaser.XOff += sx;
+			c.WaveLaser.TacticalY = replay_view.ZBoundsY;
+			c.WaveLaser.ClipX = rc.X;
+			c.WaveLaser.ClipY = rc.Y;
+			c.WaveLaser.ClipW = rc.Width - 1;
+			c.WaveLaser.ClipH = rc.Height - 1;
+			c.WaveLaser.ZUnwrapped = true;
+			by0 = std::max(c.WaveLaser.StartY, rc.Y);
+			by1 = std::min(c.WaveLaser.EndY + 1, rc.Y + rc.Height);
+			if (by0 >= by1) {
+				continue;
+			}
+			break;
+		}
+		case RenderCmdKind::WaveDistort: {
+			int const orig_cx = c.WaveDistort.ClipX + sx;
+			int const orig_cy = c.WaveDistort.ClipY + sy;
+			int const orig_cw = c.WaveDistort.ClipW;
+			int const orig_ch = c.WaveDistort.ClipH;
+			Rect const sample_rc = Intersect(Rect(orig_cx, orig_cy, orig_cw, orig_ch), eff_clip);
+			if (!sample_rc.Is_Valid()) {
+				continue;
+			}
+			int const margin = c.WaveDistort.ZUnwrapped ? 3 : 2;
+			int const wx0 = orig_cx + margin;
+			int const wx1 = orig_cx + orig_cw - margin;
+			int const wy0 = orig_cy + margin;
+			int const wy1 = orig_cy + orig_ch - margin;
+			if (wx0 > wx1 || wy0 > wy1) {
+				continue;
+			}
+			Rect const rc = Intersect(Rect(wx0, wy0, wx1 - wx0 + 1, wy1 - wy0 + 1), eff_clip);
+			if (!rc.Is_Valid()) {
+				continue;
+			}
+			c.WaveDistort.StartY = static_cast<std::int16_t>(c.WaveDistort.StartY + sy);
+			c.WaveDistort.EndY = static_cast<std::int16_t>(c.WaveDistort.EndY + sy);
+			c.WaveDistort.XOff = static_cast<std::int16_t>(c.WaveDistort.XOff + sx);
+			c.WaveDistort.YOff = static_cast<std::int16_t>(c.WaveDistort.YOff + sy);
+			c.WaveDistort.TacticalY = static_cast<std::int16_t>(replay_view.ZBoundsY);
+			c.WaveDistort.ClipX = static_cast<std::int16_t>(rc.X);
+			c.WaveDistort.ClipY = static_cast<std::int16_t>(rc.Y);
+			c.WaveDistort.ClipW = static_cast<std::int16_t>(rc.Width);
+			c.WaveDistort.ClipH = static_cast<std::int16_t>(rc.Height);
+			c.WaveDistort.SampleX0 = static_cast<std::int16_t>(sample_rc.X);
+			c.WaveDistort.SampleY0 = static_cast<std::int16_t>(sample_rc.Y);
+			c.WaveDistort.SampleX1 = static_cast<std::int16_t>(sample_rc.X + sample_rc.Width - 1);
+			c.WaveDistort.SampleY1 = static_cast<std::int16_t>(sample_rc.Y + sample_rc.Height - 1);
+			c.WaveDistort.PreInset = true;
+			by0 = std::max<int>(c.WaveDistort.StartY, clip_y0);
+			by1 = std::min<int>(c.WaveDistort.EndY + 1, clip_y1);
+			if (by0 >= by1) {
+				continue;
+			}
+			is_cross_band = (c.WaveDistort.Direction != FACING_E && c.WaveDistort.Direction != FACING_W);
+			break;
+		}
+		case RenderCmdKind::DepthAntialiasedLine: {
+			if (replay_view.TargetWidth <= 2 || replay_view.TargetHeight <= 2) {
+				continue;
+			}
+			int const cap_w = (snap.RecordedTargetWidth > 2) ? snap.RecordedTargetWidth : (vp.X + vp.Width);
+			int const cap_h = (snap.RecordedTargetHeight > 2) ? snap.RecordedTargetHeight : (vp.Y + vp.Height);
+			if (cap_w <= 2 || cap_h <= 2) {
+				continue;
+			}
+			Rect const shrunk_cap_rect(1, 1, cap_w - 2, cap_h - 2);
+			DepthAntialiasedLinePayload & p = c.DepthAntialiasedLine;
+			Rect const orig_clip = Intersect(Rect(p.ClipX, p.ClipY, p.ClipW, p.ClipH), shrunk_cap_rect);
+			if (!orig_clip.Is_Valid()) {
+				continue;
+			}
+			Rect const shrunk_dest_rect(1, 1, replay_view.TargetWidth - 2, replay_view.TargetHeight - 2);
+			Rect const safe_dest = Intersect(eff_clip, shrunk_dest_rect);
+			Rect const new_clip = Intersect(
+				Rect(orig_clip.X + sx, orig_clip.Y + sy, orig_clip.Width, orig_clip.Height),
+				safe_dest);
+			if (!new_clip.Is_Valid()) {
+				continue;
+			}
+			int const abs_sx = orig_clip.X + p.StartX + sx;
+			int const abs_sy = orig_clip.Y + p.StartY + sy;
+			int const abs_ex = orig_clip.X + p.EndX + sx;
+			int const abs_ey = orig_clip.Y + p.EndY + sy;
+			int const min_x = std::min(abs_sx, abs_ex);
+			int const max_x = std::max(abs_sx, abs_ex);
+			int const min_y = std::min(abs_sy, abs_ey);
+			int const max_y = std::max(abs_sy, abs_ey);
+			if (max_x < new_clip.X || min_x >= new_clip.X + new_clip.Width
+				|| max_y < new_clip.Y || min_y >= new_clip.Y + new_clip.Height) {
+				continue;
+			}
+			int const depth_delta = ent_dz + (new_clip.Y - orig_clip.Y) + sy;
+			p.ClipX = new_clip.X;
+			p.ClipY = new_clip.Y;
+			p.ClipW = new_clip.Width;
+			p.ClipH = new_clip.Height;
+			p.StartX = abs_sx - new_clip.X;
+			p.StartY = abs_sy - new_clip.Y;
+			p.EndX = abs_ex - new_clip.X;
+			p.EndY = abs_ey - new_clip.Y;
+			p.StartDepth += depth_delta;
+			p.EndDepth += depth_delta;
+			by0 = std::max(min_y, new_clip.Y);
+			by1 = std::min(max_y + 1, new_clip.Y + new_clip.Height);
+			is_cross_band = true;
+			break;
+		}
+		default:
+			continue;
+		}
+
+		if (by0 >= by1) {
+			continue;
+		}
+		c.Y0 = static_cast<std::int16_t>(by0);
+		c.Y1 = static_cast<std::int16_t>(by1);
+		int const out_idx = static_cast<int>(snap.ReplayCommands.size());
+		snap.ReplayCommands.push_back(c);
+		if (is_cross_band) {
+			snap.ReplayCrossBandIndices.push_back(out_idx);
+		} else {
+			int const b0 = (by0 - clip_y0) / band_h;
+			int const b1 = (by1 - 1 - clip_y0) / band_h;
+			for (int b = b0; b <= b1; ++b) {
+				snap.ReplayBandBuckets[static_cast<std::size_t>(b)].push_back(out_idx);
+			}
+		}
+	}
+
+	auto restore_clean_depth = [&]() {
+		if (!snap.HasDepthWrites || snap.CleanDepthBytes.empty() || locked_z == nullptr) {
+			return;
+		}
+		int const z_pitch = z_surf->Stride();
+		int const rows = std::min(snap.CleanDepthRows, DepthBuffer->Get_Buffer_Height());
+		int const row_bytes = std::min(snap.CleanDepthRowBytes, static_cast<int>(DepthBuffer->Get_Buffer_Width()) * 2);
+		auto * z_dst = static_cast<std::uint8_t *>(locked_z);
+		std::uint8_t const * const z_src = snap.CleanDepthBytes.data();
+		int const src_stride = snap.CleanDepthRowBytes;
+		MTRuntime::Render_Parallel_For(rows, 32, [&](int r0, int r1, int) {
+			for (int r = r0; r < r1; ++r) {
+				std::memcpy(
+					z_dst + static_cast<std::ptrdiff_t>(r) * z_pitch,
+					z_src + static_cast<std::size_t>(r) * src_stride,
+					static_cast<std::size_t>(row_bytes));
+			}
+		});
+		snap.DepthDirty = false;
+	};
+
+	if (snap.DepthDirty) {
+		restore_clean_depth();
+	}
+
+	if (snap.ReplayCommands.empty()) {
+		return true;
+	}
+
+	struct DepthRestoreExitGuard {
+		decltype(restore_clean_depth) & RestoreFn;
+		bool Armed;
+		~DepthRestoreExitGuard(void)
+		{
+			if (Armed) {
+				RestoreFn();
+			}
+		}
+	} depth_restore_guard{restore_clean_depth, snap.HasDepthWrites};
+	if (snap.HasDepthWrites) {
+		snap.DepthDirty = true;
+	}
+
+	struct SnapshotStorageSwapGuard {
+		MTRenderState & St;
+		MTRenderState::PinnedAsyncSnapshot & Snap;
+		SnapshotStorageSwapGuard(MTRenderState & st_ref, MTRenderState::PinnedAsyncSnapshot & snap_ref)
+			: St(st_ref), Snap(snap_ref)
+		{
+			St.ScratchArena.swap(Snap.ScratchArena);
+			St.PoseEntries.swap(Snap.PoseEntries);
+			St.PoseRowOffsets.swap(Snap.PoseRowOffsets);
+			St.PoseSpanRows.swap(Snap.PoseSpanRows);
+			St.PoseSpanData.swap(Snap.PoseSpanData);
+		}
+		~SnapshotStorageSwapGuard(void)
+		{
+			St.PoseSpanData.swap(Snap.PoseSpanData);
+			St.PoseSpanRows.swap(Snap.PoseSpanRows);
+			St.PoseRowOffsets.swap(Snap.PoseRowOffsets);
+			St.PoseEntries.swap(Snap.PoseEntries);
+			St.ScratchArena.swap(Snap.ScratchArena);
+		}
+	} storage_guard(st, snap);
+
+	auto execute_replay_aa_line = [&](DepthAntialiasedLinePayload const & p) {
+		InternalLockScope guard;
+		RGBClass color(p.Red, p.Green, p.Blue);
+		MT_Rasterize_Depth_Antialiased_Line(
+			dest_surface,
+			Rect(p.ClipX, p.ClipY, p.ClipW, p.ClipH),
+			Point2D(p.StartX, p.StartY),
+			Point2D(p.EndX, p.EndY),
+			color,
+			p.StartDepth,
+			p.EndDepth,
+			p.WriteDepth,
+			p.BlendRed,
+			p.BlendGreen,
+			p.BlendBlue,
+			p.Intensity,
+			replay_view.ZBiasX,
+			replay_view.ZBoundsY,
+			replay_view.ABiasX,
+			replay_view.ABoundsY,
+			&eff_clip);
+	};
+
+	if (snap.ReplayCrossBandIndices.empty()) {
+		MTRuntime::Render_Parallel_For(num_bands, 1, [&](int b_begin, int b_end, int) {
+			for (int b = b_begin; b < b_end; ++b) {
+				std::vector<int> const & bucket = snap.ReplayBandBuckets[static_cast<std::size_t>(b)];
+				if (bucket.empty()) {
+					continue;
+				}
+				int const band_y0 = clip_y0 + b * band_h;
+				int const band_y1 = std::min(band_y0 + band_h, clip_y1);
+				for (std::size_t k = 0; k < bucket.size(); ++k) {
+					Execute_Band_Command(
+						snap.ReplayCommands[static_cast<std::size_t>(bucket[k])],
+						replay_view,
+						st,
+						band_y0,
+						band_y1);
+				}
+			}
+		});
+	} else {
+		std::vector<std::size_t> cursors(static_cast<std::size_t>(num_bands), 0u);
+		auto run_slice = [&](int up_to_idx) {
+			MTRuntime::Render_Parallel_For(num_bands, 1, [&](int b_begin, int b_end, int) {
+				for (int b = b_begin; b < b_end; ++b) {
+					std::vector<int> const & bucket = snap.ReplayBandBuckets[static_cast<std::size_t>(b)];
+					std::size_t & cur = cursors[static_cast<std::size_t>(b)];
+					if (cur >= bucket.size() || bucket[cur] >= up_to_idx) {
+						continue;
+					}
+					int const band_y0 = clip_y0 + b * band_h;
+					int const band_y1 = std::min(band_y0 + band_h, clip_y1);
+					while (cur < bucket.size() && bucket[cur] < up_to_idx) {
+						Execute_Band_Command(
+							snap.ReplayCommands[static_cast<std::size_t>(bucket[cur])],
+							replay_view,
+							st,
+							band_y0,
+							band_y1);
+						++cur;
+					}
+				}
+			});
+		};
+
+		int prev_end = 0;
+		for (std::size_t ci = 0; ci < snap.ReplayCrossBandIndices.size(); ++ci) {
+			int const cb_idx = snap.ReplayCrossBandIndices[ci];
+			if (cb_idx > prev_end) {
+				run_slice(cb_idx);
+			}
+			RenderCommand const & cb_cmd = snap.ReplayCommands[static_cast<std::size_t>(cb_idx)];
+			if (cb_cmd.Kind == RenderCmdKind::DepthAntialiasedLine) {
+				execute_replay_aa_line(cb_cmd.DepthAntialiasedLine);
+			} else {
+				Execute_Band_Command(
+					cb_cmd,
+					replay_view,
+					st,
+					clip_y0,
+					clip_y1);
+			}
+			prev_end = cb_idx + 1;
+		}
+		int const total_replay = static_cast<int>(snap.ReplayCommands.size());
+		if (total_replay > prev_end) {
+			run_slice(total_replay);
+		}
+	}
+
 	return true;
 }
 

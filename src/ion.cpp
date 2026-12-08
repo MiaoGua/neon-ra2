@@ -9,6 +9,7 @@
 #include "tactical.h"
 #include "revent.h"
 #include "map.h"
+#include "mt_async_sim.h"
 #endif
 #include "fastmath.h"
 #include "wwmath.h"
@@ -721,6 +722,14 @@ void __fastcall UpdateHashPalLighting(int r, int g, int b, bool tint)
 // FUNCTION: GAMEMD 0x0053AD00
 void __fastcall RecalcLighting(int r, int g, int b, bool tint)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_Sim_Loan_Active()) {
+		MTSimHost::Defer_Palette_Tint(r, g, b, tint);
+		Map.Update_Cell_Colors();
+		MTSimHost::Defer_Tactical_Redraw();
+		return;
+	}
+#endif
 	int i;
 	for (i = 0; i < TileDrawers.Count(); i++) {
 		TileDrawers[i]->Apply_Tint(r, g, b, tint);
@@ -933,6 +942,12 @@ void Add_Speech_Hold(void);
 // FUNCTION: GAMEMD 0x0053B460
 void __fastcall Start_Chrono_Screen_Effect(int duration)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([duration]() { Start_Chrono_Screen_Effect(duration); });
+		return;
+	}
+#endif
 	if (duration > 0) {
 		Capture_Chrono_Screen();
 		Ion_ChronoFramesRemaining = duration;
@@ -952,6 +967,12 @@ void __fastcall Start_Chrono_Screen_Effect(int duration)
 // FUNCTION: GAMEMD 0x0053B560
 void Update_Chrono_Screen_Effect(void)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([]() { Update_Chrono_Screen_Effect(); });
+		return;
+	}
+#endif
 	switch (Ion_ChronoEffectStage) {
 	case 0:
 		goto done;

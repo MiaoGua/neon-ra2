@@ -7,6 +7,7 @@
 #ifdef RA2_MODERN_BUILD
 #include "globals.h"
 #include "lightstorm.h"
+#include "mt_async_sim.h"
 #include "wwmous.h"
 #endif
 #include "keyboard.h"
@@ -103,7 +104,22 @@ bool WWKeyboardClass::Is_Wheel_Key(unsigned short key)
 // FUNCTION: GAMEMD 0x0054F000
 unsigned short WWKeyboardClass::Check(void) const
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Should_Inject_Checkpoint_Close_Breakout()) {
+		return(static_cast<unsigned short>(VK_ESCAPE | WWKEY_RLS_BIT));
+	}
+#endif
 	((WWKeyboardClass *)this)->Fill_Buffer_From_System();
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Should_Inject_Checkpoint_Close_Breakout()) {
+		return(static_cast<unsigned short>(VK_ESCAPE | WWKEY_RLS_BIT));
+	}
+	if (MTSimHost::Should_Suppress_Checkpoint_User_Breakout()) {
+		while (!Is_Buffer_Empty() && (Peek_Element() & 0xFF) == VK_ESCAPE) {
+			((WWKeyboardClass *)this)->Fetch_Element();
+		}
+	}
+#endif
 	if (Is_Buffer_Empty()) return(false);
 	return(Peek_Element());
 }
@@ -111,7 +127,21 @@ unsigned short WWKeyboardClass::Check(void) const
 // FUNCTION: GAMEMD 0x0054F050
 unsigned short WWKeyboardClass::Get(void)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Should_Inject_Checkpoint_Close_Breakout()) {
+		return(static_cast<unsigned short>(VK_ESCAPE | WWKEY_RLS_BIT));
+	}
+	while (!Check()) {
+		if (MTSimHost::Should_Inject_Checkpoint_Close_Breakout()) {
+			return(static_cast<unsigned short>(VK_ESCAPE | WWKEY_RLS_BIT));
+		}
+	}
+	if (MTSimHost::Should_Inject_Checkpoint_Close_Breakout()) {
+		return(static_cast<unsigned short>(VK_ESCAPE | WWKEY_RLS_BIT));
+	}
+#else
 	while (!Check()) {}
+#endif
 	return(Buff_Get());
 }
 
@@ -138,6 +168,31 @@ bool WWKeyboardClass::Put_Key_Message(unsigned short vk_key, bool release)
 			Set_Key_State(vk_key, release);
 
 			if (!Is_Mouse_Key(vk_key) && !Is_Wheel_Key(vk_key)) {
+#ifdef RA2_MODERN_BUILD
+				std::uint8_t replay_mods = 0;
+				bool const use_override = MTSimHost::Get_Replay_Modifier_Override(replay_mods);
+				bool const shift_down = use_override
+					? ((replay_mods & ASYNC_MOD_SHIFT) != 0)
+					: ((Get_Recorded_Key_State(VK_SHIFT) & 0x8000) != 0);
+				bool const ctrl_down = use_override
+					? ((replay_mods & ASYNC_MOD_CTRL) != 0)
+					: ((Get_Recorded_Key_State(VK_CONTROL) & 0x8000) != 0);
+				bool const alt_down = use_override
+					? ((replay_mods & ASYNC_MOD_ALT) != 0)
+					: ((Get_Recorded_Key_State(VK_MENU) & 0x8000) != 0);
+				if (shift_down) {
+					vk_key |= WWKEY_SHIFT_BIT;
+				}
+				if (ctrl_down) {
+					vk_key |= WWKEY_CTRL_BIT;
+				}
+				if (alt_down) {
+					if (vk_key == VK_TAB) {
+						return(true);
+					}
+					vk_key |= WWKEY_ALT_BIT;
+				}
+#else
 				if (Get_Recorded_Key_State(VK_SHIFT) & 0x8000) {
 					vk_key |= WWKEY_SHIFT_BIT;
 				}
@@ -150,6 +205,7 @@ bool WWKeyboardClass::Put_Key_Message(unsigned short vk_key, bool release)
 					}
 					vk_key |= WWKEY_ALT_BIT;
 				}
+#endif
 			}
 
 			if (release) {
@@ -283,6 +339,20 @@ bool WWKeyboardClass::Down(unsigned short key)
 		key = (key != VK_LBUTTON) ? VK_LBUTTON : VK_RBUTTON;
 	}
 
+#ifdef RA2_MODERN_BUILD
+	std::uint8_t replay_mods = 0;
+	if (MTSimHost::Get_Replay_Modifier_Override(replay_mods)) {
+		if (key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT) {
+			return((replay_mods & ASYNC_MOD_SHIFT) != 0);
+		}
+		if (key == VK_CONTROL || key == VK_LCONTROL || key == VK_RCONTROL) {
+			return((replay_mods & ASYNC_MOD_CTRL) != 0);
+		}
+		if (key == VK_MENU || key == VK_LMENU || key == VK_RMENU) {
+			return((replay_mods & ASYNC_MOD_ALT) != 0);
+		}
+	}
+#endif
 	return(Get_Recorded_Async_Key_State(key) != 0);
 }
 
@@ -349,8 +419,14 @@ void WWKeyboardClass::Clear(void)
 {
 	Fill_Buffer_From_System();
 	Head = Tail;
+#ifdef RA2_MODERN_BUILD
+	MTSimHost::Purge_Queued_Keyboard_Input_On_Main_Thread();
+#endif
 	Fill_Buffer_From_System();
 	Head = Tail;
+#ifdef RA2_MODERN_BUILD
+	MTSimHost::Purge_Queued_Keyboard_Input_On_Main_Thread();
+#endif
 }
 
 // FUNCTION: GAMEMD 0x0054F790
@@ -455,7 +531,13 @@ int WWKeyboardClass::Message_Handler(HWND window, UINT message, UINT wParam, LON
 	}
 
 	if (processed) {
+#ifdef RA2_MODERN_BUILD
+		if (!MTSimHost::Is_Replaying_Barrier_Input()) {
+			DefWindowProc(window, message, wParam, lParam);
+		}
+#else
 		DefWindowProc(window, message, wParam, lParam);
+#endif
 		return(true);
 	}
 	return(false);

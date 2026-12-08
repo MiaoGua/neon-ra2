@@ -4,6 +4,9 @@
 // Derived from Electronic Arts source code; EA's GPL Section 7 terms apply (COPYING.md).
 
 #include "always.h"
+#ifdef RA2_MODERN_BUILD
+#include "mt_async_sim.h"
+#endif
 #include "rect.h"
 #include "geometry.h"
 #include "display.h"
@@ -315,7 +318,7 @@ void DisplayClass::Set_View_Dimensions(Rect const & dimensions)
 
 	Session.Messages.Init(
 #ifdef RA2_MODERN_BUILD
-		TacticalRect.X + 3, TacticalRect.Y,
+		((CompositeSurface != NULL && TacticalRect.X > 0 && (TacticalRect.X + TacticalRect.Width) > CompositeSurface->Get_Width()) ? 0 : TacticalRect.X) + 3, TacticalRect.Y,
 #else
 		DSurface::ViewBounds.X + 3, DSurface::ViewBounds.Y,
 #endif
@@ -1918,9 +1921,107 @@ void DisplayClass::Mouse_Left_Press(Point2D const & point)
 	}
 }
 
+#ifdef RA2_MODERN_BUILD
+namespace {
+
+struct AsyncBandApplyCommand {
+	bool Active{false};
+	bool QueryOnly{false};
+	bool AcceptedOut{false};
+	Rect TacRect{0, 0, 0, 0};
+	Point2D StartRel{0, 0};
+	Point2D EndRel{0, 0};
+};
+
+thread_local AsyncBandApplyCommand g_AsyncBandCmd;
+
+struct DisplayProtectedInvoker : public DisplayClass {
+	static void Invoke_Held(DisplayClass & disp, Point2D const & pt)
+	{
+		void (DisplayClass::*fn)(Point2D const &) = &DisplayProtectedInvoker::Mouse_Left_Held;
+		(disp.*fn)(pt);
+	}
+};
+
+} // namespace
+
+bool Async_Is_Display_Drag_Gesture_Accepted(void)
+{
+	g_AsyncBandCmd = {};
+	g_AsyncBandCmd.Active = true;
+	g_AsyncBandCmd.QueryOnly = true;
+	DisplayClass & disp = Map;
+	DisplayProtectedInvoker::Invoke_Held(disp, Point2D(0, 0));
+	bool const accepted = g_AsyncBandCmd.AcceptedOut;
+	g_AsyncBandCmd.Active = false;
+	return accepted;
+}
+
+void Async_Apply_Display_Rubber_Band(Rect const & tac_rect, Point2D const & start_rel, Point2D const & end_rel)
+{
+	g_AsyncBandCmd = {};
+	g_AsyncBandCmd.Active = true;
+	g_AsyncBandCmd.QueryOnly = false;
+	g_AsyncBandCmd.TacRect = tac_rect;
+	g_AsyncBandCmd.StartRel = start_rel;
+	g_AsyncBandCmd.EndRel = end_rel;
+	DisplayClass & disp = Map;
+	DisplayProtectedInvoker::Invoke_Held(disp, end_rel);
+	g_AsyncBandCmd.Active = false;
+}
+#endif
 // FUNCTION: GAMEMD 0x004AC380
 void DisplayClass::Mouse_Left_Held(Point2D const & point)
 {
+#ifdef RA2_MODERN_BUILD
+	if (g_AsyncBandCmd.Active) {
+		bool const accepted = (IsTentative || IsRubberBand)
+			&& !IsRepairMode
+			&& !IsPowerMode
+			&& !IsSellMode
+			&& IsTargettingMode == SUPER_NONE
+			&& PendingObject == NULL;
+		g_AsyncBandCmd.AcceptedOut = accepted;
+		if (g_AsyncBandCmd.QueryOnly || !accepted) {
+			if (!accepted && IsRubberBand) {
+				Abort_Drag_Select();
+			}
+			return;
+		}
+		int const max_w = (g_AsyncBandCmd.TacRect.Width > 0) ? g_AsyncBandCmd.TacRect.Width : 0;
+		int const max_h = (g_AsyncBandCmd.TacRect.Height > 0) ? g_AsyncBandCmd.TacRect.Height : 0;
+		Point2D clamped_start(
+			Bound2(g_AsyncBandCmd.StartRel.X, 0, max_w),
+			Bound2(g_AsyncBandCmd.StartRel.Y, 0, max_h));
+		if (clamped_start.X == 0 && clamped_start.Y == 0 && max_w > 0) {
+			clamped_start.X = 1;
+		}
+		Point2D const clamped_end(
+			Bound2(g_AsyncBandCmd.EndRel.X, 0, max_w),
+			Bound2(g_AsyncBandCmd.EndRel.Y, 0, max_h));
+		if (!IsRubberBand && (g_AsyncBandCmd.EndRel - g_AsyncBandCmd.StartRel).Length() <= 4) {
+			Band.BandX = clamped_start.X;
+			Band.BandY = clamped_start.Y;
+			NewX = clamped_end.X;
+			NewY = clamped_end.Y;
+			return;
+		}
+		Band.BandX = clamped_start.X;
+		Band.BandY = clamped_start.Y;
+		NewX = clamped_end.X;
+		NewY = clamped_end.Y;
+		IsRubberBand = true;
+		IsTentative = false;
+		if (TacticalMap != NULL && !IsWaypointMode && !PlaceBeaconMode) {
+			TacticalMap->End_Rubber_Band();
+			TacticalMap->Start_Rubber_Band(clamped_start);
+			TacticalMap->Modify_Rubber_Band(clamped_end);
+			TacticalMap->IsToRedraw = true;
+			Map.Override_Mouse_Shape(MOUSE_NORMAL);
+		}
+		return;
+	}
+#endif
 	if (IsRubberBand && !IsWaypointMode && !PlaceBeaconMode) {
 #ifdef RA2_MODERN_BUILD
 		Rect rect = TacticalRect;

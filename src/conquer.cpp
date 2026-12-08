@@ -5,6 +5,7 @@
 
 #include "always.h"
 #ifdef RA2_MODERN_BUILD
+#include "mt_async_sim.h"
 #include "ownrdraw.h"
 #endif
 #include "conquer.h"
@@ -146,6 +147,9 @@ void Print_MP_Stats(void);
 void Ingame_Menu_Dialog(void)
 {
 	if (SpecialDialog != SDLG_NONE) {
+#ifdef RA2_MODERN_BUILD
+		MTSimHost::ScopedModalLoopGuard modal_guard;
+#endif
 		if (Session.Type != GAME_NORMAL) {
 			if (PlayerPtr->IsToLose || PlayerPtr->IsToWin || PlayerPtr->IsToDie) {
 				SpecialDialog = SDLG_NONE;
@@ -264,13 +268,30 @@ void Ingame_Menu_Dialog(void)
 	}
 }
 
+#ifdef RA2_MODERN_BUILD
+static int Init_Game_Modal_Guarded(void)
+{
+	MTSimHost::ScopedModalLoopGuard modal_guard;
+	return Init_Game();
+}
+
+static bool Select_Game_Modal_Guarded(bool fade)
+{
+	MTSimHost::ScopedModalLoopGuard modal_guard;
+	return Select_Game(fade);
+}
+
+#endif
 // FUNCTION: GAMEMD 0x0048CCC0
 void Main_Game(int argc, char * argv[])
 {
 	static bool fade = true;
 
 #ifdef RA2_MODERN_BUILD
-	int ret = Init_Game();
+	int ret = Init_Game_Modal_Guarded();
+	if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+		return;
+	}
 #else
 	int ret = Init_Game(argc, argv);
 #endif
@@ -309,7 +330,11 @@ ret_addr:
 	DebugString("ExceptionReturnStack = %08X\n", ExceptionReturnStack);
 	DebugString("ExceptionReturnAddress = %08X\n", ExceptionReturnAddress);
 
+#ifdef RA2_MODERN_BUILD
+	while (!MTSimHost::Is_Terminal_Shutdown() && MainWindow != NULL && Select_Game_Modal_Guarded(fade)) {
+#else
 	while (Select_Game(fade)) {
+#endif
 #ifdef RA2_MODERN_BUILD
 		::ScenarioInit = 0;
 #else
@@ -347,15 +372,40 @@ ret_addr:
 
 		for (;;) {
 			if (Main_Loop()) {
+#ifdef RA2_MODERN_BUILD
+				if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+					break;
+				}
+#endif
 				if (Main_Loop_End()) {
 					break;
 				}
 			}
+#ifdef RA2_MODERN_BUILD
+			MTSimHost::Wait_Idle_And_Reset();
+			if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+				break;
+			}
+#endif
 			Ingame_Menu_Dialog();
+#ifdef RA2_MODERN_BUILD
+			if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+				break;
+			}
+#endif
 			if (Main_Loop_End()) {
 				break;
 			}
 		}
+#ifdef RA2_MODERN_BUILD
+		MTSimHost::Wait_Idle_And_Reset();
+		if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+			Session.Pause();
+			ScenarioActive = false;
+			::TacticalActive = false;
+			break;
+		}
+#endif
 		Reload_Art_Set();
 		Session.Pause();
 #ifdef RA2_MODERN_BUILD
@@ -430,6 +480,12 @@ void Serial_Call_Back(void)
 // FUNCTION: GAMEMD 0x0048D080
 void Call_Back(void)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([]() { Call_Back(); });
+		return;
+	}
+#endif
 	Audio_Update();
 	if (IngameVQ.Count() > 0 && IngameVQ[0] != NULL) {
 		((CallBackObject *)IngameVQ[0])->V2();

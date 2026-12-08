@@ -755,10 +755,45 @@ void Tactical::Render_Terrain(Rect const & xpanrect, Rect const & ypanrect, bool
 
 
 #ifdef RA2_MODERN_BUILD
+#include "mt_async_sim.h"
 extern DynamicVectorClass<RadBeam *> RadBeamArray;
 HouseClass * Find_House_By_Heap_ID(int id);
 
 namespace {
+RenderCmdMeta Make_Object_Render_Meta(ObjectClass const * obj)
+{
+	RenderCmdMeta meta{};
+	if (obj != nullptr && obj->ID > 0) {
+		meta.EntityID = static_cast<std::uint32_t>(obj->ID);
+		int vx = 0;
+		int vy = 0;
+		int vz = 0;
+		if (MTInterp::Compute_Async_Velocity(*obj, vx, vy, vz)) {
+			meta.VelX = static_cast<std::int16_t>(vx);
+			meta.VelY = static_cast<std::int16_t>(vy);
+			meta.VelZRow0 = static_cast<std::int16_t>(vz);
+			meta.Flags = RCMD_META_MOVING;
+		}
+	}
+	return meta;
+}
+
+void Draw_Visible_Building_Info_Tips(void)
+{
+	for (int bindex = 0; bindex < Buildings.Count(); bindex++) {
+		BuildingClass * bptr = Buildings[bindex];
+		if (bptr->IsDown && bptr->IsVisible) {
+			Point2D pixel;
+			if (TacticalMap->Coord_To_Pixel(bptr->Render_Coord(), pixel)) {
+				Rect rect = TacticalRect;
+				if (rect.X > TacticalRect.X) pixel.X += TacticalRect.X - rect.X;
+				if (rect.Y > TacticalRect.Y) pixel.Y += TacticalRect.Y - rect.Y;
+				bptr->DrawInfoTipAndSpiedSelection(&pixel, &rect);
+			}
+		}
+	}
+}
+
 class ScopedDrawState {
 	struct State {
 		ObjectClass *Object;
@@ -850,8 +885,52 @@ void Tactical::Render(Surface * surface, bool fullredraw, int drawpass)
 	static int timeshift = 7;
 
 #ifdef RA2_MODERN_BUILD
+	static bool pan_repair_pending = false;
+	static bool tile_terrain_valid = true;
 	bool const subframe = MTInterp::Is_Subframe_Render();
 	ScopedDrawState draw_state(subframe && drawpass != DRAW_PASS_PAN);
+	struct ScopedSurfaceLocalTacticalBounds {
+		bool Active{false};
+		int SavedTacRectX{0};
+		int SavedTacDimX{0};
+		int SavedZBoundsX{0};
+		int SavedABoundsX{0};
+
+		explicit ScopedSurfaceLocalTacticalBounds(Surface const * target)
+		{
+			if (target != nullptr && target != VisibleSurface && TacticalRect.X > 0
+				&& TacticalRect.Width <= target->Get_Width()
+				&& (TacticalRect.X + TacticalRect.Width) > target->Get_Width()) {
+				Active = true;
+				SavedTacRectX = TacticalRect.X;
+				SavedTacDimX = TacticalDimensions.X;
+				SavedZBoundsX = (DepthBuffer != NULL) ? DepthBuffer->Bounds.X : 0;
+				SavedABoundsX = (AlphaBuffer != NULL) ? AlphaBuffer->Bounds.X : 0;
+				TacticalRect.X = 0;
+				TacticalDimensions.X = 0;
+				if (DepthBuffer != NULL) {
+					DepthBuffer->Bounds.X = 0;
+				}
+				if (AlphaBuffer != NULL) {
+					AlphaBuffer->Bounds.X = 0;
+				}
+			}
+		}
+
+		~ScopedSurfaceLocalTacticalBounds(void)
+		{
+			if (Active) {
+				TacticalRect.X = SavedTacRectX;
+				TacticalDimensions.X = SavedTacDimX;
+				if (DepthBuffer != NULL) {
+					DepthBuffer->Bounds.X = SavedZBoundsX;
+				}
+				if (AlphaBuffer != NULL) {
+					AlphaBuffer->Bounds.X = SavedABoundsX;
+				}
+			}
+		}
+	} local_bounds(surface);
 
 #endif
 	SelectableCount = 0;
@@ -867,10 +946,21 @@ void Tactical::Render(Surface * surface, bool fullredraw, int drawpass)
 			fullredraw = true;
 			scrolled_off_screen = true;
 		}
+#ifdef RA2_MODERN_BUILD
+		if (pan_repair_pending || !tile_terrain_valid) {
+			fullredraw = true;
+			scrolled_off_screen = true;
+		}
+#endif
 	} else {
 		if (scrolled_off_screen) {
 			fullredraw = true;
 		}
+#ifdef RA2_MODERN_BUILD
+		if (pan_repair_pending || !tile_terrain_valid) {
+			fullredraw = true;
+		}
+#endif
 	}
 
 	if (fullredraw) {
@@ -908,6 +998,32 @@ void Tactical::Render(Surface * surface, bool fullredraw, int drawpass)
 			Rect destrect(TacticalDimensions.X + ((xoffset <= 0) ? 0 : xoffset), TacticalDimensions.Y + ((yoffset <= 0) ? 0 : yoffset), width, height);
 
 			if (xoffset != 0 || yoffset != 0) {
+#ifdef RA2_MODERN_BUILD
+				if (drawpass == DRAW_PASS_PAN || drawpass == DRAW_PASS_FULL) {
+					if (!CompositeSurface->Blit_From(destrect, *TileSurface, sourcerect)) {
+						scrolled_off_screen = true;
+						pan_repair_pending = true;
+						tile_terrain_valid = false;
+						fullredraw = true;
+						xoffset = 0;
+						yoffset = 0;
+						panwidth = 0;
+						panheight = 0;
+						width = TacticalDimensions.Width;
+						height = TacticalDimensions.Height;
+						DepthBuffer->Fill(0xFFFF);
+						AlphaBuffer->Fill(0x7F);
+					} else {
+						DepthBuffer->Pan(-xoffset, -yoffset, 0xFFFF);
+						AlphaBuffer->Pan(-xoffset, -yoffset, 0x7F);
+						Surface * oldcomp = CompositeSurface;
+						CompositeSurface = TileSurface;
+						TileSurface = oldcomp;
+						surface = CompositeSurface;
+						LogicalSurface = surface;
+					}
+				}
+#else
 				if (drawpass == DRAW_PASS_PAN || drawpass == DRAW_PASS_FULL) {
 					CompositeSurface->Blit_From(destrect, *TileSurface, sourcerect);
 				}
@@ -924,8 +1040,14 @@ void Tactical::Render(Surface * surface, bool fullredraw, int drawpass)
 					surface = CompositeSurface;
 					LogicalSurface = surface;
 				}
+#endif
 			} else {
+#ifdef RA2_MODERN_BUILD
+				if (fullredraw && (drawpass == DRAW_PASS_PAN || drawpass == DRAW_PASS_FULL
+					|| ((pan_repair_pending || !tile_terrain_valid) && drawpass == DRAW_PASS_BACKGROUND))) {
+#else
 				if (fullredraw && (drawpass == DRAW_PASS_PAN || drawpass == DRAW_PASS_FULL)) {
+#endif
 					DepthBuffer->Fill(0xFFFF);
 					AlphaBuffer->Fill(0x7F);
 				}
@@ -941,9 +1063,19 @@ void Tactical::Render(Surface * surface, bool fullredraw, int drawpass)
 
 			Surface * prevlogical = LogicalSurface;
 			LogicalSurface = TileSurface;
+#ifdef RA2_MODERN_BUILD
+			void * const tile_lock_ptr = TileSurface->Lock();
+			if (tile_lock_ptr == nullptr) {
+				LogicalSurface = prevlogical;
+				tile_terrain_valid = false;
+				pan_repair_pending = true;
+				scrolled_off_screen = true;
+			} else if (drawpass == DRAW_PASS_BACKGROUND || drawpass == DRAW_PASS_FULL) {
+#else
 			TileSurface->Lock();
 
 			if (drawpass == DRAW_PASS_BACKGROUND || drawpass == DRAW_PASS_FULL) {
+#endif
 				bool scrolled_left = LastTacPixelX > TacPixelX;
 				bool scrolled_right = LastTacPixelX < TacPixelX;
 				bool scrolled_up = LastTacPixelY > TacPixelY;
@@ -1011,17 +1143,55 @@ void Tactical::Render(Surface * surface, bool fullredraw, int drawpass)
 				LogicalSurface->Unlock();
 				LogicalSurface = prevlogical;
 				CellRedrawCount = 0;
+#ifdef RA2_MODERN_BUILD
+				tile_terrain_valid = true;
+			} else {
+				LogicalSurface->Unlock();
+				LogicalSurface = prevlogical;
+#endif
 			}
 		}
 	}
 
+#ifdef RA2_MODERN_BUILD
+	if (tile_terrain_valid) {
+		LastTacticalCoord.X = TacticalCoord.X;
+		LastTacticalCoord.Y = TacticalCoord.Y;
+		LastTacPixelX = TacPixelX;
+		LastTacPixelY = TacPixelY;
+	}
+#else
 	LastTacticalCoord.X = TacticalCoord.X;
 	LastTacticalCoord.Y = TacticalCoord.Y;
 	LastTacPixelX = TacPixelX;
 	LastTacPixelY = TacPixelY;
+#endif
 
 	if (drawpass == DRAW_PASS_BACKGROUND || drawpass == DRAW_PASS_FULL) {
+#ifdef RA2_MODERN_BUILD
+		if (!tile_terrain_valid) {
+			pan_repair_pending = true;
+			scrolled_off_screen = true;
+			if (LogicalSurface == CompositeSurface) {
+				MTRenderQueue::Notify_Committed_Background_Blit(false);
+			}
+		} else if (pan_repair_pending || !MTSimHost::Is_Option_A_Capture_Armed()) {
+			bool const bg_ok = LogicalSurface->Blit_From(TacticalRect, *TileSurface, TacticalRect);
+			if (LogicalSurface == CompositeSurface) {
+				MTRenderQueue::Notify_Committed_Background_Blit(bg_ok);
+			}
+			if (bg_ok && (LogicalSurface == CompositeSurface || CompositeSurface == NULL)) {
+				pan_repair_pending = false;
+				scrolled_off_screen = false;
+			} else if (!bg_ok) {
+				pan_repair_pending = true;
+			}
+		} else {
+			scrolled_off_screen = false;
+		}
+#else
 		LogicalSurface->Blit_From(TacticalRect, *TileSurface, TacticalRect);
+#endif
 		if (drawpass == DRAW_PASS_BACKGROUND) {
 			return;
 		}
@@ -1029,6 +1199,123 @@ void Tactical::Render(Surface * surface, bool fullredraw, int drawpass)
 
 	if (drawpass == DRAW_PASS_FOREGROUND || drawpass == DRAW_PASS_FULL) {
 #ifdef RA2_MODERN_BUILD
+		if (surface == CompositeSurface && !MTSimHost::Is_Option_A_Capture_Armed() && !MTRenderQueue::Last_Async_Fallback_Valid()) {
+			return;
+		}
+		if (MTSimHost::Is_Option_A_Capture_Armed()) {
+			int i;
+			Add_Buildings_To_Selectable(TacticalRect);
+			surface->Lock();
+			Surface * savedlogical = LogicalSurface;
+			LogicalSurface = surface;
+
+			MTRenderQueue::Begin_Pass(LogicalSurface, TacticalRect);
+			IonBlastClass::Draw_All();
+			Draw_Objects(true);
+			SpotLightClass::Draw_All();
+			LaserDrawClass::Draw_All();
+			EBolt::DrawAll();
+			LineTrail::Process_All();
+			RadBeam::Update_All();
+			Draw_Radial_Indicators();
+
+			bool const planning = Planning_Active();
+			int const count = Technos.Count();
+			for (i = 0; i < count; i++) {
+				TechnoClass * techno = Technos[i];
+				if (techno->House->Is_Player_Control()) {
+					if (planning) continue;
+					if (techno->IsSelected && TechnoClass::ActionLines) {
+						techno->Draw_Action_Line(false, 0);
+					}
+				} else {
+					if (Building_Player_Detector_Covers_Target(techno) && Is_Foot_Object(techno) && !techno->IsInLimbo) {
+						((FootClass *)techno)->Draw_Psychic_Detection_Line();
+					}
+					if (planning) continue;
+				}
+				if (techno->Strength && techno->CaptureManager && techno->CaptureManager->NeedsToDrawLinks()) {
+					techno->CaptureManager->DrawLinks();
+				}
+				if (techno->Strength && techno->MindControlledBy && techno->MindControlledBy->CaptureManager && techno->MindControlledBy->CaptureManager->NeedsToDrawLinks()) {
+					techno->MindControlledBy->CaptureManager->DrawLinks();
+				}
+				if (techno->Airstrike && techno->Airstrike->Owner == techno && techno->Airstrike->Target) {
+					BuildingClass * target = As_Building(techno->Airstrike->Target);
+					if (target != NULL) {
+						DWORD phase = timeGetTime();
+						phase >>= timeshift;
+						Coord end = target->Center_Coord();
+						double angle = phase;
+						end.Z += fastmath::sin(angle) * 15.0;
+						end.X += fastmath::cos(angle * 0.37) * 15.0;
+						Coord start = techno->Fire_Coord(0, Coord(0, 0, 0));
+						techno->Draw_Airstrike_Targeting_Laser(start, end);
+					}
+				}
+			}
+			MTRenderQueue::End_Pass();
+
+			LogicalSurface = savedlogical;
+			surface->Unlock();
+
+			{
+				Surface * ov_saved_comp = nullptr;
+				Surface * ov_saved_log = nullptr;
+				Surface * redirect = MTSimHost::Begin_Hud_Overlay_Redirect(ov_saved_comp, ov_saved_log);
+				Surface * target_ov = (redirect != nullptr) ? redirect : surface;
+				target_ov->Lock();
+				Surface * prev_log = LogicalSurface;
+				LogicalSurface = target_ov;
+
+				Draw_Waypoints(false);
+				Draw_Rally_Points(false);
+				Draw_Placement(false);
+				BeaconManager.Draw(LogicalSurface, TacticalRect);
+				Draw_Rubber_Band();
+				Draw_Waypoints(true);
+				Draw_Rally_Points(true);
+				Draw_Placement(true);
+				Draw_Visible_Building_Info_Tips();
+				Draw_Sparkles(TacticalRect, TacticalRect);
+
+				LogicalSurface = prev_log;
+				target_ov->Unlock();
+				if (redirect != nullptr) {
+					MTSimHost::End_Hud_Overlay_Redirect(ov_saved_comp, ov_saved_log, true);
+				}
+			}
+
+			{
+				Surface * txt_saved_comp = nullptr;
+				Surface * txt_saved_log = nullptr;
+				bool const txt_redirect = (MTSimHost::Begin_Hud_Overlay_Redirect(txt_saved_comp, txt_saved_log) != nullptr);
+
+				int line = 0;
+				if (Scen->MissionTimer.Is_Active()) {
+					DrawTimer(0, ColorSchemes[PlayerPtr->Scheme], Scen->MissionTimer / 15, Scen->MissionTimerTextCSF, NULL, NULL);
+					++line;
+				}
+				line = Draw_Super_Weapon_Timers(line);
+				int const houses = Houses.Count();
+				for (i = 0; i < houses; i++) {
+					int const time = Houses[i]->PowerBlackoutTimer;
+					if (time > 0) {
+						DrawTimer(line, ColorSchemes[Houses[i]->Scheme], time / 15, StringTable::LoadString("MSG:BlackoutTimer", NULL, __FILE__, __LINE__), NULL, NULL);
+						line++;
+					}
+				}
+				Draw_Screen_Text(ScreenText);
+
+				if (txt_redirect) {
+					MTSimHost::End_Hud_Overlay_Redirect(txt_saved_comp, txt_saved_log, false);
+				}
+			}
+
+			IsFirstRender = false;
+			IsToRedraw = false;
+			return;
+		}
 		MTInterp::ScopedSubframePoseGuard poses;
 #endif
 		int i;
@@ -2026,13 +2313,30 @@ void Tactical::Draw_Sparkles(Rect const & area, Rect const & cliprect)
 								pixel.Y = render.Y + render.Height / 2;
 								pixel.X += fx->OffsetX;
 								pixel.Y += fx->OffsetY;
-								if (cliprect.Is_Point_Within(Point2D(pixel))) {
 #ifdef RA2_MODERN_BUILD
-								if (!subframe)
-#endif
+								int const surf_w = LogicalSurface->Get_Width();
+								int const surf_bias_x = (TacticalRect.X > 0 && TacticalRect.Width <= surf_w
+									&& (TacticalRect.X + TacticalRect.Width) > surf_w)
+									? TacticalRect.X
+									: 0;
+								Rect local_clip = cliprect;
+								if (surf_bias_x > 0 && local_clip.X >= surf_bias_x) {
+									local_clip.X -= surf_bias_x;
+								}
+								local_clip = Intersect(local_clip, LogicalSurface->Get_Rect());
+								Point2D const draw_px(pixel.X - surf_bias_x, pixel.Y);
+								if (local_clip.Is_Point_Within(draw_px)) {
+									if (!subframe) {
+										fx->Update(elapsed);
+									}
+									((unsigned short *)((char *)buffer + draw_px.Y * pitch))[draw_px.X] = DSurface::Build_Hicolor_Pixel(fx->Current[0], fx->Current[1], fx->Current[2]);
+								}
+#else
+								if (cliprect.Is_Point_Within(Point2D(pixel))) {
 									fx->Update(elapsed);
 									((unsigned short *)((char *)buffer + pixel.Y * pitch))[pixel.X] = DSurface::Build_Hicolor_Pixel(fx->Current[0], fx->Current[1], fx->Current[2]);
 								}
+#endif
 							}
 						}
 					}
@@ -2555,6 +2859,7 @@ void Tactical::Draw_Objects(bool forced)
 	bool const check_fog = (Scen != NULL) && Scen->Special.IsFogOfWar;
 
 	auto draw_non_foot_object = [&](int layer_idx, ObjectClass * obj) {
+		MTRenderQueue::ScopedCommandMeta meta_scope(Make_Object_Render_Meta(obj));
 		if (obj->Is_Techno()) {
 			Coord const pos = obj->PositionCoord;
 			if (view.Is_Point_Within(Point2D(pos.X, pos.Y))) {
@@ -2606,7 +2911,10 @@ void Tactical::Draw_Objects(bool forced)
 		}
 	};
 
-	MTRenderQueue::Begin_Pass(LogicalSurface, TacticalRect);
+	bool const owns_render_pass = (LogicalSurface == NULL || !MTRenderQueue::Is_Recording(LogicalSurface));
+	if (owns_render_pass) {
+		MTRenderQueue::Begin_Pass(LogicalSurface, TacticalRect);
+	}
 	for (int layer = LAYER_FIRST; layer < LAYER_COUNT; layer++) {
 		int const layer_count = DisplayClass::Layer[layer].Count();
 		if (layer == LAYER_GROUND
@@ -2614,16 +2922,16 @@ void Tactical::Draw_Objects(bool forced)
 			&& LogicalSurface != NULL
 			&& MTRenderQueue::Is_Recording(LogicalSurface)
 			&& !MTInterp::Is_Subframe_Render()
-			&& MTRuntime::Is_Render_Active()
+			&& MTRuntime::Is_Render_Pool_Active()
 			&& !MTRuntime::In_Parallel_Region()
-			&& (MTRuntime::Worker_Count() > 1 || MTRuntime::Force_Parallel_For_Test())) {
+			&& (MTRuntime::Render_Worker_Count() > 1 || MTRuntime::Force_Parallel_For_Test())) {
 			Ensure_Unit_Voxel_Prep_Tables_Ready();
 			std::uint64_t const prep_epoch = Current_Voxel_Buffer_Reset_Epoch();
 			ground_prep.resize(static_cast<std::size_t>(layer_count));
 			ObjectClass * const * const layer_objs = &DisplayClass::Layer[LAYER_GROUND][0];
 			PreparedGroundUnitDraw * const prep_ptr = ground_prep.data();
 			Rect const clip_copy = TacticalRect;
-			MTRuntime::Parallel_For(layer_count, 64, [&](int begin, int end, int) {
+			MTRuntime::Render_Parallel_For(layer_count, 64, [&](int begin, int end, int) {
 				for (int i = begin; i < end; ++i) {
 					try {
 						MT_Prepare_Ground_Layer_Object(layer_objs[i], view, clip_copy, check_fog, forced, prep_ptr[i]);
@@ -2652,6 +2960,7 @@ void Tactical::Draw_Objects(bool forced)
 					if (view.Is_Point_Within(Point2D(pos.X, pos.Y)) && !(check_fog && Map.Is_Fogged(pos))) {
 						Point2D pixel;
 						if (TacticalMap->Coord_To_Pixel(obj->Center_Coord(), pixel)) {
+							MTRenderQueue::ScopedCommandMeta meta_scope(Make_Object_Render_Meta(obj));
 							obj->IsVisible = true;
 							TechnoClass * const tech = static_cast<TechnoClass *>(obj);
 							if (Needs_Techno_Post_Render(tech)) {
@@ -2662,7 +2971,8 @@ void Tactical::Draw_Objects(bool forced)
 					}
 					break;
 				}
-				case GroundUnitPrepState::ReadyVoxel:
+				case GroundUnitPrepState::ReadyVoxel: {
+					MTRenderQueue::ScopedCommandMeta meta_scope(Make_Object_Render_Meta(obj));
 					obj->IsVisible = true;
 					if (prep.NeedsPostRender) {
 						post_render_lists[LAYER_GROUND].push_back({static_cast<TechnoClass *>(obj), prep.Pixel});
@@ -2671,13 +2981,16 @@ void Tactical::Draw_Objects(bool forced)
 						Render_Foot_With_Pixel(obj, prep.Pixel, forced);
 					}
 					break;
-				case GroundUnitPrepState::FallbackFoot:
+				}
+				case GroundUnitPrepState::FallbackFoot: {
+					MTRenderQueue::ScopedCommandMeta meta_scope(Make_Object_Render_Meta(obj));
 					obj->IsVisible = true;
 					if (prep.NeedsPostRender) {
 						post_render_lists[LAYER_GROUND].push_back({static_cast<TechnoClass *>(obj), prep.Pixel});
 					}
 					Render_Foot_With_Pixel(obj, prep.Pixel, forced);
 					break;
+				}
 				case GroundUnitPrepState::NonFoot:
 					draw_non_foot_object(LAYER_GROUND, obj);
 					break;
@@ -2699,6 +3012,7 @@ void Tactical::Draw_Objects(bool forced)
 						}
 						Point2D pixel;
 						if (TacticalMap->Coord_To_Pixel(obj->Center_Coord(), pixel)) {
+							MTRenderQueue::ScopedCommandMeta meta_scope(Make_Object_Render_Meta(obj));
 							obj->IsVisible = true;
 							TechnoClass * const tech = static_cast<TechnoClass *>(obj);
 							if (Needs_Techno_Post_Render(tech)) {
@@ -2712,28 +3026,17 @@ void Tactical::Draw_Objects(bool forced)
 				}
 			}
 		}
-
-		if (layer == LAYER_GROUND) {
-			for (int bindex = 0; bindex < Buildings.Count(); bindex++) {
-				BuildingClass * bptr = Buildings[bindex];
-				if (bptr->IsDown && bptr->IsVisible) {
-					Point2D pixel;
-					if (TacticalMap->Coord_To_Pixel(bptr->Render_Coord(), pixel)) {
-						Rect rect = TacticalRect;
-						if (rect.X > TacticalRect.X) pixel.X += TacticalRect.X - rect.X;
-						if (rect.Y > TacticalRect.Y) pixel.Y += TacticalRect.Y - rect.Y;
-						bptr->DrawInfoTipAndSpiedSelection(&pixel, &rect);
-					}
-				}
-			}
-		}
 	}
-	MTRenderQueue::End_Pass();
 
 	for (int layer2 = LAYER_FIRST; layer2 < LAYER_COUNT; layer2++) {
 		for (PostRenderTechnoEntry const & entry : post_render_lists[layer2]) {
+			MTRenderQueue::ScopedCommandMeta meta_scope(Make_Object_Render_Meta(entry.Techno));
 			entry.Techno->Draw_Post_Render(entry.Pixel, TacticalRect);
 		}
+	}
+	if (owns_render_pass) {
+		MTRenderQueue::End_Pass();
+		Draw_Visible_Building_Info_Tips();
 	}
 #else
 	for (int layer = LAYER_FIRST; layer < LAYER_COUNT; layer++) {
@@ -3449,7 +3752,7 @@ void Tactical::Debug_Draw_Occupier_Links(void)
 			Coord_To_Pixel(coord2, end);
 			Rect rect(start.X - 1, start.Y - 1, 3, 3);
 #ifdef RA2_MODERN_BUILD
-			LogicalSurface->Fill_Rect(TacticalRect, rect, ocolor1);
+			LogicalSurface->Fill_Rect(MTRenderQueue::Normalize_Recording_Clip(LogicalSurface, TacticalRect), rect, ocolor1);
 			LogicalSurface->Draw_Line(TacticalRect, start, end, ocolor1);
 #else
 			DSurface::Temp->Fill_Rect(DSurface::ViewBounds, rect, ocolor1);
@@ -3468,7 +3771,7 @@ void Tactical::Debug_Draw_Occupier_Links(void)
 			Coord_To_Pixel(coord2, end);
 			Rect rect(start.X - 1, start.Y - 1, 3, 3);
 #ifdef RA2_MODERN_BUILD
-			LogicalSurface->Fill_Rect(TacticalRect, rect, ocolor2);
+			LogicalSurface->Fill_Rect(MTRenderQueue::Normalize_Recording_Clip(LogicalSurface, TacticalRect), rect, ocolor2);
 			LogicalSurface->Draw_Line(TacticalRect, start, end, ocolor2);
 #else
 			DSurface::Temp->Fill_Rect(DSurface::ViewBounds, rect, ocolor2);

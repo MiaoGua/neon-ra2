@@ -4,6 +4,9 @@
 // Derived from Electronic Arts source code; EA's GPL Section 7 terms apply (COPYING.md).
 
 #include "always.h"
+#ifdef RA2_MODERN_BUILD
+#include "mt_async_sim.h"
+#endif
 #include "movies.h"
 #include "multiplayer.h"
 #include "_map.h"
@@ -89,6 +92,11 @@ bool Movie_Unlock_Surface(void)
 // FUNCTION: GAMEMD 0x005BF8C0
 void Movie_Blit_To_Screen(void)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Has_Deferred_Close() || MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+		return;
+	}
+#endif
 	RECT rect;
 
 	if (!Get_Option(OPTION_NO_BUFFER)) {
@@ -110,6 +118,11 @@ void Movie_Blit_To_Screen(void)
 // FUNCTION: GAMEMD 0x005BF950
 void Movie_Blit_Subtitled(void)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Has_Deferred_Close() || MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+		return;
+	}
+#endif
 	RECT rect;
 
 	if (!Get_Option(OPTION_NO_BUFFER)) {
@@ -144,6 +157,13 @@ void Movie_Blit_Subtitled(void)
 // FUNCTION: GAMEMD 0x005BFAA0
 VQHandle * Movie_Create(char const * name, Surface * surface, Rect rect1, Rect rect2, int volume, bool fullscreen)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		VQHandle * res = NULL;
+		MTSimHost::Run_On_Main_Thread([&]() { res = Movie_Create(name, surface, rect1, rect2, volume, fullscreen); });
+		return res;
+	}
+#endif
 	VQA_SURF_DRAW_CALLBACK callback = NULL;
 	VQHandle *handle = new VQHandle;
 	if (handle != NULL) {
@@ -239,6 +259,16 @@ void Movie_Destroy(VQHandle * handle)
 // FUNCTION: GAMEMD 0x005BFF60
 void Movie_Play(VQHandle *movie, bool hide_mouse, ThemeType theme, bool user_break_not_allowed)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MTSimHost::Run_On_Main_Thread([=]() { Movie_Play(movie, hide_mouse, theme, user_break_not_allowed); });
+		return;
+	}
+	if (MTSimHost::Has_Deferred_Close() || MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+		return;
+	}
+	MTSimHost::ScopedModalLoopGuard sync_movie_modal_guard(!MTSimHost::Is_In_Main_Thread_Checkpoint());
+#endif
 	if (CurrentVQ == NULL) {
 		movie->IsInitialized = true;
 		CurrentVQ = movie;
@@ -269,14 +299,35 @@ void Movie_Play(VQHandle *movie, bool hide_mouse, ThemeType theme, bool user_bre
 		}
 
 		while (true) {
+#ifdef RA2_MODERN_BUILD
+			if (MTSimHost::Has_Deferred_Close() || MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+				break;
+			}
+#endif
 			if (movie->PlayMode == 2 || start_frame != 0) {
 				movie->VQA->Seek_To_Frame(start_frame);
 			}
+#ifdef RA2_MODERN_BUILD
+			bool const in_cp = MTSimHost::Is_In_Main_Thread_Checkpoint();
+			if (in_cp && user_break_not_allowed) {
+				MTSimHost::Set_Suppress_User_Movie_Breakout(true);
+			}
+			int ret = movie->VQA->Play_VQA(end_frame, in_cp ? false : user_break_not_allowed);
+			if (in_cp && user_break_not_allowed) {
+				MTSimHost::Set_Suppress_User_Movie_Breakout(false);
+			}
+#else
 			int ret = movie->VQA->Play_VQA(end_frame, user_break_not_allowed);
+#endif
 			if (movie->PlayMode == 1) {
 				iterations = 0;
 			}
 			movie->VQA->Reset_VQA();
+#ifdef RA2_MODERN_BUILD
+			if (MTSimHost::Has_Deferred_Close() || MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+				break;
+			}
+#endif
 			if (ret == 1) {
 				break;
 			}
@@ -288,9 +339,15 @@ void Movie_Play(VQHandle *movie, bool hide_mouse, ThemeType theme, bool user_bre
 			}
 		}
 
+#ifdef RA2_MODERN_BUILD
+		if (hide_mouse && !MTSimHost::Has_Deferred_Close() && !MTSimHost::Is_Terminal_Shutdown() && MainWindow != NULL) {
+			Show_Mouse();
+		}
+#else
 		if (hide_mouse) {
 			Show_Mouse();
 		}
+#endif
 
 		CurrentVQ = NULL;
 	}
@@ -655,6 +712,13 @@ void __cdecl DebugString(char const *, ...);
 // FUNCTION: GAMEMD 0x005C07D0
 MovieHandle * __fastcall OwnerDraw_InitMovieHandle(char const * name, Surface * surface, Rect * bounds)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_On_Sim_Thread()) {
+		MovieHandle * res = NULL;
+		MTSimHost::Run_On_Main_Thread([&]() { res = OwnerDraw_InitMovieHandle(name, surface, bounds); });
+		return res;
+	}
+#endif
 	char buffer[200];
 	if (surface == NULL || !Movie_Find_Movie_File(name, buffer, true)) {
 		return(NULL);

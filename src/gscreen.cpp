@@ -10,6 +10,7 @@
 #include "always.h"
 #ifdef RA2_MODERN_BUILD
 #include "globals.h"
+#include "mt_async_sim.h"
 #include "present_dxgi.h"
 #endif
 #include <d3d.h>
@@ -168,6 +169,12 @@ void GScreenClass::Input(KeyNumType & key, int & x, int & y)
 		}
 	}
 
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+		key = KN_NONE;
+		return;
+	}
+#endif
 	AI(key, Point2D(x, y));
 }
 
@@ -213,6 +220,7 @@ extern void Multiplayer_Debug_Print(bool);
 void GScreenClass::Render(void)
 {
 #ifdef RA2_MODERN_BUILD
+	MTSimHost::ScopedDirectRenderScope direct_render_scope;
 	ModernPresenter::FrameBatch batch;
 #endif
 	Surface * oldpage = LogicalSurface;
@@ -228,6 +236,9 @@ void GScreenClass::Render(void)
 		TacticalMap->Render(CompositeSurface, redraw, DRAW_PASS_PAN);
 		TacticalMap->Render(CompositeSurface, redraw, DRAW_PASS_BACKGROUND);
 		Draw_It(complete);
+#ifdef RA2_MODERN_BUILD
+		MTSimHost::On_Committed_Background_And_Sidebar_Ready();
+#endif
 		TacticalMap->Render(CompositeSurface, redraw, DRAW_PASS_FOREGROUND);
 	}
 
@@ -240,6 +251,12 @@ void GScreenClass::Render(void)
 		SidebarClass::IsToEraseSidebarMouse = false;
 	}
 
+#ifdef RA2_MODERN_BUILD
+	Surface * hud_saved_comp = nullptr;
+	Surface * hud_saved_log = nullptr;
+	bool const hud_redirected = (MTSimHost::Begin_Hud_Overlay_Redirect(hud_saved_comp, hud_saved_log) != nullptr);
+
+#endif
 	if (Buttons) Buttons->Draw_All(false);
 
 	Session.Messages.Draw();
@@ -252,8 +269,20 @@ void GScreenClass::Render(void)
 		Multiplayer_Debug_Print(false);
 	}
 
+#ifdef RA2_MODERN_BUILD
+	if (hud_redirected) {
+		MTSimHost::End_Hud_Overlay_Redirect(hud_saved_comp, hud_saved_log, false);
+	}
+	if (!MTSimHost::Should_Suppress_Committed_Blit()) {
+		if (MTSimHost::Can_Publish_Committed_Composite()) {
+			MouseCursor->Draw_Mouse(CompositeSurface);
+			Blit_Display();
+		}
+	}
+#else
 	MouseCursor->Draw_Mouse(CompositeSurface);
 	Blit_Display();
+#endif
 	LogicalSurface = oldpage;
 }
 
@@ -409,8 +438,10 @@ void __fastcall Update_Visible_Surface(bool flip_mouse, Surface *surface, Rect *
 	}
 
 #ifdef RA2_MODERN_BUILD
-	VisibleSurface->Blit_From(VisibleSurface->Get_Rect(), dest_rect, *surface,
+	MTSimHost::ScopedTacticalPresentSubmit tac_submit(surface == CompositeSurface, dest_rect);
+	bool const blit_ok = VisibleSurface->Blit_From(VisibleSurface->Get_Rect(), dest_rect, *surface,
 		surface->Get_Rect(), src_rect, false, _dialog_count == 0);
+	MTSimHost::Notify_Update_Visible_Surface_Result(surface, blit_ok);
 #else
 	if (flip_mouse && MouseCursor != NULL) {
 		MouseCursor->Draw_Mouse(surface, false);

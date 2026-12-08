@@ -44,7 +44,11 @@
 #include "cstream.h"
 #include "data.h"
 #ifdef RA2_MODERN_BUILD
+#include "mt_async_sim.h"
 #include "mt_runtime.h"
+#if __has_include("mt_pathfind.h")
+#include "mt_pathfind.h"
+#endif
 #if __has_include("mt_interp.h")
 #include "mt_interp.h"
 #endif
@@ -609,11 +613,24 @@ static bool RegisterClasses(void)
 }
 
 // Red Alert's CODE/STARTUP.CPP reads these early INI options from WinMain.
+#ifdef RA2_MODERN_BUILD
+template<typename PathfinderT, typename IniT>
+static void Try_Configure_Pathfinder_From_INI(IniT const & ini)
+{
+	if constexpr (requires { PathfinderT::Configure_From_INI(ini); }) {
+		PathfinderT::Configure_From_INI(ini);
+	}
+}
+
+#endif
 static void Read_Setup_Options(RawFileClass *config_file)
 {
 #ifdef RA2_MODERN_BUILD
 	RA2MDINI.Load(*config_file, false, false);
 	MTRuntime::Configure_From_INI(RA2MDINI);
+#if __has_include("mt_pathfind.h")
+	Try_Configure_Pathfinder_From_INI<MTPathfinder>(RA2MDINI);
+#endif
 #if __has_include("mt_interp.h")
 	MTInterp::Configure_From_INI(RA2MDINI);
 #endif
@@ -941,7 +958,7 @@ int CALLBACK WinMain(HINSTANCE instance, HINSTANCE, char *command_line, int comm
 #ifdef RA2_MODERN_BUILD
 		for (;;) {
 			Windows_Message_Handler();
-			if (GameInFocus) {
+			if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL || GameInFocus) {
 				break;
 			}
 			MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
@@ -1024,35 +1041,48 @@ int CALLBACK WinMain(HINSTANCE instance, HINSTANCE, char *command_line, int comm
 		}
 		cfile->Close();
 		delete cfile;
+#ifdef RA2_MODERN_BUILD
+		if (!MTSimHost::Is_Terminal_Shutdown() && MainWindow != NULL) {
+			if (NoExceptionHandler) {
+				Main_Game(argc, argv);
+			} else {
+				Run_Main_Game_SEH(argc, argv);
+				SetUnhandledExceptionFilter(&Top_Level_Exception_Filter);
+			}
+		}
+#else
 		if (NoExceptionHandler) {
 			Main_Game(argc, argv);
 		} else {
 			Run_Main_Game_SEH(argc, argv);
-#ifdef RA2_MODERN_BUILD
-			SetUnhandledExceptionFilter(&Top_Level_Exception_Filter);
-#else
 			SetUnhandledExceptionFilter((LPTOP_LEVEL_EXCEPTION_FILTER)&Top_Level_Exception_Filter);
-#endif
 		}
+#endif
 		Hide_Mouse();
+#ifdef RA2_MODERN_BUILD
+		if (!MTSimHost::Is_Terminal_Shutdown() && MainWindow != NULL && IsWindow(MainWindow)) {
+			HiddenSurface->Fill(0);
+			Update_Visible_Surface(true, HiddenSurface);
+		}
+#else
 		HiddenSurface->Fill(0);
 		Update_Visible_Surface(true, HiddenSurface);
+#endif
 		ReadyToQuit = 1;
 		Theme.Free_Themes();
 		Audio_Shutdown();
-		PostMessage(MainWindow, WM_DESTROY, 0, 0);
 #ifdef RA2_MODERN_BUILD
-		do {
-			Windows_Message_Handler();
-			if (ReadyToQuit == 1) {
-				Sleep(1);
-			}
-		} while (ReadyToQuit == 1);
+		MTSimHost::Destroy_Main_Window_Synchronously_On_Main_Thread();
+		ReadyToQuit = 2;
 #else
+		PostMessage(MainWindow, WM_DESTROY, 0, 0);
 		do { Windows_Message_Handler(); } while (ReadyToQuit == 1);
 #endif
 		retval = EXIT_SUCCESS;
 	}
+#ifdef RA2_MODERN_BUILD
+	MTSimHost::Shutdown();
+#endif
 	Free_Game_Modes();
 	RadarEventClass::Clear();
 	Map.TabClass::DisposeOfArt();
@@ -1072,7 +1102,7 @@ int CALLBACK WinMain(HINSTANCE instance, HINSTANCE, char *command_line, int comm
 	}
 	CoDisconnectObject((LPUNKNOWN)&ApplicationInstance, 0);
 #ifdef RA2_MODERN_BUILD
-	MTRuntime::Shutdown();
+	MTSimHost::Shutdown_Runtime_And_Host();
 #endif
 	OleUninitialize();
 	return(retval);
@@ -1152,6 +1182,13 @@ void Stop_Mouse_Thread(void);
 // FUNCTION: GAMEMD 0x006BE1C0
 void __cdecl Prog_End(void)
 {
+#ifdef RA2_MODERN_BUILD
+	static bool prog_end_completed = false;
+	if (prog_end_completed) {
+		return;
+	}
+	prog_end_completed = true;
+#endif
 	int i;
 
 	GameActive = false;
@@ -1589,6 +1626,9 @@ void __cdecl Prog_End(void)
 
 	if (LanguageResources != NULL) {
 		FreeLibrary(LanguageResources);
+#ifdef RA2_MODERN_BUILD
+		LanguageResources = NULL;
+#endif
 	}
 	if (AutoPlayMutex != NULL) {
 		CloseHandle(AutoPlayMutex);
@@ -1610,14 +1650,27 @@ void __cdecl Prog_End(void)
 // FUNCTION: GAMEMD 0x006BEC50
 void Exit_Process(int code)
 {
+#ifdef RA2_MODERN_BUILD
+	MTSimHost::Prepare_For_Exit_Process(code);
+#endif
 	exit(code);
 }
 
 // FUNCTION: GAMEMD 0x006BEC60
 void Emergency_Exit(void)
 {
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Defer_Emergency_Exit()) {
+		return;
+	}
+	MTSimHost::Shutdown();
+#endif
 	ReadyToQuit = 1;
 
+#ifdef RA2_MODERN_BUILD
+	MTSimHost::Destroy_Main_Window_Synchronously_On_Main_Thread();
+	ReadyToQuit = 2;
+#else
 	PostMessage(MainWindow, WM_DESTROY, 0, 0);
 
 	while (MainWindow) {
@@ -1626,6 +1679,7 @@ void Emergency_Exit(void)
 			break;
 		}
 	}
+#endif
 
 	if (dwRegisterMap != -1) {
 		RevokeActiveObject(dwRegisterMap, NULL);
@@ -1656,6 +1710,9 @@ void Emergency_Exit(void)
 
 	Shutdown_Network();
 
+#ifdef RA2_MODERN_BUILD
+	MTSimHost::Shutdown_Runtime_And_Host();
+#endif
 	Prog_End();
 }
 

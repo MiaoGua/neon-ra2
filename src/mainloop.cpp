@@ -7,6 +7,7 @@
 #ifdef RA2_MODERN_BUILD
 void Zoom_Mode_Control(void);
 #include "ownrdraw.h"
+#include "mt_async_sim.h"
 #include "mt_interp.h"
 #include <optional>
 #endif
@@ -242,15 +243,35 @@ static inline void Report_End_Game_Statistics(void)
 // FUNCTION: GAMEMD 0x0055CFD0
 bool __fastcall Main_Loop_End(void)
 {
-#ifndef RA2_MODERN_BUILD
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+		GameActive = 0;
+		return true;
+	}
+#else
 	if ((Frame & 1023) == 0 && !CopyProtection::CheckProtectedData()) {
 		OutList.Add(EventClass(PlayerPtr->HeapID, EventClass::DESTRUCT));
 	}
 #endif
 
 	if (PlayerWins || PlayerLoses || PlayerRestarts || PlayerAborts) {
+#ifdef RA2_MODERN_BUILD
+		MTSimHost::Wait_Idle_And_Reset();
+		if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+			GameActive = 0;
+			return true;
+		}
+#endif
 		++Session.Suspended;
 		Lock_Scenario_Input();
+#ifdef RA2_MODERN_BUILD
+		if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+			--Session.Suspended;
+			GameActive = 0;
+			return true;
+		}
+		MTSimHost::ScopedModalLoopGuard modal_end_guard;
+#endif
 		if (PlayerWins || PlayerLoses) {
 			if (ToolTips != NULL) {
 				ToolTips->Activate(false);
@@ -268,6 +289,12 @@ bool __fastcall Main_Loop_End(void)
 					PlayerRestarts = false;
 					PlayerAborts = false;
 					Reload_Art_Set();
+#ifdef RA2_MODERN_BUILD
+					if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+						GameActive = 0;
+						goto done;
+					}
+#endif
 					Session.Pause();
 					Do_Win();
 					Session.Resume();
@@ -283,6 +310,12 @@ bool __fastcall Main_Loop_End(void)
 					PlayerRestarts = false;
 					PlayerAborts = false;
 					Reload_Art_Set();
+#ifdef RA2_MODERN_BUILD
+					if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+						GameActive = 0;
+						goto done;
+					}
+#endif
 					Session.Pause();
 					Do_Lose();
 					Session.Resume();
@@ -296,6 +329,12 @@ bool __fastcall Main_Loop_End(void)
 		}
 
 		if (PlayerRestarts) {
+#ifdef RA2_MODERN_BUILD
+			if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+				GameActive = 0;
+				goto done;
+			}
+#endif
 			PlayerWins = false;
 			PlayerLoses = false;
 			PlayerRestarts = false;
@@ -310,6 +349,12 @@ bool __fastcall Main_Loop_End(void)
 			PlayerRestarts = false;
 			PlayerAborts = false;
 			Reload_Art_Set();
+#ifdef RA2_MODERN_BUILD
+			if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+				GameActive = 0;
+				goto done;
+			}
+#endif
 			Session.Pause();
 			Do_Abort();
 			Session.Resume();
@@ -452,7 +497,8 @@ LONGLONG Performance_Count()
 
 void Render_Committed_Frame()
 {
-	if (FrameTimer.Value() && Can_Interpolate_Tactical()) {
+	MTSimHost::Begin_Committed_Render();
+	if ((FrameTimer.Value() || MTSimHost::Is_Async_Tick_Eligible()) && Can_Interpolate_Tactical()) {
 		last_paint_start = Performance_Count();
 		Map.Render();
 		LONGLONG cost = Performance_Count() - last_paint_start;
@@ -460,6 +506,12 @@ void Render_Committed_Frame()
 	} else {
 		Map.Render();
 	}
+	MTSimHost::End_Committed_Render();
+}
+
+void Pump_Async_UI_Frame()
+{
+	MTSimHost::Pump_Async_UI_Frame();
 }
 }
 
@@ -480,15 +532,33 @@ bool Main_Loop(void)
 	InMainLoop = true;
 
 	while (!GameInFocus) {
+#ifdef RA2_MODERN_BUILD
+		if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL || !GameActive) {
+			InMainLoop = false;
+			return true;
+		}
+#endif
 		if (Session.Type == GAME_NORMAL || Session.Type == GAME_SKIRMISH) {
 			Sleep(500);
 			Windows_Message_Handler();
+#ifdef RA2_MODERN_BUILD
+			if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL || !GameActive) {
+				InMainLoop = false;
+				return true;
+			}
+#endif
 		} else {
 			Sleep(10);
 			Windows_Message_Handler();
 			break;
 		}
 	}
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL || !GameActive) {
+		InMainLoop = false;
+		return true;
+	}
+#endif
 
 	if (Frame >= Session.TrapFrame) {
 		Session.Trap_Object();
@@ -562,7 +632,21 @@ bool Main_Loop(void)
 		}
 		if (Scen->HoldCount) {
 			Windows_Message_Handler();
+#ifdef RA2_MODERN_BUILD
+			if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+				InMainLoop = false;
+				GameActive = 0;
+				return true;
+			}
+#endif
 			Call_Back();
+#ifdef RA2_MODERN_BUILD
+			if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+				InMainLoop = false;
+				GameActive = 0;
+				return true;
+			}
+#endif
 			Update_Chrono_Screen_Effect();
 			TacticalMap->AI();
 			Map.Render();
@@ -575,7 +659,21 @@ bool Main_Loop(void)
 	if (!Session.Play) {
 		if (SpecialDialog == 0 && GameInFocus) {
 			Map.Input(input, x, y);
+#ifdef RA2_MODERN_BUILD
+			if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+				InMainLoop = false;
+				GameActive = 0;
+				return true;
+			}
+#endif
 			Keyboard_Process(input);
+#ifdef RA2_MODERN_BUILD
+			if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+				InMainLoop = false;
+				GameActive = 0;
+				return true;
+			}
+#endif
 			if (Session.EnableMultiplayerDebug) {
 				Multiplayer_Debug_Print(false);
 			}
@@ -615,16 +713,33 @@ bool Main_Loop(void)
 	}
 
 #ifdef RA2_MODERN_BUILD
-	bool capture_poses = FrameTimer > 0 && Can_Interpolate_Tactical();
+	if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+		InMainLoop = false;
+		GameActive = 0;
+		return true;
+	}
+	bool capture_poses = (FrameTimer > 0 || MTSimHost::Is_Async_Tick_Eligible()) && Can_Interpolate_Tactical();
 	if (capture_poses) MTInterp::Capture_Previous();
+	// Stage-5 anchor: BEFORE_ASYNC_TICK (Thread 0 still owns world)
+	MTSimHost::Execute_Logic_Tick(
+		[]() {
 #endif
 	Logic.AI();
 #ifdef RA2_MODERN_BUILD
-	if (capture_poses && FrameTimer > 0) {
+		},
+		Pump_Async_UI_Frame);
+	// Stage-5 anchor: AFTER_ASYNC_TICK (SimThread joined; Thread 0 owns world)
+	if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+		InMainLoop = false;
+		GameActive = 0;
+		return true;
+	}
+	if (capture_poses && (FrameTimer > 0 || MTSimHost::Last_Tick_Was_Async())) {
 		MTInterp::Capture_Current();
 	} else {
 		capture_poses = false;
 	}
+	bool const skip_integrated_key_scroll = MTSimHost::Consume_Integrated_Keyboard_Scroll();
 #endif
 
 	int scroll = MainLoop_KeyboardScrollDistance;
@@ -634,6 +749,9 @@ bool Main_Loop(void)
 		scroll = Map.PlayRect.Width > Map.PlayRect.Height ? Map.PlayRect.Width : Map.PlayRect.Height;
 		scroll <<= 8;
 	}
+#ifdef RA2_MODERN_BUILD
+	if (!skip_integrated_key_scroll) {
+#endif
 	if (MainLoop_KeyboardScrollDirections & 0x100) {
 		Map.Scroll_Map(FACING_W, scroll, true);
 	}
@@ -646,6 +764,9 @@ bool Main_Loop(void)
 	if (MainLoop_KeyboardScrollDirections & 0x10) {
 		Map.Scroll_Map(FACING_S, scroll, true);
 	}
+#ifdef RA2_MODERN_BUILD
+	}
+#endif
 
 	Planning_Free_Nodes();
 	Session.Messages.Manage();
@@ -664,6 +785,13 @@ bool Main_Loop(void)
 	Queue_AI();
 	Planning_Free_Nodes();
 	Call_Back();
+#ifdef RA2_MODERN_BUILD
+	if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
+		InMainLoop = false;
+		GameActive = 0;
+		return true;
+	}
+#endif
 
 	if (!PlayerWins && !PlayerLoses && !PlayerRestarts && !PlayerAborts) {
 		Frame++;
@@ -682,6 +810,9 @@ bool Main_Loop(void)
 		return !GameActive;
 	}
 
+#ifdef RA2_MODERN_BUILD
+	MTSimHost::Ensure_Tick_Presented();
+#endif
 	InMainLoop = false;
 	return true;
 }
@@ -863,18 +994,12 @@ void Sync_Delay(void)
 			Sleep(0);
 #endif
 		}
+#ifdef RA2_MODERN_BUILD
+		MTSimHost::Ensure_Tick_Presented();
+#endif
 	} else {
 #ifdef RA2_MODERN_BUILD
-		if (window) {
-			for (int delay = window->Paint_If_Due(); delay >= 0; delay = window->Paint_If_Due()) {
-				Sleep(static_cast<DWORD>(delay));
-			}
-		}
-		while (FrameTimer) {
-			int remaining_ticks = FrameTimer;
-			DWORD sleep_ms = (remaining_ticks > 1) ? static_cast<DWORD>((remaining_ticks - 1) * 16) : 1U;
-			Sleep(sleep_ms);
-		}
+		MTSimHost::Pump_Sync_Delay_Loop(captured && Can_Interpolate_Tactical());
 #else
 		if (FrameTimer) {
 			Wait_Blit();
