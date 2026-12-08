@@ -237,16 +237,26 @@ void LogicClass::AI(void)
 #ifdef RA2_MODERN_BUILD
 	MTPathfinder::Precompute_Tick_Paths(*this);
 	MTCombat::LogicScope combat_logic_scope;
+	bool const turn_rng_active = Scen != nullptr && MTWorldOpt::Is_Turn_RNG_Active();
+	std::uint32_t const frame_seed = turn_rng_active ? static_cast<std::uint32_t>(Scen->RandomNumber()) : 0u;
+	bool const deep_idle_sleep = turn_rng_active && MTWorldOpt::Is_Deep_Idle_Sleep_Active();
 #endif
 	for (index = 0; index < Count(); index++) {
 #ifdef RA2_MODERN_BUILD
 		if (index % MTCombat::WaveSize == 0) MTCombat::Begin_Wave(*this, index);
 		ObjectClass * const obj = (*this)[index];
 		MTCombat::Before_Logic_Object(obj);
-		if (obj->Is_Techno() || Terrains.Count() == 0) {
-			obj->AI();
-		} else {
-			MTWorldOpt::Run_Object_AI(obj);
+		{
+			MTWorldOpt::ScopedTurnRNG const turn_rng_scope(
+				turn_rng_active ? &Scen->RandomNumber : nullptr,
+				frame_seed,
+				Frame,
+				turn_rng_active ? MTWorldOpt::Make_Peer_Safe_Key(obj, index) : 0ULL);
+			if (deep_idle_sleep || (!obj->Is_Techno() && Terrains.Count() > 0)) {
+				MTWorldOpt::Run_Object_AI(obj);
+			} else {
+				obj->AI();
+			}
 		}
 		MTCombat::After_Logic_Object(obj);
 #else

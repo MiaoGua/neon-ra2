@@ -5,6 +5,9 @@
 
 #include "always.h"
 #include "random.h"
+#ifdef RA2_MODERN_BUILD
+#include "mt_world_opt.h"
+#endif
 
 #ifdef RA2_MODERN_BUILD
 unsigned Random3Class::Mix1[TABLE_SIZE] = {
@@ -98,6 +101,10 @@ Random2Class::Random2Class(unsigned seed) :
 int Random2Class::operator() (void)
 {
 	if (unknown_00) return(0);
+#ifdef RA2_MODERN_BUILD
+	int turn_val;
+	if (MTWorldOpt::Try_Draw_Turn_RNG(this, turn_val)) return turn_val;
+#endif
 
 	Table[Index1] ^= Table[Index2];
 	int val = Table[Index1];
