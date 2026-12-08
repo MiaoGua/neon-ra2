@@ -17,6 +17,7 @@ class BSurface;
 
 void __cdecl Process_Mouse_Unthreaded(void);
 void __cdecl Process_Mouse_Unthreaded(HWND window, LPARAM position);
+void __cdecl Notify_Main_Window_Cursor_Painted(HWND window);
 void __cdecl Stop_Mouse_Thread(void);
 Point2D Mouse_Message_Point(HWND window, LPARAM position, Mouse const *cursor);
 #endif

@@ -18,6 +18,7 @@
 #ifdef RA2_MODERN_BUILD
 #include "_convert.h"
 #include "blitblit.h"
+#include "mt_async_sim.h"
 #include "present_dxgi.h"
 #include "rlerle.h"
 #endif
@@ -113,14 +114,42 @@ void Composite_Mouse(std::uint32_t *frame, int width, int height)
 	}
 }
 
+HWND s_MainWindowCursorPaintHwnd = nullptr;
+bool s_MainWindowCursorPaintPending = false;
+
+void Request_Cursor_Repaint(HWND window)
+{
+	if (!window || MTSimHost::Handles_Live_Cursor_Present()) {
+		return;
+	}
+	if (window == MainWindow && IsWindowVisible(window) && !IsIconic(window)) {
+		if (s_MainWindowCursorPaintHwnd != window) {
+			s_MainWindowCursorPaintHwnd = window;
+			s_MainWindowCursorPaintPending = false;
+		}
+		if (s_MainWindowCursorPaintPending) {
+			return;
+		}
+		s_MainWindowCursorPaintPending = true;
+	}
+	RedrawWindow(window, NULL, NULL, RDW_INTERNALPAINT);
+}
+
 void Refresh_Mouse(WWMouseClass const &mouse)
 {
 	if (!mouse.hWnd) return;
 	if (Pointer_In_Client(mouse.hWnd)) {
 		SetCursor(mouse.Is_Captured() || mouse.Is_Hidden() ? NULL : LoadCursor(NULL, IDC_ARROW));
 	}
-	RedrawWindow(mouse.hWnd, NULL, NULL, RDW_INTERNALPAINT);
+	Request_Cursor_Repaint(mouse.hWnd);
 }
+}
+
+void __cdecl Notify_Main_Window_Cursor_Painted(HWND window)
+{
+	if (!window || window == s_MainWindowCursorPaintHwnd) {
+		s_MainWindowCursorPaintPending = false;
+	}
 }
 
 // All mouse state and presentation belong to the window thread.
@@ -363,11 +392,16 @@ void WWMouseClass::Set_Cursor(Point2D const & hotspot, ShapeSet const * cursor, 
 {
 #ifdef RA2_MODERN_BUILD
 	if (cursor) {
-		Image = (SHPStruct *)cursor;
+		SHPStruct * const next_img = (SHPStruct *)cursor;
+		bool const changed = (Image != next_img)
+			|| (ImageFrameIndex != shape)
+			|| (MouseXHot != hotspot.X)
+			|| (MouseYHot != hotspot.Y);
+		Image = next_img;
 		ImageFrameIndex = shape;
 		MouseXHot = hotspot.X;
 		MouseYHot = hotspot.Y;
-		if (Is_Captured() && !Is_Hidden()) Refresh_Mouse(*this);
+		if (changed && Is_Captured() && !Is_Hidden()) Request_Cursor_Repaint(hWnd);
 	}
 #else
 	if (cursor != 0) {
@@ -765,7 +799,7 @@ void WWMouseClass::Update_Mouse_Position(int x, int y, bool forced)
 	if (x != MouseX || y != MouseY || forced) {
 		MouseX = x;
 		MouseY = y;
-		if (GameInFocus && Is_Captured() && !Is_Hidden() && hWnd) RedrawWindow(hWnd, NULL, NULL, RDW_INTERNALPAINT);
+		if (GameInFocus && Is_Captured() && !Is_Hidden() && hWnd) Request_Cursor_Repaint(hWnd);
 	}
 #else
 	Block_Mouse();

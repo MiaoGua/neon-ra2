@@ -113,6 +113,9 @@ public:
 	static bool Should_Suppress_Checkpoint_User_Breakout(void);
 
 	static bool Is_Composing_Primary_Subframe(void);
+	static bool Handles_Live_Cursor_Present(void);
+	static void Wait_Sim_Tick_Done_For_Modal_Loop(void);
+	static void Set_OS_Modal_Size_Move(bool active);
 	static bool Is_Replaying_Barrier_Input(void);
 	static bool Get_Replay_Modifier_Override(std::uint8_t & out_mask);
 	static void Purge_Queued_Keyboard_Input_On_Main_Thread(void);

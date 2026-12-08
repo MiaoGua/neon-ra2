@@ -72,7 +72,9 @@ extern unsigned MainLoop_KeyboardScrollDirections;
 extern int MainLoop_KeyboardScrollDistance;
 extern float MainLoop_KeyboardScrollMultiplier;
 extern bool GameInFocus;
+extern bool InMainLoop;
 extern int ReadyToQuit;
+extern WWMouseClass * _Mouse;
 
 namespace {
 
@@ -638,6 +640,7 @@ struct SimHostState {
 	std::atomic<bool> DeferredHostShutdownPending{false};
 	std::atomic<bool> TerminalShutdownRequested{false};
 	std::atomic<int> ModalLoopScopeDepth{0};
+	std::atomic<bool> OsModalSizeMoveActive{false};
 	MTSimHost::DeferredCloseTestFn DeferredCloseTestHandler{nullptr};
 	void * DeferredCloseTestCtx{nullptr};
 	MTSimHost::EmergencyExitTestFn EmergencyExitTestHandler{nullptr};
@@ -767,6 +770,8 @@ struct SimHostState {
 	Point2D LastPresentedCamDelta{999999, 999999};
 	Rect LastPresentedBandRect{-1, -1, -1, -1};
 	Point2D LastPresentedCursorPt{-9999, -9999};
+	void const * LastPresentedCursorImage{nullptr};
+	int LastPresentedCursorFrame{-1};
 
 	Rect ActiveInputTacticalRect{0, 0, 0, 0};
 	std::vector<AsyncInputEntry> AsyncInputQueue;
@@ -1698,6 +1703,9 @@ struct SimHostState {
 		HavePersistedLeftPressWorld = false;
 		IntegratedKeyboardScroll = false;
 		LiveModifierExplicitSides = MOD_SIDE_NONE;
+		OsModalSizeMoveActive.store(false, std::memory_order_relaxed);
+		LastPresentedCursorImage = nullptr;
+		LastPresentedCursorFrame = -1;
 		if (free_buffers) {
 			SubframeCompose.reset();
 			SubframeComposeW = 0;
@@ -2082,6 +2090,8 @@ struct SimHostState {
 		Rect const dest_tac_rect = CapturedDestTacticalRect;
 		Rect const expected_band = Compute_Current_Band_Screen_Rect(dest_tac_rect, expected_display_tac);
 		Point2D const cur_mouse = (MouseCursor != nullptr) ? MouseCursor->Get_Mouse_Point() : Point2D(-1, -1);
+		void const * const cur_mouse_img = (_Mouse != nullptr) ? static_cast<void const *>(_Mouse->Image) : nullptr;
+		int const cur_mouse_frame = (_Mouse != nullptr) ? _Mouse->ImageFrameIndex : -1;
 
 		bool const scene_unchanged = !force_present
 			&& TickPresentedAtLeastOnce
@@ -2090,7 +2100,9 @@ struct SimHostState {
 			&& expected_band == LastPresentedBandRect;
 
 		if (scene_unchanged) {
-			if (cur_mouse != LastPresentedCursorPt) {
+			if (cur_mouse != LastPresentedCursorPt
+				|| cur_mouse_img != LastPresentedCursorImage
+				|| cur_mouse_frame != LastPresentedCursorFrame) {
 				PresenterBatchQueued = false;
 				PresenterLastFlushOk = false;
 				PresenterLastFlushSkipped = false;
@@ -2105,6 +2117,8 @@ struct SimHostState {
 				}
 				if (PresenterLastFlushOk) {
 					LastPresentedCursorPt = cur_mouse;
+					LastPresentedCursorImage = cur_mouse_img;
+					LastPresentedCursorFrame = cur_mouse_frame;
 					return SubframePresentOutcome::Presented;
 				}
 				return SubframePresentOutcome::Failed;
@@ -2311,6 +2325,8 @@ struct SimHostState {
 		LastPresentedCamDelta = used_delta;
 		LastPresentedBandRect = cur_band;
 		LastPresentedCursorPt = cur_mouse;
+		LastPresentedCursorImage = cur_mouse_img;
+		LastPresentedCursorFrame = cur_mouse_frame;
 		return SubframePresentOutcome::Presented;
 	}
 
@@ -2792,6 +2808,74 @@ bool MTSimHost::Should_Suppress_Checkpoint_User_Breakout(void)
 bool MTSimHost::Is_Composing_Primary_Subframe(void)
 {
 	return g_PrimarySubframeComposeDepth > 0;
+}
+
+bool MTSimHost::Handles_Live_Cursor_Present(void)
+{
+	if (g_OnSimThread) {
+		return false;
+	}
+	SimHostState const & host = Host();
+	if (!GameInFocus || Session_WindowInputReplayMode != 0 || _dialog_count > 0 || SpecialDialog != SDLG_NONE) {
+		return false;
+	}
+	if (host.ActiveCheckpointDepth.load(std::memory_order_acquire) > 0
+		|| host.SimPausedForCheckpoint.load(std::memory_order_acquire)
+		|| host.ModalLoopScopeDepth.load(std::memory_order_acquire) > 0
+		|| host.OsModalSizeMoveActive.load(std::memory_order_acquire)
+		|| host.Has_Pending_Teardown()) {
+		return false;
+	}
+	bool const async_loan = host.AsyncTickInFlight.load(std::memory_order_acquire);
+	bool const sync_delay_loan = host.SyncDelayLoanActive.load(std::memory_order_acquire);
+	if (async_loan || sync_delay_loan) {
+		if (host.LatchedWorld.DebugMap) {
+			return false;
+		}
+	} else {
+		if (!InMainLoop || !TacticalActive || TacticalMap == nullptr || Debug_Map) {
+			return false;
+		}
+		if (Scen != nullptr && (Scen->IsGamePaused || Scen->HoldCount > 0)) {
+			return false;
+		}
+		if (Map.ScreenX != 0 || Map.ScreenY != 0) {
+			return false;
+		}
+	}
+	if (!host.Captured_Visible_Matches()
+		|| !host.CapturedDestTacticalRect.Is_Valid()
+		|| !host.CapturedSrcTacticalRect.Is_Valid()) {
+		return false;
+	}
+	bool const option_b_ready = host.OptionBFallback.Valid
+		&& (host.OptionBFallback.CapturedGeneration == host.CommittedRenderGeneration)
+		&& (host.CapturedZoomFactor == 1.0)
+		&& (host.CapturedScreenX == 0 && host.CapturedScreenY == 0);
+	return host.OptionAActiveForLoan || option_b_ready;
+}
+
+void MTSimHost::Wait_Sim_Tick_Done_For_Modal_Loop(void)
+{
+	SimHostState & host = Host();
+	if (!host.AsyncTickInFlight.load(std::memory_order_acquire)
+		|| g_OnSimThread
+		|| host.ActiveCheckpointDepth.load(std::memory_order_acquire) > 0) {
+		return;
+	}
+	HANDLE handles[2] = {host.SimDoneEvent, host.MainThreadCallEvent};
+	while (!host.SimTickDone.load(std::memory_order_acquire)) {
+		host.Service_Pending_Main_Call();
+		if (host.SimTickDone.load(std::memory_order_acquire)) {
+			break;
+		}
+		WaitForMultipleObjects(2, handles, FALSE, 5);
+	}
+}
+
+void MTSimHost::Set_OS_Modal_Size_Move(bool active)
+{
+	Host().OsModalSizeMoveActive.store(active, std::memory_order_release);
 }
 
 bool MTSimHost::Is_Replaying_Barrier_Input(void)

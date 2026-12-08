@@ -300,6 +300,7 @@ LRESULT CALLBACK Windows_Procedure(HWND hwnd, UINT message, UINT wParam, LONG lP
 
 #ifdef RA2_MODERN_BUILD
 	static bool s_MainWindowHadActiveDialog = false;
+	static HWND s_TrackingMouseLeaveWindow = nullptr;
 	if (hwnd == MainWindow) {
 		if (_dialog_count > 0) {
 			s_MainWindowHadActiveDialog = true;
@@ -415,6 +416,7 @@ LRESULT CALLBACK Windows_Procedure(HWND hwnd, UINT message, UINT wParam, LONG lP
 		case WM_PAINT:
 #ifdef RA2_MODERN_BUILD
 		{
+			Notify_Main_Window_Cursor_Painted(hwnd);
 			PAINTSTRUCT paint;
 			BeginPaint(hwnd, &paint);
 			ModernPresenter::Repaint();
@@ -462,15 +464,31 @@ LRESULT CALLBACK Windows_Procedure(HWND hwnd, UINT message, UINT wParam, LONG lP
 
 		case WM_MOUSEMOVE:
 		{
-			TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
-			TrackMouseEvent(&track);
+			if (s_TrackingMouseLeaveWindow != hwnd) {
+				TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+				if (TrackMouseEvent(&track)) {
+					s_TrackingMouseLeaveWindow = hwnd;
+				}
+			}
 			Process_Mouse_Unthreaded(hwnd, lParam);
 			break;
 		}
 
 		case WM_MOUSELEAVE:
+			if (s_TrackingMouseLeaveWindow == hwnd) {
+				s_TrackingMouseLeaveWindow = nullptr;
+			}
 			RedrawWindow(hwnd, NULL, NULL, RDW_INTERNALPAINT);
 			return 0;
+
+		case WM_ENTERSIZEMOVE:
+			MTSimHost::Wait_Sim_Tick_Done_For_Modal_Loop();
+			MTSimHost::Set_OS_Modal_Size_Move(true);
+			break;
+
+		case WM_EXITSIZEMOVE:
+			MTSimHost::Set_OS_Modal_Size_Move(false);
+			break;
 
 		case WM_WINDOWPOSCHANGING:
 		{
@@ -561,6 +579,11 @@ LRESULT CALLBACK Windows_Procedure(HWND hwnd, UINT message, UINT wParam, LONG lP
 		case WM_DESTROY:
 #ifdef RA2_MODERN_BUILD
 		{
+			if (s_TrackingMouseLeaveWindow == hwnd) {
+				s_TrackingMouseLeaveWindow = nullptr;
+			}
+			Notify_Main_Window_Cursor_Painted(hwnd);
+			MTSimHost::Set_OS_Modal_Size_Move(false);
 			if (MTSimHost::Should_Defer_Window_Destroy()) {
 				return(0);
 			}
@@ -603,6 +626,11 @@ LRESULT CALLBACK Windows_Procedure(HWND hwnd, UINT message, UINT wParam, LONG lP
 		case WM_SYSCOMMAND:
 #ifdef RA2_MODERN_BUILD
 			switch (wParam & 0xfff0) {
+				case SC_MOVE:
+				case SC_SIZE:
+				case SC_KEYMENU:
+					MTSimHost::Wait_Sim_Tick_Done_For_Modal_Loop();
+					break;
 				case SC_CLOSE:
 					return DefWindowProc(hwnd, message, wParam, lParam);
 #else
@@ -628,6 +656,9 @@ LRESULT CALLBACK Windows_Procedure(HWND hwnd, UINT message, UINT wParam, LONG lP
 			if (hwnd == MainWindow && GameInFocus != (wParam != 0)) {
 				GameInFocus = (wParam != 0);
 #ifdef RA2_MODERN_BUILD
+				if (!GameInFocus && s_TrackingMouseLeaveWindow == hwnd) {
+					s_TrackingMouseLeaveWindow = nullptr;
+				}
 				if (MTSimHost::Is_Async_Ingress_Guarded()) {
 					MTSimHost::Defer_Focus_Change(GameInFocus);
 					SurfacesRestored = true;

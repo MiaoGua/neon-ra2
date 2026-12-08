@@ -43,6 +43,80 @@ namespace CopyProtection { void __fastcall DispatchLauncherMessage(MSG *msg); }
 int __fastcall Peek_Windows_Message(MSG *msg, HWND window, unsigned int filter_min, unsigned int filter_max, unsigned int remove);
 int __fastcall Get_Windows_Message(MSG *msg, HWND window, unsigned int filter_min, unsigned int filter_max);
 extern int MessageLoopCount;
+#ifdef RA2_MODERN_BUILD
+int __fastcall Get_Message_Recording_Mode(void);
+
+namespace {
+constexpr int kMaxLiveMessagesPerPass = 64;
+constexpr int kMaxCoalescedMouseMoves = 64;
+
+LONGLONG MsgLoop_Qpc_Freq(void)
+{
+	static LONGLONG const freq = []() {
+		LARGE_INTEGER li{};
+		return QueryPerformanceFrequency(&li) ? li.QuadPart : 0LL;
+	}();
+	return freq;
+}
+
+LONGLONG MsgLoop_Now_Qpc(void)
+{
+	LARGE_INTEGER li{};
+	QueryPerformanceCounter(&li);
+	return li.QuadPart;
+}
+
+bool Pop_Next_Windows_Message(MSG & msg, bool live_bounded, int & dispatched_count, LONGLONG deadline_qpc)
+{
+	if (!live_bounded) {
+		if (!Peek_Windows_Message(&msg, NULL, 0, 0, 0)) {
+			return false;
+		}
+		return Get_Windows_Message(&msg, NULL, 0, 0) != 0;
+	}
+	if (MainWindow == 0 || MTSimHost::Is_Terminal_Shutdown()) {
+		return false;
+	}
+	if (dispatched_count >= kMaxLiveMessagesPerPass) {
+		return false;
+	}
+	if (dispatched_count > 0 && deadline_qpc > 0 && MsgLoop_Now_Qpc() >= deadline_qpc) {
+		return false;
+	}
+	if (!PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+		return false;
+	}
+	if (msg.message == WM_QUIT || MainWindow == 0 || MTSimHost::Is_Terminal_Shutdown()) {
+		return false;
+	}
+	if (msg.message == WM_MOUSEMOVE) {
+		MSG next_msg;
+		for (int c = 0; c < kMaxCoalescedMouseMoves; ++c) {
+			if (deadline_qpc > 0 && MsgLoop_Now_Qpc() >= deadline_qpc) {
+				break;
+			}
+			if (!PeekMessageA(&next_msg, NULL, 0, 0, PM_NOREMOVE)) {
+				break;
+			}
+			if (MainWindow == 0 || MTSimHost::Is_Terminal_Shutdown()) {
+				return false;
+			}
+			if (next_msg.message != WM_MOUSEMOVE || next_msg.hwnd != msg.hwnd || next_msg.wParam != msg.wParam) {
+				break;
+			}
+			if (!PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+				break;
+			}
+			if (msg.message == WM_QUIT || MainWindow == 0 || MTSimHost::Is_Terminal_Shutdown()) {
+				return false;
+			}
+		}
+	}
+	++dispatched_count;
+	return true;
+}
+}
+#endif
 
 // FUNCTION: GAMEMD 0x005D4D50
 void Windows_Message_Handler(void)
@@ -56,10 +130,26 @@ void Windows_Message_Handler(void)
 	MSG msg;
 
 	MessageLoopCount++;
+#ifdef RA2_MODERN_BUILD
+	bool const live_bounded = (Get_Message_Recording_Mode() == 0);
+	int dispatched_count = 0;
+	LONGLONG deadline_qpc = 0;
+	if (live_bounded) {
+		LONGLONG const freq = MsgLoop_Qpc_Freq();
+		if (freq > 0) {
+			LONGLONG const slice = MTSimHost::Handles_Live_Cursor_Present()
+				? ((freq * 3) / 2000)
+				: (freq / 250);
+			deadline_qpc = MsgLoop_Now_Qpc() + (slice > 0 ? slice : 1);
+		}
+	}
+	while (Pop_Next_Windows_Message(msg, live_bounded, dispatched_count, deadline_qpc)) {
+#else
 	while (Peek_Windows_Message(&msg, NULL, 0, 0, 0)) {
 		if (!Get_Windows_Message(&msg, NULL, 0, 0)) {
 			return;
 		}
+#endif
 		CopyProtection::DispatchLauncherMessage(&msg);
 
 #ifdef RA2_MODERN_BUILD

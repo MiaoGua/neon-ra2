@@ -60,7 +60,10 @@ extern void Exit_Process(int code);
 extern void __cdecl Prog_End(void);
 extern bool __fastcall Main_Loop_End(void);
 extern void Play_Movie(char const * name, ThemeType theme, bool clrscrn_after, bool stretch, bool clrscrn_before, bool fullscreen);
+extern bool GameInFocus;
+extern bool InMainLoop;
 extern int ReadyToQuit;
+extern void __cdecl Start_Mouse_Thread(void);
 extern Rect * Shell_TacticalCommandBarRect;
 LRESULT CALLBACK Windows_Procedure(HWND, UINT, WPARAM, LPARAM);
 
@@ -4318,6 +4321,285 @@ bool Test_Round7_EmergencyExit_ModalDestroy_InputGuards_ZoomOptionB_CmdBarRead_A
 	return true;
 }
 
+bool Test_HighRate_MouseMove_Coalescing_And_Zero_Starvation(void)
+{
+	std::printf("[ASYNC TEST 19] High-rate WM_MOUSEMOVE coalescing, click ordering & zero-starvation pump...\n");
+
+	MTRuntime::Configure(4, true, true, true);
+	MTRuntime::Set_Render_Worker_Count(2);
+	MTRuntime::Set_Async_Sim_Enabled(true);
+	MTInterp::Set_Enabled(true);
+	MTInterp::Set_Max_Render_FPS(240);
+
+	HWND const saved_wnd = MainWindow;
+	int const saved_ga = GameActive;
+	int const saved_rq = ReadyToQuit;
+	bool const saved_focus = GameInFocus;
+	bool const saved_in_main = InMainLoop;
+	bool const saved_tac_act = TacticalActive;
+	bool const saved_ignore = IgnoreInput;
+	bool const saved_sb_right = Options.IsSidebarOnRight;
+	SpecialDialogType const saved_sdlg = SpecialDialog;
+	Mouse * const saved_mouse = MouseCursor;
+	KeyboardClass * const saved_kb = Keyboard;
+	ScenarioClass * const saved_scen = Scen;
+	RulesClass * const saved_rule = Rule;
+	Tactical * const saved_tac = TacticalMap;
+	Surface * const saved_log = LogicalSurface;
+	Surface * const saved_tile = TileSurface;
+	Surface * const saved_comp = CompositeSurface;
+	Surface * const saved_vis = VisibleSurface;
+	Rect const saved_tac_rc = TacticalRect;
+	Rect * const saved_cmd_ptr = Shell_TacticalCommandBarRect;
+	int const saved_vw = VideoModeWidth;
+	int const saved_vh = VideoModeHeight;
+	int const saved_frame = Frame;
+
+	struct ProbeState {
+		WNDPROC OrigProc{nullptr};
+		std::atomic<int> DispatchedMoves{0};
+		std::atomic<int> DispatchedPaints{0};
+		std::atomic<int> DispatchedLeaves{0};
+		Point2D PosAtLeftDown{-1, -1};
+		Point2D PosAtLeftUp{-1, -1};
+		int DownCount{0};
+		int UpCount{0};
+
+		static LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp)
+		{
+			auto * p = reinterpret_cast<ProbeState *>(GetWindowLongPtrA(w, GWLP_USERDATA));
+			if (p != nullptr) {
+				if (m == WM_MOUSEMOVE) {
+					p->DispatchedMoves.fetch_add(1, std::memory_order_relaxed);
+				} else if (m == WM_PAINT) {
+					p->DispatchedPaints.fetch_add(1, std::memory_order_relaxed);
+				} else if (m == WM_MOUSELEAVE) {
+					p->DispatchedLeaves.fetch_add(1, std::memory_order_relaxed);
+				} else if (m == WM_LBUTTONDOWN && MouseCursor != nullptr) {
+					p->PosAtLeftDown = MouseCursor->Get_Mouse_Point();
+					++p->DownCount;
+				} else if (m == WM_LBUTTONUP && MouseCursor != nullptr) {
+					p->PosAtLeftUp = MouseCursor->Get_Mouse_Point();
+					++p->UpCount;
+				}
+			}
+			return Windows_Procedure(w, m, wp, lp);
+		}
+	} probe;
+
+	HWND const hwnd = CreateWindowExA(
+		0, "STATIC", "MouseStormProbe", WS_POPUP | WS_VISIBLE,
+		0, 0, 128, 128, nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
+	TEST_CHECK(hwnd != nullptr, "Created visible popup HWND for WM_MOUSEMOVE storm test");
+	SetWindowLongPtrA(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&probe));
+	probe.OrigProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrA(
+		hwnd,
+		GWLP_WNDPROC,
+		reinterpret_cast<LONG_PTR>(&ProbeState::WndProc)));
+	TEST_CHECK(probe.OrigProc != nullptr, "Subclassed probe HWND with CALLBACK Windows_Procedure wrapper");
+
+	ScenarioClass scen_local;
+	RulesClass rule_local;
+	Tactical tac_local;
+	KeyboardClass kb_local;
+	DSurface comp_surf(128, 128);
+	DSurface tile_surf(128, 128);
+	comp_surf.Fill_Rect(comp_surf.Get_Rect(), 0x03E0);
+	tile_surf.Fill_Rect(tile_surf.Get_Rect(), 0x03E0);
+
+	MainWindow = hwnd;
+	VideoModeWidth = 128;
+	VideoModeHeight = 128;
+	DSurface * const prim = DSurface::Create_Primary(nullptr);
+	TEST_CHECK(prim != nullptr, "Created primary DSurface bound to ModernPresenter on probe HWND");
+	TEST_CHECK(ModernPresenter::Initialize(hwnd, 128, 128, true),
+		"Initialized GDI presenter backend on probe HWND for deterministic headless redraw checks");
+	prim->Fill_Rect(prim->Get_Rect(), 0x03E0);
+	WWMouseClass mouse_local(prim, hwnd);
+
+	GameActive = 1;
+	ReadyToQuit = 0;
+	GameInFocus = true;
+	InMainLoop = false;
+	TacticalActive = false;
+	IgnoreInput = false;
+	Options.IsSidebarOnRight = true;
+	Shell_TacticalCommandBarRect = nullptr;
+	SpecialDialog = SDLG_NONE;
+	Scen = &scen_local;
+	Rule = &rule_local;
+	TacticalMap = &tac_local;
+	Keyboard = &kb_local;
+	MouseCursor = &mouse_local;
+	Start_Mouse_Thread();
+	mouse_local.Capture_Mouse();
+	mouse_local.Calc_Confining_Rect();
+
+	// Drain initial creation/show messages before controlled burst test:
+	MSG drain_msg;
+	while (PeekMessageA(&drain_msg, nullptr, 0, 0, PM_REMOVE)) {
+		TranslateMessage(&drain_msg);
+		DispatchMessageA(&drain_msg);
+	}
+	kb_local.Clear();
+	probe.DispatchedMoves.store(0, std::memory_order_relaxed);
+	probe.DispatchedPaints.store(0, std::memory_order_relaxed);
+	probe.DispatchedLeaves.store(0, std::memory_order_relaxed);
+	probe.DownCount = 0;
+	probe.UpCount = 0;
+
+	// 1. Chronological coalescing: 40 moves -> LBUTTONDOWN(40,40) -> 35 moves -> LBUTTONUP(75,75).
+	for (int i = 1; i <= 40; ++i) {
+		PostMessageA(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(i, i));
+	}
+	PostMessageA(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 40));
+	for (int i = 41; i <= 75; ++i) {
+		PostMessageA(hwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(i, i));
+	}
+	PostMessageA(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(75, 75));
+
+	Windows_Message_Handler();
+	Windows_Message_Handler();
+
+	int const coalesced_dispatches = probe.DispatchedMoves.load(std::memory_order_relaxed);
+	bool const coalesced_and_ordered = (coalesced_dispatches >= 2 && coalesced_dispatches <= 6)
+		&& (probe.DownCount == 1 && probe.UpCount == 1)
+		&& (probe.PosAtLeftDown == Point2D(40, 40))
+		&& (probe.PosAtLeftUp == Point2D(75, 75))
+		&& (mouse_local.Get_Mouse_Point() == Point2D(75, 75));
+
+	// 2. Continuous ~10,000 Hz WM_MOUSEMOVE storm during active tactical frame pacing:
+	LogicalSurface = &comp_surf;
+	CompositeSurface = &comp_surf;
+	TileSurface = &tile_surf;
+	VisibleSurface = prim;
+	TacticalRect = Rect(0, 0, 128, 128);
+	tac_local.ZoomFactor = 1.0;
+	tac_local.TacPixelX = 64;
+	tac_local.TacPixelY = 64;
+	Frame = 10;
+	InMainLoop = true;
+	TacticalActive = true;
+
+	MTSimHost::Begin_Committed_Render();
+	MTRenderQueue::Notify_Committed_Background_Blit(true);
+	Update_Visible_Surface(false, &comp_surf);
+	MTSimHost::End_Committed_Render();
+
+	bool const handles_live_cursor_between_ticks = MTSimHost::Handles_Live_Cursor_Present();
+	while (PeekMessageA(&drain_msg, nullptr, 0, 0, PM_REMOVE)) {
+		TranslateMessage(&drain_msg);
+		DispatchMessageA(&drain_msg);
+	}
+	probe.DispatchedPaints.store(0, std::memory_order_relaxed);
+	probe.DispatchedLeaves.store(0, std::memory_order_relaxed);
+
+	std::atomic<bool> stop_flood{false};
+	std::thread flood_thread([&]() {
+		int pos = 10;
+		while (!stop_flood.load(std::memory_order_relaxed)) {
+			pos = 10 + ((pos - 9) % 100);
+			PostMessageA(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(pos, pos));
+			LARGE_INTEGER f{}, t0{}, t1{};
+			if (QueryPerformanceFrequency(&f) && f.QuadPart > 0) {
+				QueryPerformanceCounter(&t0);
+				LONGLONG const wait_ticks = std::max<LONGLONG>(1, f.QuadPart / 10000);
+				do {
+					QueryPerformanceCounter(&t1);
+				} while ((t1.QuadPart - t0.QuadPart) < wait_ticks && !stop_flood.load(std::memory_order_relaxed));
+			}
+		}
+	});
+
+	std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+	auto const handler_t0 = std::chrono::steady_clock::now();
+	Windows_Message_Handler();
+	auto const handler_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::steady_clock::now() - handler_t0).count();
+
+	ModernPresenter::DisplayCounts const before_storm_counts = ModernPresenter::Display_Counts();
+	int completed_ticks = 0;
+	int completed_main_calls = 0;
+	bool handles_live_cursor_mid_loan = true;
+	MTSimHost::Set_Force_Async_For_Test(true);
+	auto const ticks_t0 = std::chrono::steady_clock::now();
+	for (int t = 0; t < 5; ++t) {
+		MTSimHost::Execute_Logic_Tick(
+			[&]() {
+				std::this_thread::sleep_for(std::chrono::milliseconds(8));
+				MTSimHost::Run_On_Main_Thread([&]() {
+					++completed_main_calls;
+				});
+				std::this_thread::sleep_for(std::chrono::milliseconds(8));
+				++completed_ticks;
+			},
+			[&]() {
+				if (!MTSimHost::Handles_Live_Cursor_Present()) {
+					handles_live_cursor_mid_loan = false;
+				}
+				MTSimHost::Pump_Async_UI_Frame();
+			});
+	}
+	auto const ticks_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::steady_clock::now() - ticks_t0).count();
+	MTSimHost::Set_Force_Async_For_Test(false);
+
+	stop_flood.store(true, std::memory_order_release);
+	if (flood_thread.joinable()) {
+		flood_thread.join();
+	}
+
+	ModernPresenter::DisplayCounts const after_storm_counts = ModernPresenter::Display_Counts();
+	int const total_paints = probe.DispatchedPaints.load(std::memory_order_relaxed);
+	int const leave_events = probe.DispatchedLeaves.load(std::memory_order_relaxed);
+	int const non_leave_wm_paints = total_paints - leave_events;
+	Point2D const final_storm_pos = mouse_local.Get_Mouse_Point();
+
+	Stop_Mouse_Thread();
+	MTSimHost::Discard_Render_Snapshots();
+	delete prim;
+	ModernPresenter::Shutdown();
+	SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(probe.OrigProc));
+	SetWindowLongPtrA(hwnd, GWLP_USERDATA, 0);
+	DestroyWindow(hwnd);
+	while (PeekMessageA(&drain_msg, nullptr, 0, 0, PM_REMOVE)) {}
+
+	Frame = saved_frame;
+	VideoModeHeight = saved_vh;
+	VideoModeWidth = saved_vw;
+	Shell_TacticalCommandBarRect = saved_cmd_ptr;
+	TacticalRect = saved_tac_rc;
+	VisibleSurface = saved_vis;
+	CompositeSurface = saved_comp;
+	TileSurface = saved_tile;
+	LogicalSurface = saved_log;
+	TacticalMap = saved_tac;
+	Rule = saved_rule;
+	Scen = saved_scen;
+	Keyboard = saved_kb;
+	MouseCursor = saved_mouse;
+	SpecialDialog = saved_sdlg;
+	Options.IsSidebarOnRight = saved_sb_right;
+	IgnoreInput = saved_ignore;
+	TacticalActive = saved_tac_act;
+	InMainLoop = saved_in_main;
+	GameInFocus = saved_focus;
+	ReadyToQuit = saved_rq;
+	GameActive = saved_ga;
+	MainWindow = saved_wnd;
+
+	TEST_CHECK(coalesced_and_ordered,
+		"Consecutive WM_MOUSEMOVE bursts coalesced while preserving exact chronological cursor coordinates before mouse clicks");
+	TEST_CHECK(handles_live_cursor_between_ticks && handles_live_cursor_mid_loan && non_leave_wm_paints <= 0,
+		"Active tactical frame pacer handled live cursor movement without triggering unpaced RedrawWindow WM_PAINT storms");
+	TEST_CHECK(handler_ms < 50 && ticks_ms < 600 && completed_ticks == 5 && completed_main_calls == 5
+		&& after_storm_counts.Frames > before_storm_counts.Frames
+		&& final_storm_pos.X >= 10 && final_storm_pos.Y >= 10,
+		"Continuous 10 kHz WM_MOUSEMOVE flood neither blocked Windows_Message_Handler nor starved SimThread checkpoints or subframe presents");
+	return true;
+}
+
 } // namespace
 
 int main(int argc, char ** argv)
@@ -4350,6 +4632,7 @@ int main(int argc, char ** argv)
 	ok = ok && Test_Round5_Zoom_Pan_Replacement_Occlusion_WaveCrop_And_WheelLock();
 	ok = ok && Test_Round6_FocusWait_MissionEnd_PanTileLock_CmdBar_And_TerminalEffects();
 	ok = ok && Test_Round7_EmergencyExit_ModalDestroy_InputGuards_ZoomOptionB_CmdBarRead_And_TransientDraw();
+	ok = ok && Test_HighRate_MouseMove_Coalescing_And_Zero_Starvation();
 
 	MTSimHost::Set_Force_Async_For_Test(false);
 	MTSimHost::Shutdown_Runtime_And_Host();
