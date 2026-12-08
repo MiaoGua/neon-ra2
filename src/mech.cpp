@@ -21,6 +21,9 @@
 #include "tactical.h"
 #include "tube.h"
 #include "layer.hh"
+#ifdef RA2_MODERN_BUILD
+#include "mt_pathfind.h"
+#endif
 
 // SYNTHETIC: GAMEMD 0x005AFCE0 SYMBOL
 // _$E2
@@ -150,6 +153,12 @@ void MechLocomotionClass::Movement_AI(bool continue_moving)
 				LinkedTo->PathDelay = Rule->PathDelay * TICKS_PER_MINUTE;
 
 				if (!LinkedTo->Basic_Path(DestinationCoord.As_Cell(), 0, 0)) {
+#ifdef RA2_MODERN_BUILD
+					if (MTPathfinder::Consume_Deferred_Path()) {
+						LinkedTo->Stop_Movement_Animation();
+						return;
+					}
+#endif
 
 					if (!LinkedTo->Is_In_Same_Zone(DestinationCoord)) {
 						LinkedTo->Assign_Destination(NULL);
@@ -294,6 +303,11 @@ void MechLocomotionClass::Movement_AI(bool continue_moving)
 							bool blockage_expired = LinkedTo->IsToPathAroundBlockage && LinkedTo->BlockagePathDelay == 0;
 
 							bool path_ok = LinkedTo->Basic_Path(DestinationCoord.As_Cell(), 0, blockage_expired ? 2 : 1);
+#ifdef RA2_MODERN_BUILD
+							if (MTPathfinder::Consume_Deferred_Path()) {
+								return;
+							}
+#endif
 							LinkedTo->PathDelay = Rule->PathDelay * TICKS_PER_MINUTE;
 
 							if (!path_ok) {

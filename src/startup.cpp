@@ -45,10 +45,8 @@
 #include "data.h"
 #ifdef RA2_MODERN_BUILD
 #include "mt_async_sim.h"
-#include "mt_runtime.h"
-#if __has_include("mt_pathfind.h")
 #include "mt_pathfind.h"
-#endif
+#include "mt_runtime.h"
 #if __has_include("mt_interp.h")
 #include "mt_interp.h"
 #endif
@@ -613,24 +611,12 @@ static bool RegisterClasses(void)
 }
 
 // Red Alert's CODE/STARTUP.CPP reads these early INI options from WinMain.
-#ifdef RA2_MODERN_BUILD
-template<typename PathfinderT, typename IniT>
-static void Try_Configure_Pathfinder_From_INI(IniT const & ini)
-{
-	if constexpr (requires { PathfinderT::Configure_From_INI(ini); }) {
-		PathfinderT::Configure_From_INI(ini);
-	}
-}
-
-#endif
 static void Read_Setup_Options(RawFileClass *config_file)
 {
 #ifdef RA2_MODERN_BUILD
 	RA2MDINI.Load(*config_file, false, false);
 	MTRuntime::Configure_From_INI(RA2MDINI);
-#if __has_include("mt_pathfind.h")
-	Try_Configure_Pathfinder_From_INI<MTPathfinder>(RA2MDINI);
-#endif
+	MTPathfinder::Configure_From_INI(RA2MDINI);
 #if __has_include("mt_interp.h")
 	MTInterp::Configure_From_INI(RA2MDINI);
 #endif

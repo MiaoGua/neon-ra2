@@ -344,10 +344,28 @@ bool FootClass::Basic_Path(Cell cell, int path_offset, int avoidance)
 
 	PathStruct * path;
 	int skip_path = false;
+#ifdef RA2_MODERN_BUILD
+	FacingType const saved_path0 = Path[0];
+	bool skip_nearby_redirect = false;
+	MTPathfinder::Clear_Deferred_Path();
+#endif
 
 	if (path_offset == 0) {
 		Path[0] = FACING_NONE;
 	}
+#ifdef RA2_MODERN_BUILD
+	{
+		MTPathfinder::SmoothPrepResult const prep =
+			MTPathfinder::Prepare_Smooth_Basic_Path(this, cell, path_offset, avoidance, saved_path0, skip_nearby_redirect);
+		if (prep == MTPathfinder::SmoothPrepResult::Deferred
+			|| prep == MTPathfinder::SmoothPrepResult::CompletedFalse) {
+			return(false);
+		}
+		if (prep == MTPathfinder::SmoothPrepResult::CompletedTrue) {
+			return(true);
+		}
+	}
+#endif
 
 	if (!Is_In_Same_Zone(Coord(cell))) {
 		Path[0] = FACING_NONE;
@@ -360,26 +378,28 @@ bool FootClass::Basic_Path(Cell cell, int path_offset, int avoidance)
 
 	bool istrain = Techno_Type_Class()->IsTrain;
 
-	MoveType move = Can_Enter_Cell(&Map[cell]);
-
 #ifdef RA2_MODERN_BUILD
-	bool const occupied = move == MOVE_TEMP && dist > checkdist;
-	if (!istrain && (occupied || (move == MOVE_NO && Map[cell].Cell_Building() != NULL))) {
-		bool burrow;
-		Cell const nearby = MTPathfinder::Nearby_Path_Destination(this, cell, burrow);
-		bool redirect = !occupied;
-		if (occupied && nearby != CELL_NONE && ::Distance(Coord(cell), Coord(nearby)) < dist) {
-			maxdist = MAX(abs(nearby.X - cell.X), abs(nearby.Y - cell.Y));
-			int const walk = Search.Test_Cell_Walk(nearby, cell, this, Map[nearby].IsUnderBridge, Map[cell].IsUnderBridge,
-				burrow ? MZONE_NORMAL : MZONE_NONE);
-			redirect = walk <= maxdist + 6;
-		}
-		if (redirect) {
-			Assign_Destination(&Map[nearby]);
-			cell = nearby;
+	if (!skip_nearby_redirect) {
+		MoveType move = Can_Enter_Cell(&Map[cell]);
+		bool const occupied = move == MOVE_TEMP && dist > checkdist;
+		if (!istrain && (occupied || (move == MOVE_NO && Map[cell].Cell_Building() != NULL))) {
+			bool burrow;
+			Cell const nearby = MTPathfinder::Nearby_Path_Destination(this, cell, burrow);
+			bool redirect = !occupied;
+			if (occupied && nearby != CELL_NONE && ::Distance(Coord(cell), Coord(nearby)) < dist) {
+				maxdist = MAX(abs(nearby.X - cell.X), abs(nearby.Y - cell.Y));
+				int const walk = Search.Test_Cell_Walk(nearby, cell, this, Map[nearby].IsUnderBridge, Map[cell].IsUnderBridge,
+					burrow ? MZONE_NORMAL : MZONE_NONE);
+				redirect = walk <= maxdist + 6;
+			}
+			if (redirect) {
+				MTPathfinder::Try_Assign_Redirect_Destination(this, cell, nearby);
+			}
 		}
 	}
 #else
+	MoveType move = Can_Enter_Cell(&Map[cell]);
+
 	if (move == MOVE_TEMP && dist > checkdist && !istrain) {
 		MZoneType mzone = _simple_mzone[Techno_Type_Class()->MZone];
 		bool check = Techno_Type_Class()->IsSubterranean && Map[cell].Can_Burrow_Here() ? true : false;
@@ -461,6 +481,9 @@ bool FootClass::Basic_Path(Cell cell, int path_offset, int avoidance)
 					follower->QueueMission(MISSION_MOVE, false);
 					follower->Assign_Destination(&Map[ncell]);
 					follower->Basic_Path(ncell);
+#ifdef RA2_MODERN_BUILD
+					MTPathfinder::Clear_Deferred_Path();
+#endif
 				}
 				follower = follower->FollowingMe;
 			}

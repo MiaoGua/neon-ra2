@@ -30,6 +30,9 @@
 #include <new.h>
 #include "cast.h"
 #include "infantry.h"
+#ifdef RA2_MODERN_BUILD
+#include "mt_pathfind.h"
+#endif
 
 // SYNTHETIC: GAMEMD 0x0075A880 SYMBOL
 // _$E13
@@ -190,6 +193,13 @@ void WalkLocomotionClass::Movement_AI(bool first_pass)
 				LinkedTo->PathDelay = Rule->PathDelay * TICKS_PER_MINUTE;
 
 				if (!LinkedTo->Basic_Path(DestinationCoord.As_Cell(), 0, 0)) {
+#ifdef RA2_MODERN_BUILD
+					if (MTPathfinder::Consume_Deferred_Path()) {
+						IsReallyMoving = false;
+						LinkedTo->Stop_Movement_Animation();
+						return;
+					}
+#endif
 					IsReallyMoving = false;
 
 					if (!LinkedTo->Is_In_Same_Zone(DestinationCoord)) {
@@ -327,6 +337,11 @@ void WalkLocomotionClass::Movement_AI(bool first_pass)
 
 						bool blocked = LinkedTo->IsToPathAroundBlockage && LinkedTo->BlockagePathDelay == 0;
 						bool found = LinkedTo->Basic_Path(DestinationCoord.As_Cell(), 0, blocked ? 2 : 1);
+#ifdef RA2_MODERN_BUILD
+						if (MTPathfinder::Consume_Deferred_Path()) {
+							return;
+						}
+#endif
 						LinkedTo->PathDelay = Rule->PathDelay * TICKS_PER_MINUTE;
 
 						if (!found) {

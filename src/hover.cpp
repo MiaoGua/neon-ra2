@@ -26,6 +26,9 @@
 #include "unit.h"
 #include "tube.hh"
 #include "hsv.h"
+#ifdef RA2_MODERN_BUILD
+#include "mt_pathfind.h"
+#endif
 
 // SYNTHETIC: GAMEMD 0x00513A10 SYMBOL
 // _$E2
@@ -753,6 +756,11 @@ void HoverLocomotionClass::Start_Of_Move(int num)
 		}
 
 		if (!LinkedTo->Basic_Path(DestinationCoord.As_Cell(), 0, num)) {
+#ifdef RA2_MODERN_BUILD
+			if (MTPathfinder::Consume_Deferred_Path()) {
+				return;
+			}
+#endif
 			LinkedTo->PathDelay = Rule->PathDelay * TICKS_PER_MINUTE;
 
 			if (!LinkedTo->Is_In_Same_Zone(DestinationCoord)) {

@@ -658,6 +658,18 @@ PathStruct * AStarClass::Find_Path_Regular(Cell const & from, Cell const & to, F
 	int const unique_id = UniqueID;
 	int const fine_path_count = HierSubzonePathCount[SUBZONE_FINE];
 	unsigned short const * const fine_path = HierSubzonePath[SUBZONE_FINE];
+	bool smooth_charged = false;
+	struct SmoothTriesChargeGuard {
+		AStarMTContext * Ctx;
+		int const & Tries;
+		bool & Charged;
+		~SmoothTriesChargeGuard() noexcept
+		{
+			if (!Charged && Ctx != NULL && Ctx->SmoothNodeBudget > 0) {
+				Ctx->SmoothNodesExpanded += Tries;
+			}
+		}
+	} smooth_charge_guard{mt_ctx, tries, smooth_charged};
 
 	while (working_index >= 0 && tries < max_loops) {
 		ModernRegularNode const & working_node = node_pool[working_index];
@@ -876,6 +888,13 @@ PathStruct * AStarClass::Find_Path_Regular(Cell const & from, Cell const & to, F
 
 breakout_modern:
 
+	if (mt_ctx != NULL && mt_ctx->SmoothNodeBudget > 0) {
+		mt_ctx->SmoothNodesExpanded += tries;
+		smooth_charged = true;
+		if (working_index >= 0 && (tries >= max_loops || tries == 10000)) {
+			mt_ctx->SmoothNodeCapHit = true;
+		}
+	}
 	bool const move_cap_exceeded = (working_index >= 0
 		&& (node_pool[working_index].PathLength >= OutMovesCap || node_pool[working_index].PathLength >= MT_OUT_HEIGHTS_CAP));
 	if (move_cap_exceeded && mt_ctx != NULL) {
@@ -2610,6 +2629,12 @@ PathStruct * AStarClass::Find_Path(Cell const & from, Cell const & to, FootClass
 
 	i = 0;
 	int tries = (max_loops == -1) ? 5 : 1;
+#ifdef RA2_MODERN_BUILD
+	AStarMTContext * const smooth_ctx = (MTContext != NULL && MTContext->SmoothNodeBudget > 0) ? MTContext : NULL;
+	if (smooth_ctx != NULL && smooth_ctx->SmoothMaxHierRetries > 0 && smooth_ctx->SmoothMaxHierRetries < tries) {
+		tries = smooth_ctx->SmoothMaxHierRetries;
+	}
+#endif
 
 	while (true) {
 
@@ -2617,10 +2642,28 @@ PathStruct * AStarClass::Find_Path(Cell const & from, Cell const & to, FootClass
 			DebugString("Warning.  A* without HS: (%d,%d) to (%d, %d)\n", hs_from.X, hs_from.Y, hs_to.X, hs_to.Y);
 		}
 
+#ifdef RA2_MODERN_BUILD
+		int regular_loops = max_loops;
+		if (smooth_ctx != NULL) {
+			int const remaining = smooth_ctx->SmoothNodeBudget - smooth_ctx->SmoothNodesExpanded;
+			if (remaining <= 0) {
+				smooth_ctx->SmoothNodeCapHit = true;
+				break;
+			}
+			regular_loops = remaining;
+		}
+		path = Find_Path_Regular(from, to, foot, moves, regular_loops, with_hs);
+#else
 		path = Find_Path_Regular(from, to, foot, moves, max_loops, with_hs);
+#endif
 		if (path != NULL) {
 			break;
 		}
+#ifdef RA2_MODERN_BUILD
+		if (smooth_ctx != NULL && smooth_ctx->SmoothNodeCapHit) {
+			break;
+		}
+#endif
 
 		if (!with_hs) {
 			break;
@@ -2644,6 +2687,12 @@ PathStruct * AStarClass::Find_Path(Cell const & from, Cell const & to, FootClass
 		with_hs = IsHSEnabled ? true : false;
 
 		if (i >= tries) {
+#ifdef RA2_MODERN_BUILD
+			if (smooth_ctx != NULL && tries < 5 && with_hs
+				&& Find_Path_Hierarchical(hs_from, hs_to, move_zone, foot)) {
+				smooth_ctx->SmoothNodeCapHit = true;
+			}
+#endif
 			break;
 		}
 

@@ -646,6 +646,14 @@ bool DriveLocomotionClass::Start_Of_Move(bool &stop_processing, bool retry, bool
 				stop_processing = true;
 				return false;
 			}
+#ifdef RA2_MODERN_BUILD
+			if (MTPathfinder::Consume_Deferred_Path()) {
+				Stop_Driver();
+				TrackNumber = -1;
+				IsTurretLockedDown = false;
+				return false;
+			}
+#endif
 			if (!LinkedTo->Is_In_Same_Zone(DestinationCoord)) {
 				LinkedTo->Assign_Destination(NULL, true);
 				return false;
@@ -852,6 +860,12 @@ bool DriveLocomotionClass::Start_Of_Move(bool &stop_processing, bool retry, bool
 						stop_processing = true;
 						return false;
 					}
+#ifdef RA2_MODERN_BUILD
+					if (MTPathfinder::Consume_Deferred_Path()) {
+						TrackNumber = -1;
+						return true;
+					}
+#endif
 					if (ok || LinkedTo->Is_In_Same_Zone(DestinationCoord)) {
 						LinkedTo->PathDelay =
 							CDTimerClass<FrameTimerClass>((int)(Rule->PathDelay * TICKS_PER_MINUTE));
@@ -952,6 +966,9 @@ bool DriveLocomotionClass::Start_Of_Move(bool &stop_processing, bool retry, bool
 						stop_processing = true;
 						return found;
 					}
+#ifdef RA2_MODERN_BUILD
+					if (!MTPathfinder::Consume_Deferred_Path())
+#endif
 					if (!LinkedTo->Is_In_Same_Zone(DestinationCoord)) {
 						LinkedTo->Assign_Destination(NULL, true);
 					}

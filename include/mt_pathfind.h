@@ -19,6 +19,7 @@ class AbstractClass;
 class CellClass;
 class FootClass;
 class HouseClass;
+class INIClass;
 struct ILocomotion;
 class LogicClass;
 struct MTLocalMovingChains;
@@ -160,6 +161,12 @@ struct AStarMTContext {
 	int ActiveWorkerIndex{-1};
 	std::atomic<int> * NonNativeWorker{nullptr};
 	std::size_t SpeculativeCellBudget{};
+	int SmoothNodeBudget{0};
+	int SmoothNodesExpanded{0};
+	int SmoothMaxHierRetries{0};
+	bool SmoothNodeCapHit{false};
+	// Worker searches reject any occupant whose concrete class could run external code.
+	bool StrictNativeOccupiers{false};
 
 	AStarMTContext(void);
 
@@ -183,6 +190,10 @@ enum class MTNativeFootKind : unsigned char {
 };
 
 MTNativeFootKind Classify_MT_Native_Foot(FootClass const * foot);
+bool MT_Has_Safe_Native_Occupiers(CellClass const & cell);
+bool MT_Is_Native_Building(ObjectClass const * object);
+bool MT_Is_Native_Terrain(ObjectClass const * object);
+bool MT_Is_Native_Foot_Object(ObjectClass const * object);
 MTCellSnapshot Capture_MT_Cell_Snapshot(CellClass const * cell, FootClass const * ignore_foot, bool wall_only_overlay_data = false);
 bool MT_Drive_Reaches_Start_Of_Move(FootClass * foot);
 void MT_Drive_Capture_Foot_State(FootClass const * foot, bool & out_moving, bool & out_will_jump);
@@ -224,6 +235,43 @@ public:
 		unsigned SharedChainHits{0};
 	};
 
+	enum class SmoothPrepResult : unsigned char {
+		Bypass = 0,
+		Ready = 1,
+		Deferred = 2,
+		CompletedTrue = 3,
+		CompletedFalse = 4,
+	};
+
+	static void Configure_From_INI(INIClass const & ini);
+	static void Set_Smooth_Scale_Mode(bool enabled);
+	static bool Is_Smooth_Scale_Mode(void);
+	static bool Is_Smooth_Scale_Active(void);
+	static void Set_Smooth_Path_Quota(int quota);
+	static int Smooth_Path_Quota(void);
+	static void Set_Smooth_Jam_Max_Nodes(int max_nodes);
+	static int Smooth_Jam_Max_Nodes(void);
+	static void Set_Smooth_Flow_Field_Enabled(bool enabled);
+	static bool Is_Smooth_Flow_Field_Enabled(void);
+	static void Set_Allow_Multiplayer_Smooth_Scale(bool allow);
+	static bool Allow_Multiplayer_Smooth_Scale(void);
+	static std::uint32_t Smooth_Config_Hash(void);
+
+	static SmoothPrepResult Prepare_Smooth_Basic_Path(
+		FootClass * foot,
+		Cell & cell,
+		int path_offset,
+		int avoidance,
+		FacingType saved_path0,
+		bool & skip_nearby_redirect);
+	static void Clear_Deferred_Path(void);
+	static bool Consume_Deferred_Path(void);
+	static void Assign_Smooth_Redirect_Destination(FootClass * foot, CellClass * target);
+	static void Try_Assign_Redirect_Destination(FootClass * foot, Cell & cell, Cell const & nearby);
+
+	static int Smooth_House_Rotation_Cursor(int house_id);
+	static int Smooth_House_Start_Cursor(void);
+
 	static void Notify_Map_Reset(void);
 	static void Notify_Subzone_Changed(int level, bool rebuilt = false);
 	static void Notify_Subzone_Block_Changed(Cell const & cell);
@@ -262,6 +310,12 @@ public:
 	static std::uint64_t Stat_Cache_Hit_Count(void);
 	static std::uint64_t Stat_Invalidated_Count(void);
 	static std::uint64_t Stat_Budget_Deferred_Count(void);
+	static std::uint64_t Stat_Smooth_Batch_Count(void);
+	static std::uint64_t Stat_Smooth_Deferred_Count(void);
+	static std::uint64_t Stat_Smooth_Jam_Capped_Count(void);
+	static std::uint64_t Stat_Smooth_Serial_Fallback_Count(void);
+	static std::uint64_t Stat_Smooth_Serial_Replay_Count(void);
+	static std::uint64_t Stat_Smooth_Negative_Deferred_Count(void);
 	static void Reset_Stats(void);
 };
 

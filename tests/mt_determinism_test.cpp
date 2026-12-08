@@ -26,7 +26,18 @@
 #include "house.h"
 #ifdef RA2_MODERN_BUILD
 #include "houstype.h"
+#include "hover.h"
+#include "ini.h"
+#include "mech.h"
+#include "mt_flowfield.h"
 #include "ra2_ext_host.h"
+#include "ramfile.h"
+#include "script.h"
+#include "team.h"
+#include "teamtype.h"
+#include "terrtype.h"
+#include "tunnel.h"
+#include "walk.h"
 #endif
 #include "iloco.h"
 #include "inline.h"
@@ -1719,6 +1730,7 @@ bool Test_Restore_Lifted_Leader_Wavefront(Cell origin)
 		u->Strength = type->MaxStrength;
 		u->IsActive = u->IsInPlayfield = u->IsDown = u->IsOccupyingCell = true;
 		u->Layer = LAYER_GROUND;
+		u->CurrentPath = PATH_NONE;
 		u->CurrentMission = MISSION_MOVE;
 		u->MissionQueue = MISSION_NONE;
 		u->CurrentTube = u->DeathCounter = u->FiringSyncDelay = u->Ammo = -1;
@@ -3499,6 +3511,3077 @@ bool Test_Multithreaded_Pathfinding_Determinism(void)
 	return true;
 }
 
+#ifdef RA2_MODERN_BUILD
+
+struct SmoothConfigResetScope {
+	decltype(Session.Type) SavedType;
+	decltype(Session.Play) SavedPlay;
+	decltype(Session.Record) SavedRecord;
+
+	SmoothConfigResetScope()
+		: SavedType(Session.Type), SavedPlay(Session.Play), SavedRecord(Session.Record)
+	{
+	}
+
+	static void Clear_Smooth_Env()
+	{
+		_putenv_s("RA2_SMOOTH_SCALE", "");
+		_putenv_s("RA2_SMOOTH_PATH_QUOTA", "");
+		_putenv_s("RA2_SMOOTH_JAM_MAX_NODES", "");
+		_putenv_s("RA2_SMOOTH_FLOW_FIELD", "");
+		_putenv_s("RA2_ALLOW_MP_SMOOTH_SCALE", "");
+		_putenv_s("RA2_STRICT_RETAIL", "");
+	}
+
+	~SmoothConfigResetScope()
+	{
+		Clear_Smooth_Env();
+		Session.Type = SavedType;
+		Session.Play = SavedPlay;
+		Session.Record = SavedRecord;
+		MTPathfinder::Set_Smooth_Path_Quota(256);
+		MTPathfinder::Set_Smooth_Jam_Max_Nodes(4096);
+		MTPathfinder::Set_Smooth_Flow_Field_Enabled(true);
+		MTPathfinder::Set_Allow_Multiplayer_Smooth_Scale(false);
+		MTPathfinder::Set_Smooth_Scale_Mode(false);
+		MTPathfinder::End_Tick();
+		MTPathfinder::Notify_Map_Replaced();
+		MTFlowField::Shutdown();
+	}
+};
+
+struct SmoothScaleArena {
+	std::vector<std::unique_ptr<unsigned char[]>> RawBlocks;
+	std::vector<FootClass *> FeetToClean;
+
+	template<class T>
+	T * Alloc()
+	{
+		auto & blk = RawBlocks.emplace_back(std::make_unique<unsigned char[]>(sizeof(T)));
+		std::memset(blk.get(), 0, sizeof(T));
+		if constexpr (std::is_constructible_v<T, NoInitClass>) {
+			return ::new (blk.get()) T(NoInitClass{});
+		} else {
+			return ::new (blk.get()) T{};
+		}
+	}
+
+	template<class LocoClass>
+	UnitClass * Make_Unit_With_Loco(UnitTypeClass * type, HouseClass * house, int id, Cell pos)
+	{
+		UnitClass * u = Alloc<UnitClass>();
+		u->Class = type;
+		u->House = house;
+		u->ID = id;
+		u->AbstractFlags = 7;
+		u->Strength = 400;
+		u->IsActive = true;
+		u->IsInLimbo = false;
+		u->IsDown = true;
+		u->IsInPlayfield = true;
+		u->IsOccupyingCell = true;
+		u->Layer = LAYER_GROUND;
+		u->CurrentPath = PATH_NONE;
+		u->CurrentMission = MISSION_MOVE;
+		u->MissionQueue = MISSION_NONE;
+		u->CurrentTube = -1;
+		u->DeathCounter = -1;
+		u->FiringSyncDelay = -1;
+		u->Ammo = -1;
+		u->ThreatAvoidanceCoefficient = 0.0;
+		u->SpeedBias = 1.0;
+		u->PrimaryFacing = FacingClass(type->ROT > 0 ? type->ROT : 8);
+		u->PrimaryFacing.Set(DirType(FACING_E));
+		std::fill(std::begin(u->Path), std::end(u->Path), FACING_NONE);
+		auto * loco = new LocoClass;
+		loco->Link_To_Object(u);
+		u->Locomotion = static_cast<ILocomotion *>(loco);
+		u->SetLinkCount(1);
+		u->Position = Coord(pos);
+		u->LastPathingCell = pos;
+		u->PathDelay = CDTimerClass<FrameTimerClass>(0);
+		u->TryTryAgain = FootClass::PATH_RETRY;
+		FeetToClean.push_back(u);
+		return u;
+	}
+
+	InfantryClass * Make_Infantry_Walker(InfantryTypeClass * type, HouseClass * house, int id, Cell pos)
+	{
+		InfantryClass * inf = Alloc<InfantryClass>();
+		inf->Class = type;
+		inf->House = house;
+		inf->ID = id;
+		inf->AbstractFlags = 7;
+		inf->Strength = 100;
+		inf->IsActive = true;
+		inf->IsInLimbo = false;
+		inf->IsDown = true;
+		inf->IsInPlayfield = true;
+		inf->IsOccupyingCell = true;
+		inf->Layer = LAYER_GROUND;
+		inf->CurrentPath = PATH_NONE;
+		inf->CurrentMission = MISSION_MOVE;
+		inf->MissionQueue = MISSION_NONE;
+		inf->CurrentTube = -1;
+		inf->Ammo = -1;
+		inf->Fear = FEAR_NONE;
+		inf->Doing = DO_NOTHING;
+		inf->ThreatAvoidanceCoefficient = 0.0;
+		inf->SpeedBias = 1.0;
+		inf->PrimaryFacing = FacingClass(8);
+		inf->PrimaryFacing.Set(DirType(FACING_E));
+		std::fill(std::begin(inf->Path), std::end(inf->Path), FACING_NONE);
+		auto * walk = new WalkLocomotionClass;
+		walk->Link_To_Object(inf);
+		inf->Locomotion = static_cast<ILocomotion *>(walk);
+		inf->SetLinkCount(1);
+		inf->Position = Coord(pos);
+		inf->LastPathingCell = pos;
+		inf->PathDelay = CDTimerClass<FrameTimerClass>(0);
+		inf->TryTryAgain = FootClass::PATH_RETRY;
+		FeetToClean.push_back(inf);
+		return inf;
+	}
+
+	~SmoothScaleArena()
+	{
+		for (FootClass * f : FeetToClean) {
+			Technos.Delete(f);
+			Feet.Delete(f);
+			if (f->RTTI == RTTI_UNIT) {
+				Units.Delete(static_cast<UnitClass *>(f));
+			} else if (f->RTTI == RTTI_INFANTRY) {
+				Infantry.Delete(static_cast<InfantryClass *>(f));
+			}
+			f->Locomotion = nullptr;
+			f->RadioLinks.Clear();
+		}
+	}
+};
+
+void Rebuild_Smooth_Test_Zones()
+{
+	for (int i = 0; i < Map.Array.Length(); ++i) {
+		CellClass * c = Map.Array[i];
+		if (c == nullptr) continue;
+		if (c->Land == LAND_ROCK) {
+			c->Passability = PASSABLE_BLOCKED;
+		} else if (c->Land == LAND_WATER && !c->IsUnderBridge) {
+			c->Passability = PASSABLE_WATER;
+		} else if (c->Land == LAND_WALL && c->Overlay != OVERLAY_NONE
+			&& c->Overlay < OverlayTypes.Count() && OverlayTypes[c->Overlay] != nullptr) {
+			c->Passability = OverlayTypes[c->Overlay]->IsCrushable ? PASSABLE_CRUSH : PASSABLE_BLOCKED;
+		} else {
+			c->Passability = PASSABLE_LAND;
+		}
+		int const zi = Map.Get_Cell_Zone_Index(c->CellID);
+		if (Map.CellZones != nullptr && zi >= 0 && zi < Map.CellZoneCount) {
+			Map.CellZones[zi].Passability = c->Passability;
+		}
+	}
+	Map.Zone_Reset();
+	for (int sz = SUBZONE_COUNT - 1; sz >= 0; --sz) {
+		Map.SubzoneTracking[sz].Clear();
+		Map.Reset_Subzone(sz);
+	}
+	Search.Reset();
+	MTPathfinder::Notify_Map_Reset();
+}
+
+void Perturb_Worker_Float_Controls(int workers, bool dirty)
+{
+	if (workers <= 1) return;
+	std::barrier sync(workers);
+	MTRuntime::Parallel_For(workers, 1, [&](int, int, int w) {
+		if (w > 0) {
+			std::fesetround(dirty ? FE_UPWARD : FE_TONEAREST);
+#ifdef _M_IX86
+			unsigned applied = 0;
+			__control87_2(dirty ? _RC_UP : _RC_NEAR, _MCW_RC, &applied, &applied);
+#else
+			_controlfp(dirty ? _RC_UP : _RC_NEAR, _MCW_RC);
+#endif
+		}
+		sync.arrive_and_wait();
+	});
+}
+
+bool Test_Smooth_Scale_Config_Env_And_Session_Gate(void)
+{
+	std::printf("[TEST 4] SmoothScaleMode INI/env configuration, clamping, hash, and session safety gate...\n");
+	SmoothConfigResetScope reset_guard;
+	SmoothConfigResetScope::Clear_Smooth_Env();
+
+	// Unconfigured default must remain strictly disabled so retail determinism stays untouched.
+	TEST_CHECK(!MTPathfinder::Is_Smooth_Scale_Mode()
+		&& !MTPathfinder::Is_Smooth_Scale_Active()
+		&& MTPathfinder::Smooth_Config_Hash() == 0u,
+		"Unconfigured SmoothScaleMode defaults to false with zero config hash");
+
+	Session.Type = GAME_NORMAL;
+	Session.Play = false;
+	Session.Record = false;
+
+	// Lazy environment bootstrap before Configure_From_INI or Set_Smooth_Scale_Mode is ever called.
+	{
+		_putenv_s("RA2_SMOOTH_SCALE", "1");
+		_putenv_s("RA2_SMOOTH_PATH_QUOTA", "48");
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		MTPathfinder::End_Tick();
+		TEST_CHECK(MTPathfinder::Is_Smooth_Scale_Mode()
+			&& MTPathfinder::Is_Smooth_Scale_Active()
+			&& MTPathfinder::Smooth_Path_Quota() == 48,
+			"Lazy env bootstrap activates SmoothScaleMode and quota on first Precompute_Tick_Paths");
+		SmoothConfigResetScope::Clear_Smooth_Env();
+	}
+
+	// Empty INI applies documented [MultiThreading] SmoothScaleMode defaults.
+	{
+		INIClass empty_ini;
+		MTPathfinder::Configure_From_INI(empty_ini);
+		TEST_CHECK(MTPathfinder::Is_Smooth_Scale_Mode()
+			&& MTPathfinder::Is_Smooth_Scale_Active()
+			&& MTPathfinder::Smooth_Path_Quota() == 256
+			&& MTPathfinder::Smooth_Jam_Max_Nodes() == 4096
+			&& MTPathfinder::Is_Smooth_Flow_Field_Enabled()
+			&& !MTPathfinder::Allow_Multiplayer_Smooth_Scale(),
+			"Configure_From_INI applies documented defaults when keys are omitted");
+	}
+
+	// Raw INI parsing and clamping bounds.
+	{
+		char ini_text[] =
+			"[MultiThreading]\n"
+			"SmoothScaleMode=yes\n"
+			"SmoothPathQuota=5\n"
+			"SmoothJamMaxNodes=999999\n"
+			"SmoothFlowField=no\n"
+			"AllowMultiplayerSmoothScale=yes\n";
+		RAMFileClass ram(ini_text, static_cast<int>(std::strlen(ini_text)));
+		INIClass parsed;
+		parsed.Load(ram);
+		MTPathfinder::Configure_From_INI(parsed);
+		TEST_CHECK(MTPathfinder::Smooth_Path_Quota() == 16
+			&& MTPathfinder::Smooth_Jam_Max_Nodes() == 65536
+			&& !MTPathfinder::Is_Smooth_Flow_Field_Enabled()
+			&& MTPathfinder::Allow_Multiplayer_Smooth_Scale(),
+			"Configure_From_INI clamps quota/jam bounds and reads boolean flags");
+
+		MTPathfinder::Set_Smooth_Path_Quota(0);
+		TEST_CHECK(MTPathfinder::Smooth_Path_Quota() == 0, "SmoothPathQuota=0 represents unlimited admission");
+		MTPathfinder::Set_Smooth_Path_Quota(-1);
+		TEST_CHECK(MTPathfinder::Smooth_Path_Quota() == 16, "Negative SmoothPathQuota=-1 clamps to 16 instead of unlimited");
+		MTPathfinder::Set_Smooth_Path_Quota(-250);
+		TEST_CHECK(MTPathfinder::Smooth_Path_Quota() == 16, "Negative SmoothPathQuota=-250 clamps to 16");
+		MTPathfinder::Set_Smooth_Path_Quota(99999);
+		TEST_CHECK(MTPathfinder::Smooth_Path_Quota() == 4096, "SmoothPathQuota clamps upper bound to 4096");
+		MTPathfinder::Set_Smooth_Jam_Max_Nodes(10);
+		TEST_CHECK(MTPathfinder::Smooth_Jam_Max_Nodes() == 256, "SmoothJamMaxNodes clamps lower bound to 256");
+
+		INIClass neg_ini;
+		neg_ini.Put_Int("MultiThreading", "SmoothPathQuota", -12);
+		MTPathfinder::Configure_From_INI(neg_ini);
+		TEST_CHECK(MTPathfinder::Smooth_Path_Quota() == 16, "INI SmoothPathQuota=-12 clamps to 16");
+	}
+
+	// Environment variable overrides, untrimmed rejection, and RA2_STRICT_RETAIL master override.
+	{
+		_putenv_s("RA2_SMOOTH_SCALE", "true");
+		_putenv_s("RA2_SMOOTH_PATH_QUOTA", "64");
+		_putenv_s("RA2_SMOOTH_JAM_MAX_NODES", "2048");
+		_putenv_s("RA2_SMOOTH_FLOW_FIELD", "0");
+		_putenv_s("RA2_ALLOW_MP_SMOOTH_SCALE", "on");
+		INIClass ini;
+		ini.Put_Bool("MultiThreading", "SmoothScaleMode", false);
+		ini.Put_Int("MultiThreading", "SmoothPathQuota", 512);
+		MTPathfinder::Configure_From_INI(ini);
+		TEST_CHECK(MTPathfinder::Is_Smooth_Scale_Mode()
+			&& MTPathfinder::Smooth_Path_Quota() == 64
+			&& MTPathfinder::Smooth_Jam_Max_Nodes() == 2048
+			&& !MTPathfinder::Is_Smooth_Flow_Field_Enabled()
+			&& MTPathfinder::Allow_Multiplayer_Smooth_Scale(),
+			"Environment variables override INI settings");
+
+		_putenv_s("RA2_SMOOTH_PATH_QUOTA", " 128 ");
+		_putenv_s("RA2_SMOOTH_SCALE", " yes ");
+		MTPathfinder::Configure_From_INI(ini);
+		TEST_CHECK(!MTPathfinder::Is_Smooth_Scale_Mode() && MTPathfinder::Smooth_Path_Quota() == 512,
+			"Whitespace-padded environment tokens are rejected cleanly");
+
+		SmoothConfigResetScope::Clear_Smooth_Env();
+		MTPathfinder::Set_Smooth_Scale_Mode(true);
+		TEST_CHECK(MTPathfinder::Is_Smooth_Scale_Mode() && MTPathfinder::Is_Smooth_Scale_Active(),
+			"Explicit Set_Smooth_Scale_Mode(true) activates smooth mode");
+		_putenv_s("RA2_STRICT_RETAIL", "1");
+		TEST_CHECK(!MTPathfinder::Is_Smooth_Scale_Mode()
+			&& !MTPathfinder::Is_Smooth_Scale_Active()
+			&& MTPathfinder::Smooth_Config_Hash() == 0u,
+			"RA2_STRICT_RETAIL=1 forces SmoothScaleMode inactive even after Set_Smooth_Scale_Mode(true)");
+		SmoothConfigResetScope::Clear_Smooth_Env();
+	}
+
+	// Session safety gate for VCR playback/recording and multiplayer modes.
+	{
+		MTPathfinder::Set_Smooth_Scale_Mode(true);
+		MTPathfinder::Set_Allow_Multiplayer_Smooth_Scale(false);
+		Session.Type = GAME_SKIRMISH;
+		Session.Play = false;
+		Session.Record = false;
+		TEST_CHECK(MTPathfinder::Is_Smooth_Scale_Active(), "Active in skirmish when VCR is off");
+
+		Session.Record = true;
+		TEST_CHECK(!MTPathfinder::Is_Smooth_Scale_Active(), "Auto-disabled during VCR recording");
+		Session.Record = false;
+		Session.Play = true;
+		TEST_CHECK(!MTPathfinder::Is_Smooth_Scale_Active(), "Auto-disabled during VCR playback");
+		Session.Play = false;
+
+		Session.Type = GAME_IPX;
+		TEST_CHECK(!MTPathfinder::Is_Smooth_Scale_Active(),
+			"Auto-disabled in multiplayer when AllowMultiplayerSmoothScale=false");
+		MTPathfinder::Set_Allow_Multiplayer_Smooth_Scale(true);
+		TEST_CHECK(MTPathfinder::Is_Smooth_Scale_Active(),
+			"Enabled in multiplayer only when AllowMultiplayerSmoothScale=true");
+		Session.Type = GAME_NORMAL;
+	}
+
+	// Config hash sensitivity across all smooth-scale parameters.
+	{
+		MTPathfinder::Set_Smooth_Scale_Mode(true);
+		MTPathfinder::Set_Smooth_Path_Quota(256);
+		MTPathfinder::Set_Smooth_Jam_Max_Nodes(4096);
+		MTPathfinder::Set_Smooth_Flow_Field_Enabled(true);
+		MTPathfinder::Set_Allow_Multiplayer_Smooth_Scale(false);
+		std::uint32_t const base_hash = MTPathfinder::Smooth_Config_Hash();
+		TEST_CHECK(base_hash != 0u, "Active SmoothScaleMode produces non-zero FNV-1a hash");
+
+		MTPathfinder::Set_Smooth_Path_Quota(128);
+		std::uint32_t const h_quota = MTPathfinder::Smooth_Config_Hash();
+		MTPathfinder::Set_Smooth_Path_Quota(256);
+
+		MTPathfinder::Set_Smooth_Jam_Max_Nodes(2048);
+		std::uint32_t const h_jam = MTPathfinder::Smooth_Config_Hash();
+		MTPathfinder::Set_Smooth_Jam_Max_Nodes(4096);
+
+		MTPathfinder::Set_Smooth_Flow_Field_Enabled(false);
+		std::uint32_t const h_flow = MTPathfinder::Smooth_Config_Hash();
+		MTPathfinder::Set_Smooth_Flow_Field_Enabled(true);
+
+		MTPathfinder::Set_Allow_Multiplayer_Smooth_Scale(true);
+		std::uint32_t const h_mp = MTPathfinder::Smooth_Config_Hash();
+		MTPathfinder::Set_Allow_Multiplayer_Smooth_Scale(false);
+
+		TEST_CHECK(h_quota != base_hash && h_jam != base_hash && h_flow != base_hash && h_mp != base_hash
+			&& MTPathfinder::Smooth_Config_Hash() == base_hash,
+			"Smooth_Config_Hash distinguishes every smooth parameter and restores deterministically");
+	}
+
+	std::printf("  PASS\n");
+	return true;
+}
+
+bool Test_Smooth_Quota_32_Fair_Round_Robin_All_Locomotors_And_Jam_Cap(void)
+{
+	std::printf("[TEST 5] SmoothPathQuota=32 fair 2-house round-robin across 5 locomotors & JamCapped backoff...\n");
+	SmoothConfigResetScope reset_guard;
+	SmoothConfigResetScope::Clear_Smooth_Env();
+
+	RulesClass local_rules(NoInitClass{});
+	std::memset(&local_rules, 0, sizeof(local_rules));
+	local_rules.CloseEnoughDistance = 256;
+	local_rules.PathDelay = 0.016;
+	local_rules.BlockagePathDelay = 0;
+	local_rules.HoverBob = 0.04;
+	local_rules.HoverHeight = 50;
+	local_rules.HoverDampen = 0.4;
+	local_rules.HoverBoost = 1.5;
+	local_rules.HoverAcceleration = 0.02;
+	local_rules.HoverBrake = 0.03;
+	local_rules.Gravity = 3;
+	Rule = &local_rules;
+
+	ScenarioClass local_scen(NoInitClass{});
+	std::memset(&local_scen, 0, sizeof(local_scen));
+	Scen = &local_scen;
+	Frame = 50;
+
+	Session.Type = GAME_NORMAL;
+	Session.Play = false;
+	Session.Record = false;
+
+	for (int l = 0; l < LAND_COUNT; ++l) {
+		for (int s = 0; s < SPEED_COUNT; ++s) {
+			Ground[l].Cost[s] = 1.0f;
+		}
+	}
+	for (int s = 0; s < SPEED_COUNT; ++s) {
+		Ground[LAND_ROCK].Cost[s] = 0.0f;
+		Ground[LAND_WATER].Cost[s] = (s == SPEED_FLOAT || s == SPEED_HOVER || s == SPEED_AMPHIBIOUS) ? 1.0f : 0.0f;
+	}
+
+	Map.MapClass::One_Time();
+	Map.Set_Map_Dimensions(Rect(0, 0, 96, 96), true, 0, false);
+	Map.LocalRect = Rect(2, 2, 92, 88);
+	Map.Fresh_Map();
+
+	std::vector<Cell> playable;
+	for (int y = 0; y < MAP_CELL_H; ++y) {
+		for (int x = 0; x < MAP_CELL_W; ++x) {
+			CellClass * c = Map.Array[x + y * MAP_CELL_W];
+			if (c != nullptr) {
+				c->IsPredictedPath = false;
+				c->Land = LAND_CLEAR;
+				c->Passability = PASSABLE_LAND;
+				if (Map.In_Local_Radar(c->CellID, true)) {
+					playable.push_back(c->CellID);
+				}
+			}
+		}
+	}
+
+	Cell origin = CELL_NONE;
+	for (Cell const & c : playable) {
+		if ((c.X & 7) == 0 && (c.Y & 7) == 0
+			&& Map.In_Local_Radar(c + Cell(44, 0), true)
+			&& Map.In_Local_Radar(c + Cell(0, 38), true)
+			&& Map.In_Local_Radar(c + Cell(44, 38), true)) {
+			origin = c;
+			break;
+		}
+	}
+	TEST_CHECK(origin != CELL_NONE, "Found 44x38 playable region for 5-locomotor quota & jam suite");
+
+	// Carve a dedicated naval channel at y = origin.Y + 32..36 for ShipLocomotionClass movers.
+	for (int dy = 32; dy <= 36; ++dy) {
+		for (int dx = 0; dx <= 42; ++dx) {
+			Map[origin + Cell(dx, dy)].Land = LAND_WATER;
+		}
+	}
+	Rebuild_Smooth_Test_Zones();
+
+	SmoothScaleArena arena;
+	Tactical * saved_tactical = TacticalMap;
+	HouseClass * saved_player = PlayerPtr;
+	TacticalMap = arena.Alloc<Tactical>();
+
+	HouseClass * house0 = arena.Alloc<HouseClass>();
+	house0->Class = arena.Alloc<HouseTypeClass>();
+	house0->HeapID = static_cast<HousesType>(0);
+
+	HouseClass * house1 = arena.Alloc<HouseClass>();
+	house1->Class = arena.Alloc<HouseTypeClass>();
+	house1->HeapID = static_cast<HousesType>(1);
+
+	HouseClass * enemy_house = arena.Alloc<HouseClass>();
+	enemy_house->Class = arena.Alloc<HouseTypeClass>();
+	enemy_house->HeapID = static_cast<HousesType>(2);
+	PlayerPtr = house0;
+
+	UnitTypeClass * drive_type = arena.Alloc<UnitTypeClass>();
+	drive_type->MaxStrength = 400;
+	drive_type->Speed = SPEED_TRACK;
+	drive_type->MZone = MZONE_NORMAL;
+	drive_type->MovementRestrictedTo = LAND_NONE;
+	drive_type->MaxSpeed = static_cast<MPHType>(24);
+	drive_type->ROT = 8;
+
+	UnitTypeClass * hover_type = arena.Alloc<UnitTypeClass>();
+	hover_type->MaxStrength = 300;
+	hover_type->Speed = SPEED_HOVER;
+	hover_type->MZone = MZONE_AMPHIBIOUS;
+	hover_type->MovementRestrictedTo = LAND_NONE;
+	hover_type->MaxSpeed = static_cast<MPHType>(28);
+	hover_type->ROT = 8;
+
+	UnitTypeClass * mech_type = arena.Alloc<UnitTypeClass>();
+	mech_type->MaxStrength = 450;
+	mech_type->Speed = SPEED_TRACK;
+	mech_type->MZone = MZONE_NORMAL;
+	mech_type->MovementRestrictedTo = LAND_NONE;
+	mech_type->MaxSpeed = static_cast<MPHType>(18);
+	mech_type->ROT = 8;
+
+	UnitTypeClass * ship_type = arena.Alloc<UnitTypeClass>();
+	ship_type->MaxStrength = 500;
+	ship_type->Speed = SPEED_FLOAT;
+	ship_type->MZone = MZONE_WATER;
+	ship_type->MovementRestrictedTo = LAND_WATER;
+	ship_type->Naval = true;
+	ship_type->MaxSpeed = static_cast<MPHType>(20);
+	ship_type->ROT = 8;
+
+	InfantryTypeClass * walk_type = arena.Alloc<InfantryTypeClass>();
+	walk_type->MaxStrength = 100;
+	walk_type->Speed = SPEED_FOOT;
+	walk_type->MZone = MZONE_INFANTRY;
+	walk_type->MaxSpeed = static_cast<MPHType>(12);
+	walk_type->ROT = 8;
+	walk_type->DoControls = arena.Alloc<SequenceStruct>();
+
+	UnitClass * distant_enemy = arena.Make_Unit_With_Loco<DriveLocomotionClass>(
+		drive_type, enemy_house, 9999, origin + Cell(42, 1));
+
+	struct QuotaMover {
+		FootClass * Foot{nullptr};
+		int HouseIdx{0};
+		Cell Start{0, 0};
+		Cell Goal{0, 0};
+		bool PriorityNew{false};
+		bool AdmittedEver{false};
+	};
+
+	std::vector<QuotaMover> movers;
+	movers.reserve(128);
+	Logic.Clear();
+
+	// Spawn 128 movers (64 per house) across Drive, Walk, Hover, Mech, and Ship locomotors.
+	for (int h = 0; h < 2; ++h) {
+		HouseClass * owner = (h == 0) ? house0 : house1;
+		for (int k = 0; k < 64; ++k) {
+			int const id = 2000 + h * 100 + k;
+			FootClass * f = nullptr;
+			Cell start, goal;
+			if (k >= 56) {
+				// 8 ShipLocomotionClass movers per house in the naval channel (dy = 33..34).
+				int const sk = k - 56;
+				start = origin + Cell(1 + sk * 2, 33 + h);
+				goal = start + Cell(12, 0);
+				f = arena.Make_Unit_With_Loco<ShipLocomotionClass>(ship_type, owner, id, start);
+				Map[start].OccupierPtr = f;
+				Map[start].Flag.Occupy.Vehicle = true;
+			} else {
+				int const row = h * 15 + (k / 4);
+				int const col = 1 + (k % 4) * 2;
+				start = origin + Cell(col, 1 + row);
+				goal = start + Cell(12, 0);
+				int const kind = k % 4;
+				if (kind == 0) {
+					f = arena.Make_Unit_With_Loco<DriveLocomotionClass>(drive_type, owner, id, start);
+					Map[start].OccupierPtr = f;
+					Map[start].Flag.Occupy.Vehicle = true;
+				} else if (kind == 1) {
+					f = arena.Make_Infantry_Walker(walk_type, owner, id, start);
+					f->Set_Occupy_Bit(Coord(start));
+				} else if (kind == 2) {
+					f = arena.Make_Unit_With_Loco<HoverLocomotionClass>(hover_type, owner, id, start);
+					Map[start].OccupierPtr = f;
+					Map[start].Flag.Occupy.Vehicle = true;
+				} else {
+					f = arena.Make_Unit_With_Loco<MechLocomotionClass>(mech_type, owner, id, start);
+					Map[start].OccupierPtr = f;
+					Map[start].Flag.Occupy.Vehicle = true;
+				}
+			}
+			bool const is_new = (k >= 60);
+			f->NavCom = &Map[goal];
+			if (k < 56 && (k % 4) == 2) {
+				f->Locomotion->Power_Off();
+				f->Locomotion->Move_To(Coord(goal));
+				f->Locomotion->Power_On();
+			} else {
+				f->Locomotion->Move_To(Coord(goal));
+			}
+			f->TarCom = distant_enemy;
+			f->TryTryAgain = 7;
+			f->IsNewNavCom = is_new;
+			f->PathDelay = CDTimerClass<FrameTimerClass>(0);
+			Logic.Add(f);
+			movers.push_back({f, h, start, goal, is_new, false});
+		}
+	}
+
+	MTRuntime::Configure(4, false, true);
+	MTPathfinder::Set_Smooth_Scale_Mode(true);
+	MTPathfinder::Set_Smooth_Path_Quota(32);
+	MTPathfinder::Set_Smooth_Jam_Max_Nodes(4096);
+	MTPathfinder::Set_Smooth_Flow_Field_Enabled(false);
+	MTPathfinder::Notify_Map_Replaced();
+	MTPathfinder::Reset_Stats();
+
+	// Tick 1: exactly 32 admitted (16 House 0 + 16 House 1, prioritizing all IsNewNavCom movers), 96 deferred.
+	MTPathfinder::Precompute_Tick_Paths(Logic);
+	TEST_CHECK(MTPathfinder::Stat_Smooth_Batch_Count() == 32, "Quota=32 admits exactly 32 movers on tick 1");
+
+	for (auto & m : movers) {
+		m.Foot->Locomotion->Process();
+	}
+	MTPathfinder::End_Tick();
+
+	int admitted_h0 = 0;
+	int admitted_h1 = 0;
+	int deferred_count = 0;
+	for (auto & m : movers) {
+		bool const has_path_or_step = (m.Foot->Path[0] != FACING_NONE)
+			|| (Coord(m.Foot->Locomotion->Head_To_Coord()).As_Cell() != m.Start)
+			|| (m.Foot->Get_Cell() != m.Start);
+		if (has_path_or_step) {
+			m.AdmittedEver = true;
+			if (m.HouseIdx == 0) ++admitted_h0;
+			else ++admitted_h1;
+		} else {
+			++deferred_count;
+			TEST_CHECK(!m.PriorityNew, "All Tier-0 IsNewNavCom movers were prioritized ahead of Tier-1 movers");
+			TEST_CHECK(m.Foot->NavCom == &Map[m.Goal]
+				&& m.Foot->TarCom == distant_enemy
+				&& m.Foot->TryTryAgain == 7
+				&& Coord(m.Foot->Locomotion->Destination()) != COORD_NONE
+				&& static_cast<int>(m.Foot->PathDelay) == 1,
+				"Deferred mover preserves NavCom, TarCom, TryTryAgain, DestinationCoord, and PathDelay=1");
+		}
+	}
+	TEST_CHECK(admitted_h0 == 16 && admitted_h1 == 16 && deferred_count == 96,
+		"Fair 2-house water-fill admits 16 House-0 and 16 House-1 movers and defers 96");
+	TEST_CHECK(MTPathfinder::Stat_Smooth_Deferred_Count() == 96
+		&& MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0,
+		"Zero intra-tick serial A* fallbacks occurred across 96 deferred requests");
+
+	// Ticks 2..4 (ceil(128 / 32) == 4 total ticks): all 128 movers across all 5 locomotors receive paths.
+	for (int tick = 2; tick <= 4; ++tick) {
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		for (auto & m : movers) {
+			m.Foot->Locomotion->Process();
+			bool const has_path_or_step = (m.Foot->Path[0] != FACING_NONE)
+				|| (Coord(m.Foot->Locomotion->Head_To_Coord()).As_Cell() != m.Start)
+				|| (m.Foot->Get_Cell() != m.Start);
+			if (has_path_or_step) {
+				m.AdmittedEver = true;
+			}
+		}
+		MTPathfinder::End_Tick();
+	}
+
+	int total_moved = 0;
+	for (auto const & m : movers) {
+		if (m.AdmittedEver) ++total_moved;
+	}
+	TEST_CHECK(total_moved == 128 && MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0,
+		"All 128 movers across Drive, Walk, Hover, Mech, and Ship start moving within ceil(128/32)=4 ticks");
+
+	// Clean up Part A movers from Map and Logic before Part B JamCapped verification.
+	Logic.Clear();
+	for (Cell const & c : playable) {
+		Map[c].OccupierPtr = nullptr;
+		Map[c].Flag.Composite = 0;
+		Map[c].Land = LAND_CLEAR;
+	}
+
+	// Part B: SmoothJamMaxNodes=4096 triggers JamCapped backoff without wiping unit orders.
+	// Enclose > 4096 reachable cells with a vehicle-plugged doorway so regular A* hits the node cap.
+	Cell box_origin = CELL_NONE;
+	for (Cell const & c : playable) {
+		if (c.X >= 4 && c.Y >= 4 && c.X + 76 < MAP_CELL_W && c.Y + 76 < MAP_CELL_H) {
+			bool all_exist = true;
+			for (int dy = 0; dy <= 75 && all_exist; ++dy) {
+				for (int dx = 0; dx <= 75; ++dx) {
+					if (!Map.In_Local_Radar(c + Cell(dx, dy), true)) {
+						all_exist = false;
+						break;
+					}
+				}
+			}
+			if (all_exist) {
+				box_origin = c;
+				break;
+			}
+		}
+	}
+	TEST_CHECK(box_origin != CELL_NONE, "Allocated 76x76 grid region (>4096 interior cells) for JamCapped test");
+
+	for (int i = 0; i <= 74; ++i) {
+		Map[box_origin + Cell(i, 0)].Land = LAND_ROCK;
+		Map[box_origin + Cell(i, 74)].Land = LAND_ROCK;
+		Map[box_origin + Cell(0, i)].Land = LAND_ROCK;
+		Map[box_origin + Cell(74, i)].Land = LAND_ROCK;
+	}
+	// Open a 1-cell doorway in the east wall so inside and outside share the same MZone ID, then plug it with a building.
+	Cell const doorway = box_origin + Cell(74, 37);
+	Map[doorway].Land = LAND_CLEAR;
+	Rebuild_Smooth_Test_Zones();
+
+	BuildingTypeClass * plug_btype = arena.Alloc<BuildingTypeClass>();
+	BuildingClass * plug_bldg = arena.Alloc<BuildingClass>();
+	plug_bldg->ID = 9876;
+	plug_bldg->AbstractFlags = 3;
+	plug_bldg->Class = plug_btype;
+	plug_bldg->House = house0;
+	plug_bldg->IsActive = true;
+	plug_bldg->IsDown = true;
+	plug_bldg->Position = Coord(doorway);
+	Map[doorway].OccupierPtr = plug_bldg;
+
+	Cell const jam_start = box_origin + Cell(2, 37);
+	Cell const jam_block = box_origin + Cell(3, 37);
+	Cell const jam_goal = box_origin + Cell(75, 37);
+	Map[jam_block].Land = LAND_ROCK;
+
+	UnitClass * jam_unit = arena.Make_Unit_With_Loco<DriveLocomotionClass>(drive_type, house0, 8801, jam_start);
+	jam_unit->IsInPlayfield = false;
+	jam_unit->NavCom = &Map[jam_goal];
+	jam_unit->Locomotion->Move_To(Coord(jam_goal));
+	jam_unit->TarCom = distant_enemy;
+	jam_unit->TryTryAgain = 7;
+	jam_unit->Path[0] = FACING_E; // Points into jam_block (MOVE_NO), triggering IsJamRepath -> SmoothJamMaxNodes=4096.
+	jam_unit->Path[1] = FACING_NONE;
+	jam_unit->PathDelay = CDTimerClass<FrameTimerClass>(0);
+	Map[jam_start].OccupierPtr = jam_unit;
+	Map[jam_start].Flag.Occupy.Vehicle = true;
+	Logic.Add(jam_unit);
+
+	TEST_CHECK(jam_unit->Is_In_Same_Zone(Coord(jam_goal)),
+		"Inside and outside of plugged 74x74 pocket share the same static MZone");
+
+	MTPathfinder::Set_Smooth_Path_Quota(256);
+	MTPathfinder::Set_Smooth_Jam_Max_Nodes(4096);
+	MTPathfinder::Reset_Stats();
+
+	MTPathfinder::Precompute_Tick_Paths(Logic);
+	TEST_CHECK(MTPathfinder::Stat_Smooth_Jam_Capped_Count() == 1,
+		"SmoothJamMaxNodes=4096 caps jammed search expanding > 4096 interior cells");
+
+	jam_unit->Locomotion->Process();
+	MTPathfinder::End_Tick();
+
+	int const expected_jam_delay = static_cast<int>(local_rules.PathDelay * TICKS_PER_MINUTE);
+	TEST_CHECK(static_cast<int>(jam_unit->PathDelay) == expected_jam_delay
+		&& expected_jam_delay >= 10
+		&& jam_unit->NavCom == &Map[jam_goal]
+		&& jam_unit->TarCom == distant_enemy
+		&& jam_unit->TryTryAgain == 7
+		&& Coord(jam_unit->Locomotion->Destination()) != COORD_NONE
+		&& MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0,
+		"JamCapped sets Rule->PathDelay backoff without wiping NavCom, TarCom, TryTryAgain, or DestinationCoord");
+
+	Map[doorway].OccupierPtr = nullptr;
+	Map[jam_start].OccupierPtr = nullptr;
+	Map[jam_start].Flag.Occupy.Vehicle = false;
+	Logic.Clear();
+	for (Cell const & c : playable) {
+		Map[c].Land = LAND_CLEAR;
+		Map[c].OccupierPtr = nullptr;
+		Map[c].Flag.Composite = 0;
+	}
+	Rebuild_Smooth_Test_Zones();
+
+	// Part C: Reentrant HoverLocomotionClass 1-cell destination redirect onto a building consumes entry once with 0 serial fallbacks.
+	{
+		int const saved_game_active = GameActive;
+		GameActive = 1;
+		Cell const hover_start = origin + Cell(10, 4);
+		Cell const bldg_goal = origin + Cell(12, 4);
+		BuildingTypeClass * dest_btype = arena.Alloc<BuildingTypeClass>();
+		BuildingClass * dest_bldg = arena.Alloc<BuildingClass>();
+		dest_bldg->ID = 9877;
+		dest_bldg->AbstractFlags = 3;
+		dest_bldg->Class = dest_btype;
+		dest_bldg->House = house0;
+		dest_bldg->IsActive = true;
+		dest_bldg->IsDown = true;
+		dest_bldg->Position = Coord(bldg_goal);
+		Map[bldg_goal].Land = LAND_ROCK;
+		Map[bldg_goal].OccupierPtr = dest_bldg;
+		Map[bldg_goal].Flag.Occupy.Building = true;
+
+		UnitClass * hover_redir = arena.Make_Unit_With_Loco<HoverLocomotionClass>(hover_type, house0, 8802, hover_start);
+		hover_redir->NavCom = &Map[bldg_goal];
+		hover_redir->Locomotion->Power_Off();
+		hover_redir->Locomotion->Move_To(Coord(bldg_goal));
+		hover_redir->Locomotion->Power_On();
+		hover_redir->PathDelay = CDTimerClass<FrameTimerClass>(0);
+		Map[hover_start].OccupierPtr = hover_redir;
+		Map[hover_start].Flag.Occupy.Vehicle = true;
+		Logic.Add(hover_redir);
+
+		MTPathfinder::Reset_Stats();
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		hover_redir->Locomotion->Process();
+		MTPathfinder::End_Tick();
+
+		TEST_CHECK(MTPathfinder::Stat_Cache_Hit_Count() == 1
+			&& MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0
+			&& Coord(hover_redir->Locomotion->Destination()).As_Cell() != bldg_goal
+			&& Coord(hover_redir->Locomotion->Head_To_Coord()).As_Cell() != hover_start,
+			"HoverLocomotionClass reentrant redirect consumes precomputed entry once with 0 serial fallbacks");
+
+		Map[bldg_goal].Land = LAND_CLEAR;
+		Map[bldg_goal].OccupierPtr = nullptr;
+		Map[bldg_goal].Flag.Occupy.Building = false;
+		Map[hover_start].OccupierPtr = nullptr;
+		Map[hover_start].Flag.Occupy.Vehicle = false;
+		Logic.Clear();
+		GameActive = saved_game_active;
+	}
+
+	TacticalMap = saved_tactical;
+	PlayerPtr = saved_player;
+	Scen = nullptr;
+	Rule = nullptr;
+	std::printf("  PASS\n");
+	return true;
+}
+
+bool Test_Smooth_Scale_400_Unit_MultiTick_Worker_Determinism(void)
+{
+	std::printf("[TEST 6] SmoothScaleMode 400-unit 2-house congestion & cluster determinism (1 vs 4 vs 8 workers)...\n");
+	SmoothConfigResetScope reset_guard;
+	SmoothConfigResetScope::Clear_Smooth_Env();
+
+	struct UnitTickDigest {
+		Coord Pos{0, 0, 0};
+		Coord HeadTo{0, 0, 0};
+		Coord Dest{0, 0, 0};
+		int FacingRaw{0};
+		int Delay{0};
+		int Retries{0};
+		std::array<FacingType, CONQUER_PATH_MAX> PathMoves{};
+
+		bool operator==(UnitTickDigest const & o) const
+		{
+			return Pos == o.Pos && HeadTo == o.HeadTo && Dest == o.Dest && FacingRaw == o.FacingRaw
+				&& Delay == o.Delay && Retries == o.Retries && PathMoves == o.PathMoves;
+		}
+	};
+
+	struct Sim400Result {
+		std::vector<UnitTickDigest> FinalUnits;
+		int CursorH0{0};
+		int CursorH1{0};
+		int StartCursor{0};
+		std::uint64_t SmoothBatch{0};
+		std::uint64_t SmoothDeferred{0};
+		std::uint64_t SmoothJam{0};
+		std::uint64_t SmoothSerialFallback{0};
+		std::uint64_t SmoothHits{0};
+		std::uint64_t FlowClusters{0};
+		std::uint64_t FlowSolved{0};
+		std::uint64_t FlowNodes{0};
+		Random2Class FinalRNG{0};
+	};
+
+	auto run_400_scenario = [&](int workers, Sim400Result & out) -> bool {
+		RulesClass local_rules(NoInitClass{});
+		std::memset(&local_rules, 0, sizeof(local_rules));
+		local_rules.CloseEnoughDistance = 256;
+		local_rules.PathDelay = 0.016;
+		local_rules.BlockagePathDelay = 0;
+		local_rules.HoverBob = 0.04;
+		local_rules.HoverHeight = 50;
+		local_rules.HoverDampen = 0.4;
+		local_rules.Gravity = 3;
+		Rule = &local_rules;
+
+		ScenarioClass local_scen(NoInitClass{});
+		std::memset(&local_scen, 0, sizeof(local_scen));
+		local_scen.RandomNumber = Random2Class(77777);
+		Scen = &local_scen;
+		Frame = 100;
+
+		Session.Type = GAME_NORMAL;
+		Session.Play = false;
+		Session.Record = false;
+
+		for (int l = 0; l < LAND_COUNT; ++l) {
+			for (int s = 0; s < SPEED_COUNT; ++s) {
+				Ground[l].Cost[s] = 1.0f;
+			}
+		}
+		for (int s = 0; s < SPEED_COUNT; ++s) {
+			Ground[LAND_ROCK].Cost[s] = 0.0f;
+			Ground[LAND_WATER].Cost[s] = 0.0f;
+		}
+
+		Map.MapClass::One_Time();
+		Map.Set_Map_Dimensions(Rect(0, 0, 108, 108), true, 0, false);
+		Map.LocalRect = Rect(2, 2, 104, 100);
+		Map.Fresh_Map();
+
+		std::vector<Cell> playable;
+		for (int y = 0; y < MAP_CELL_H; ++y) {
+			for (int x = 0; x < MAP_CELL_W; ++x) {
+				CellClass * c = Map.Array[x + y * MAP_CELL_W];
+				if (c != nullptr) {
+					c->IsPredictedPath = false;
+					c->Land = LAND_CLEAR;
+					c->Passability = PASSABLE_LAND;
+					if (Map.In_Local_Radar(c->CellID, true)) {
+						playable.push_back(c->CellID);
+					}
+				}
+			}
+		}
+
+		Cell origin = CELL_NONE;
+		for (Cell const & c : playable) {
+			if ((c.X & 7) == 0 && (c.Y & 7) == 0
+				&& Map.In_Local_Radar(c + Cell(52, 0), true)
+				&& Map.In_Local_Radar(c + Cell(0, 48), true)
+				&& Map.In_Local_Radar(c + Cell(52, 48), true)) {
+				origin = c;
+				break;
+			}
+		}
+		TEST_CHECK(origin != CELL_NONE, "Found 52x48 playable arena for 400-unit scenario");
+
+		// Stamp deterministic rock baffles with multi-cell choke corridors across the 52x48 battlefield.
+		for (int dy = 2; dy <= 45; ++dy) {
+			if ((dy % 9) < 5) {
+				Map[origin + Cell(18, dy)].Land = LAND_ROCK;
+			}
+			if (((dy + 4) % 9) < 5) {
+				Map[origin + Cell(32, dy)].Land = LAND_ROCK;
+			}
+		}
+		Rebuild_Smooth_Test_Zones();
+
+		SmoothScaleArena arena;
+		Tactical * saved_tactical = TacticalMap;
+		HouseClass * saved_player = PlayerPtr;
+		TacticalMap = arena.Alloc<Tactical>();
+
+		HouseClass * h0 = arena.Alloc<HouseClass>();
+		h0->Class = arena.Alloc<HouseTypeClass>();
+		h0->HeapID = static_cast<HousesType>(0);
+
+		HouseClass * h1 = arena.Alloc<HouseClass>();
+		h1->Class = arena.Alloc<HouseTypeClass>();
+		h1->HeapID = static_cast<HousesType>(1);
+		PlayerPtr = h0;
+
+		UnitTypeClass * tank_type = arena.Alloc<UnitTypeClass>();
+		tank_type->MaxStrength = 400;
+		tank_type->Speed = SPEED_TRACK;
+		tank_type->MZone = MZONE_NORMAL;
+		tank_type->MovementRestrictedTo = LAND_NONE;
+		tank_type->MaxSpeed = static_cast<MPHType>(24);
+		tank_type->ROT = 8;
+
+		InfantryTypeClass * inf_type = arena.Alloc<InfantryTypeClass>();
+		inf_type->MaxStrength = 100;
+		inf_type->Speed = SPEED_FOOT;
+		inf_type->MZone = MZONE_INFANTRY;
+		inf_type->MaxSpeed = static_cast<MPHType>(12);
+		inf_type->ROT = 8;
+		inf_type->DoControls = arena.Alloc<SequenceStruct>();
+
+		Logic.Clear();
+		std::vector<FootClass *> movers;
+		movers.reserve(400);
+
+		// Spawn 400 movers (200 House 0 on west side heading east, 200 House 1 on east side heading west):
+		// 300 UnitClass (DriveLocomotionClass) + 100 InfantryClass (WalkLocomotionClass).
+		for (int i = 0; i < 400; ++i) {
+			int const house_idx = i & 1;
+			HouseClass * owner = (house_idx == 0) ? h0 : h1;
+			int const local = i >> 1; // 0..199 per house
+			int const col_offset = local / 40; // 0..4
+			int const row_offset = local % 40; // 0..39
+			Cell const start = (house_idx == 0)
+				? (origin + Cell(2 + col_offset * 2, 4 + row_offset))
+				: (origin + Cell(48 - col_offset * 2, 4 + row_offset));
+
+			Cell goal;
+			if (local < 120) {
+				// Clustered rally targets: 6 clusters of >= 20 units (activating MTFlowField in parallel).
+				int const cluster_slot = local / 30; // 0..3
+				Cell const sector_base = (house_idx == 0)
+					? (origin + Cell(40, 8 + cluster_slot * 8))
+					: (origin + Cell(8, 8 + cluster_slot * 8));
+				goal = sector_base + Cell(1 + (local % 6), 1 + ((local / 6) % 5));
+			} else {
+				// Scattered individual targets (< 8 per sector, activating MTPathQueue parallel A*).
+				int const s_idx = local - 120; // 0..79
+				goal = (house_idx == 0)
+					? (origin + Cell(22 + (s_idx % 8) * 3, 2 + ((s_idx * 5) % 42)))
+					: (origin + Cell(12 + (s_idx % 8) * 3, 3 + ((s_idx * 5) % 42)));
+				if (Map[goal].Land == LAND_ROCK) {
+					goal = goal + Cell(1, 0);
+				}
+			}
+
+			bool const is_inf = (i % 4) == 3;
+			FootClass * f = nullptr;
+			if (is_inf) {
+				f = arena.Make_Infantry_Walker(inf_type, owner, 10000 + i, start);
+				f->Set_Occupy_Bit(Coord(start));
+			} else {
+				f = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, owner, 10000 + i, start);
+				Map[start].OccupierPtr = f;
+				Map[start].Flag.Occupy.Vehicle = true;
+			}
+			f->NavCom = &Map[goal];
+			f->Locomotion->Move_To(Coord(goal));
+			f->IsNewNavCom = (local % 25) == 0;
+			f->PathDelay = CDTimerClass<FrameTimerClass>(0);
+			Logic.Add(f);
+			movers.push_back(f);
+		}
+
+		MTRuntime::Configure(workers, false, true);
+		Perturb_Worker_Float_Controls(workers, true);
+
+		MTPathfinder::Set_Smooth_Scale_Mode(true);
+		MTPathfinder::Set_Smooth_Path_Quota(128);
+		MTPathfinder::Set_Smooth_Jam_Max_Nodes(4096);
+		MTPathfinder::Set_Smooth_Flow_Field_Enabled(true);
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+		MTFlowField::Reset_Stats();
+
+		for (int tick = 0; tick < 10; ++tick) {
+			++Frame;
+			MTPathfinder::Precompute_Tick_Paths(Logic);
+			for (FootClass * f : movers) {
+				f->Locomotion->Process();
+			}
+			MTPathfinder::End_Tick();
+		}
+
+		Perturb_Worker_Float_Controls(workers, false);
+
+		out.FinalUnits.resize(movers.size());
+		for (std::size_t i = 0; i < movers.size(); ++i) {
+			FootClass * f = movers[i];
+			UnitTickDigest d{};
+			d.Pos = f->PositionCoord;
+			d.HeadTo = Coord(f->Locomotion->Head_To_Coord());
+			d.Dest = Coord(f->Locomotion->Destination());
+			d.FacingRaw = f->PrimaryFacing.Current().Facing;
+			d.Delay = static_cast<int>(f->PathDelay);
+			d.Retries = f->TryTryAgain;
+			std::copy(std::begin(f->Path), std::end(f->Path), d.PathMoves.begin());
+			out.FinalUnits[i] = d;
+		}
+		out.CursorH0 = MTPathfinder::Smooth_House_Rotation_Cursor(0);
+		out.CursorH1 = MTPathfinder::Smooth_House_Rotation_Cursor(1);
+		out.StartCursor = MTPathfinder::Smooth_House_Start_Cursor();
+		out.SmoothBatch = MTPathfinder::Stat_Smooth_Batch_Count();
+		out.SmoothDeferred = MTPathfinder::Stat_Smooth_Deferred_Count();
+		out.SmoothJam = MTPathfinder::Stat_Smooth_Jam_Capped_Count();
+		out.SmoothSerialFallback = MTPathfinder::Stat_Smooth_Serial_Fallback_Count();
+		out.SmoothHits = MTPathfinder::Stat_Cache_Hit_Count();
+		out.FlowClusters = MTFlowField::Stat_Clusters_Built();
+		out.FlowSolved = MTFlowField::Stat_Requests_Solved();
+		out.FlowNodes = MTFlowField::Stat_Nodes_Settled();
+		out.FinalRNG = Scen->RandomNumber;
+
+		Logic.Clear();
+		for (Cell const & c : playable) {
+			Map[c].OccupierPtr = nullptr;
+			Map[c].Flag.Composite = 0;
+		}
+		TacticalMap = saved_tactical;
+		PlayerPtr = saved_player;
+		Scen = nullptr;
+		Rule = nullptr;
+		return true;
+	};
+
+	Sim400Result r1, r4, r8;
+	TEST_CHECK(run_400_scenario(1, r1), "1-worker 400-unit SmoothScaleMode simulation completed");
+	TEST_CHECK(run_400_scenario(4, r4), "4-worker 400-unit SmoothScaleMode simulation completed");
+	TEST_CHECK(run_400_scenario(8, r8), "8-worker 400-unit SmoothScaleMode simulation completed");
+
+	TEST_CHECK(r1.SmoothSerialFallback == 0 && r4.SmoothSerialFallback == 0 && r8.SmoothSerialFallback == 0,
+		"400-unit 10-tick congestion scenario executed with 0 serial A* fallbacks");
+	TEST_CHECK(r1.SmoothBatch >= 400 && r1.SmoothDeferred > 0 && r1.FlowClusters > 0 && r1.FlowSolved >= 100,
+		"Both MTPathQueue parallel A* and MTFlowField clusters actively solved paths under quota deferral");
+
+	TEST_CHECK(r1.FinalUnits == r4.FinalUnits && r1.FinalUnits == r8.FinalUnits,
+		"All 400 unit coordinates, paths, facings, delays, and retry counters are bit-identical across 1/4/8 workers");
+	TEST_CHECK(r1.CursorH0 == r4.CursorH0 && r1.CursorH0 == r8.CursorH0
+		&& r1.CursorH1 == r4.CursorH1 && r1.CursorH1 == r8.CursorH1
+		&& r1.StartCursor == r4.StartCursor && r1.StartCursor == r8.StartCursor,
+		"Per-house rotation cursors and house start cursor are bit-identical across 1/4/8 workers");
+	TEST_CHECK(r1.SmoothBatch == r4.SmoothBatch && r1.SmoothBatch == r8.SmoothBatch
+		&& r1.SmoothDeferred == r4.SmoothDeferred && r1.SmoothDeferred == r8.SmoothDeferred
+		&& r1.SmoothJam == r4.SmoothJam && r1.SmoothJam == r8.SmoothJam
+		&& r1.SmoothHits == r4.SmoothHits && r1.SmoothHits == r8.SmoothHits
+		&& r1.FlowClusters == r4.FlowClusters && r1.FlowClusters == r8.FlowClusters
+		&& r1.FlowSolved == r4.FlowSolved && r1.FlowSolved == r8.FlowSolved
+		&& r1.FlowNodes == r4.FlowNodes && r1.FlowNodes == r8.FlowNodes,
+		"MTPathQueue and MTFlowField batch/cluster/node counters are bit-identical across 1/4/8 workers");
+	TEST_CHECK(PathRNG::Same(r1.FinalRNG, r4.FinalRNG) && PathRNG::Same(r1.FinalRNG, r8.FinalRNG),
+		"Scenario RNG state is bit-identical across 1, 4, and 8 workers");
+
+	std::printf("  PASS (batch=%llu deferred=%llu flow_clusters=%llu flow_solved=%llu serial_fallbacks=0)\n",
+		static_cast<unsigned long long>(r1.SmoothBatch),
+		static_cast<unsigned long long>(r1.SmoothDeferred),
+		static_cast<unsigned long long>(r1.FlowClusters),
+		static_cast<unsigned long long>(r1.FlowSolved));
+	return true;
+}
+
+bool Test_Smooth_FlowField_EndToEnd_Parity_And_Fallback(void)
+{
+	std::printf("[TEST 7] End-to-end MTFlowField passability parity, bridge/wall fallback to A*, and zero oscillation...\n");
+	SmoothConfigResetScope reset_guard;
+	SmoothConfigResetScope::Clear_Smooth_Env();
+
+	RulesClass local_rules(NoInitClass{});
+	std::memset(&local_rules, 0, sizeof(local_rules));
+	local_rules.CloseEnoughDistance = 256;
+	local_rules.PathDelay = 0.016;
+	local_rules.BlockagePathDelay = 0;
+	Rule = &local_rules;
+
+	ScenarioClass local_scen(NoInitClass{});
+	std::memset(&local_scen, 0, sizeof(local_scen));
+	Scen = &local_scen;
+	Frame = 200;
+
+	Session.Type = GAME_NORMAL;
+	Session.Play = false;
+	Session.Record = false;
+
+	for (int l = 0; l < LAND_COUNT; ++l) {
+		for (int s = 0; s < SPEED_COUNT; ++s) {
+			Ground[l].Cost[s] = 1.0f;
+		}
+	}
+	for (int s = 0; s < SPEED_COUNT; ++s) {
+		Ground[LAND_ROCK].Cost[s] = 0.0f;
+		Ground[LAND_WALL].Cost[s] = 1.0f;
+		Ground[LAND_WATER].Cost[s] = 0.0f;
+	}
+
+	Map.MapClass::One_Time();
+	Map.Set_Map_Dimensions(Rect(0, 0, 96, 96), true, 0, false);
+	Map.LocalRect = Rect(2, 2, 92, 88);
+	Map.Fresh_Map();
+
+	std::vector<Cell> playable;
+	for (int y = 0; y < MAP_CELL_H; ++y) {
+		for (int x = 0; x < MAP_CELL_W; ++x) {
+			CellClass * c = Map.Array[x + y * MAP_CELL_W];
+			if (c != nullptr) {
+				c->IsPredictedPath = false;
+				c->Land = LAND_CLEAR;
+				c->Passability = PASSABLE_LAND;
+				if (Map.In_Local_Radar(c->CellID, true)) {
+					playable.push_back(c->CellID);
+				}
+			}
+		}
+	}
+
+	Cell origin = CELL_NONE;
+	for (Cell const & c : playable) {
+		if ((c.X & 7) == 0 && (c.Y & 7) == 0
+			&& Map.In_Local_Radar(c + Cell(36, 0), true)
+			&& Map.In_Local_Radar(c + Cell(0, 28), true)
+			&& Map.In_Local_Radar(c + Cell(36, 28), true)) {
+			origin = c;
+			break;
+		}
+	}
+	TEST_CHECK(origin != CELL_NONE, "Found 36x28 playable region for end-to-end flow-field parity");
+
+	SmoothScaleArena arena;
+	Tactical * saved_tactical = TacticalMap;
+	HouseClass * saved_player = PlayerPtr;
+	TacticalMap = arena.Alloc<Tactical>();
+
+	HouseClass * house0 = arena.Alloc<HouseClass>();
+	house0->Class = arena.Alloc<HouseTypeClass>();
+	house0->HeapID = static_cast<HousesType>(0);
+	PlayerPtr = house0;
+
+	UnitTypeClass * crusher_type = arena.Alloc<UnitTypeClass>();
+	crusher_type->MaxStrength = 450;
+	crusher_type->Speed = SPEED_TRACK;
+	crusher_type->MZone = MZONE_CRUSHER;
+	crusher_type->IsCrusher = true;
+	crusher_type->MovementRestrictedTo = LAND_NONE;
+	crusher_type->MaxSpeed = static_cast<MPHType>(24);
+	crusher_type->ROT = 8;
+
+	int const saved_overlays = OverlayTypes.Count();
+	OverlayTypeClass * hard_wall = arena.Alloc<OverlayTypeClass>();
+	hard_wall->IsWall = true;
+	hard_wall->IsCrushable = false;
+	hard_wall->DamageLevels = 2;
+	OverlayTypes.Add(hard_wall);
+	OverlayType const hard_wall_id = static_cast<OverlayType>(OverlayTypes.Count() - 1);
+
+	// 1. End-to-end MTPathQueue + MTFlowField bridge fallback vs pure ground solve in one tick:
+	// Water channel x = 12 (y = 0..24) with traversable high bridge at (12, 10) and distant detour at y > 24.
+	for (int y = 0; y <= 24; ++y) {
+		Map[origin + Cell(12, y)].Land = LAND_WATER;
+	}
+	{
+		CellClass & br = Map[origin + Cell(12, 10)];
+		br.IsUnderBridge = true;
+		br.IsBridgeTraversable = true;
+		br.Height = static_cast<char>(br.Height - BRIDGE_CELL_HEIGHT);
+	}
+	// Raised plateau on east side x = 20..22, y = 4..16 with ramp only at y = 10 and uncrushable wall at (24, 10).
+	for (int y = 4; y <= 16; ++y) {
+		for (int x = 20; x <= 22; ++x) {
+			Map[origin + Cell(x, y)].Height = 1;
+			Map[origin + Cell(x, y)].Ramp = 0;
+		}
+	}
+	Map[origin + Cell(19, 10)].Ramp = 1;
+	Map[origin + Cell(20, 10)].Ramp = 1;
+	Map[origin + Cell(22, 10)].Ramp = 1;
+	Map[origin + Cell(23, 10)].Ramp = 1;
+	Map[origin + Cell(24, 10)].Overlay = hard_wall_id;
+	Map[origin + Cell(24, 10)].Land = LAND_WALL;
+	Rebuild_Smooth_Test_Zones();
+
+	Cell const rally_goal = origin + Cell(17, 10);
+	Logic.Clear();
+	std::vector<UnitClass *> west_squad;
+	std::vector<UnitClass *> east_squad;
+
+	// 8 west-bank units must cross the high bridge (FLOW_FLAG_USES_SPECIAL -> clean fallback to MTPathQueue A*!).
+	// 8 east-bank units climb/descend the plateau ramp around the uncrushable wall (pure ground MTFlowField!).
+	for (int i = 0; i < 8; ++i) {
+		Cell const w_src = origin + Cell(3 + (i % 2) * 2, 7 + (i / 2) * 2);
+		UnitClass * wu = arena.Make_Unit_With_Loco<DriveLocomotionClass>(crusher_type, house0, 9100 + i, w_src);
+		wu->NavCom = &Map[rally_goal];
+		wu->Locomotion->Move_To(Coord(rally_goal));
+		Map[w_src].OccupierPtr = wu;
+		Map[w_src].Flag.Occupy.Vehicle = true;
+		Logic.Add(wu);
+		west_squad.push_back(wu);
+
+		Cell const e_src = origin + Cell(26 + (i % 2) * 2, 7 + (i / 2) * 2);
+		UnitClass * eu = arena.Make_Unit_With_Loco<DriveLocomotionClass>(crusher_type, house0, 9200 + i, e_src);
+		eu->NavCom = &Map[rally_goal];
+		eu->Locomotion->Move_To(Coord(rally_goal));
+		Map[e_src].OccupierPtr = eu;
+		Map[e_src].Flag.Occupy.Vehicle = true;
+		Logic.Add(eu);
+		east_squad.push_back(eu);
+	}
+
+	MTRuntime::Configure(4, false, true);
+	MTPathfinder::Set_Smooth_Scale_Mode(true);
+	MTPathfinder::Set_Smooth_Path_Quota(256);
+	MTPathfinder::Set_Smooth_Flow_Field_Enabled(true);
+	MTPathfinder::Reset_Stats();
+	MTFlowField::Reset_Stats();
+
+	MTPathfinder::Precompute_Tick_Paths(Logic);
+	TEST_CHECK(MTFlowField::Stat_Clusters_Built() == 1
+		&& MTFlowField::Stat_Fallback_Special() == 8
+		&& MTFlowField::Stat_Requests_Solved() == 8,
+		"Bridge-crossing half falls back via FLOW_FLAG_USES_SPECIAL while ramp-climbing half solves via MTFlowField");
+
+	for (UnitClass * u : west_squad) {
+		TEST_CHECK(u->Basic_Path(rally_goal) && u->Path[0] != FACING_NONE,
+			"Bridge-fallback units still receive precomputed A* paths from MTPathQueue Step 3");
+	}
+	for (UnitClass * u : east_squad) {
+		TEST_CHECK(u->Basic_Path(rally_goal) && u->Path[0] != FACING_NONE,
+			"Ramp-climbing units consume precomputed MTFlowField paths satisfying Can_Enter_Cell");
+		Cell cur = u->Get_Cell();
+		for (int s = 0; s < CONQUER_PATH_MAX && u->Path[s] != FACING_NONE; ++s) {
+			FacingType const dir = u->Path[s];
+			Cell const nxt = Adjacent_Cell(cur, dir);
+			MoveType const mv = u->Can_Enter_Cell(&Map[nxt], dir, Map[cur].Height, nullptr, false);
+			TEST_CHECK(mv == MOVE_OK || mv == MOVE_MOVING_BLOCK || mv == MOVE_TEMP,
+				"Every consumed MTFlowField step satisfies Can_Enter_Cell across ramps, cliffs, and walls");
+			cur = nxt;
+		}
+	}
+	MTPathfinder::End_Tick();
+	TEST_CHECK(MTPathfinder::Stat_Cache_Hit_Count() == 16
+		&& MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0,
+		"All 16 requests (8 MTFlowField + 8 bridge-fallback MTPathQueue A*) hit frame-start batch with 0 serial fallbacks");
+
+	while (OverlayTypes.Count() > saved_overlays) {
+		OverlayTypes.Delete_Index(OverlayTypes.Count() - 1);
+	}
+	Logic.Clear();
+	for (Cell const & c : playable) {
+		Map[c].OccupierPtr = nullptr;
+		Map[c].Flag.Composite = 0;
+	}
+	TacticalMap = saved_tactical;
+	PlayerPtr = saved_player;
+	Scen = nullptr;
+	Rule = nullptr;
+	std::printf("  PASS\n");
+	return true;
+}
+
+struct SmoothCallbackRecorder {
+	std::thread::id SimThread{};
+	std::atomic<int> WorkerThreadCalls{0};
+	std::mutex OrderMutex;
+	std::vector<int> CallOrder;
+
+	void Record(int tag)
+	{
+		if (std::this_thread::get_id() != SimThread || MTRuntime::In_Parallel_Region()) {
+			WorkerThreadCalls.fetch_add(1, std::memory_order_relaxed);
+		}
+		std::lock_guard<std::mutex> lock(OrderMutex);
+		if (CallOrder.empty() || CallOrder.back() != tag) {
+			CallOrder.push_back(tag);
+		}
+	}
+};
+
+class CallbackProbeUnit final : public UnitClass
+{
+public:
+	SmoothCallbackRecorder * Recorder{nullptr};
+	int ProbeTag{0};
+
+	explicit CallbackProbeUnit(NoInitClass const & x) : UnitClass(x) {}
+
+	Coord Center_Coord(void) const override
+	{
+		if (Recorder != nullptr) {
+			Recorder->Record(ProbeTag);
+		}
+		return UnitClass::Center_Coord();
+	}
+
+	RTTIType Fetch_RTTI(void) const override
+	{
+		if (Recorder != nullptr) {
+			Recorder->Record(ProbeTag);
+		}
+		return UnitClass::Fetch_RTTI();
+	}
+};
+
+class CallbackProbeBuilding final : public BuildingClass
+{
+public:
+	SmoothCallbackRecorder * Recorder{nullptr};
+	int ProbeTag{0};
+
+	explicit CallbackProbeBuilding(NoInitClass const & x) : BuildingClass(x) {}
+
+	RTTIType Fetch_RTTI(void) const override
+	{
+		if (Recorder != nullptr) {
+			Recorder->Record(ProbeTag);
+		}
+		return BuildingClass::Fetch_RTTI();
+	}
+};
+
+bool Test_Smooth_Scale_Review_Regressions(void)
+{
+	std::printf("[TEST 8] SmoothScaleMode map-edge parity, cluster stability, callback isolation, reset, and stale-negative safety...\n");
+	SmoothConfigResetScope reset_guard;
+	SmoothConfigResetScope::Clear_Smooth_Env();
+
+	RulesClass local_rules(NoInitClass{});
+	std::memset(&local_rules, 0, sizeof(local_rules));
+	local_rules.CloseEnoughDistance = 256;
+	local_rules.StrayDistance = 512;
+	local_rules.RelaxedStray = 512;
+	local_rules.PathDelay = 0.016;
+	local_rules.BlockagePathDelay = 0;
+	local_rules.HoverBob = 0.04;
+	local_rules.HoverHeight = 50;
+	local_rules.HoverDampen = 0.4;
+	local_rules.Gravity = 3;
+	Rule = &local_rules;
+
+	ScenarioClass local_scen(NoInitClass{});
+	std::memset(&local_scen, 0, sizeof(local_scen));
+	Scen = &local_scen;
+	Frame = 300;
+	Session.Type = GAME_NORMAL;
+	Session.Play = false;
+	Session.Record = false;
+
+	for (int l = 0; l < LAND_COUNT; ++l) {
+		for (int s = 0; s < SPEED_COUNT; ++s) {
+			Ground[l].Cost[s] = 1.0f;
+		}
+	}
+	for (int s = 0; s < SPEED_COUNT; ++s) {
+		Ground[LAND_ROCK].Cost[s] = 0.0f;
+		Ground[LAND_WATER].Cost[s] = 0.0f;
+	}
+
+	Map.MapClass::One_Time();
+	Map.Set_Map_Dimensions(Rect(0, 0, 64, 64), true, 0, false);
+	Map.LocalRect = Rect(2, 2, 60, 56);
+	Map.Fresh_Map();
+
+	std::vector<Cell> playable;
+	for (int y = 0; y < MAP_CELL_H; ++y) {
+		for (int x = 0; x < MAP_CELL_W; ++x) {
+			CellClass * c = Map.Array[x + y * MAP_CELL_W];
+			if (c != nullptr) {
+				c->IsPredictedPath = false;
+				c->Land = LAND_CLEAR;
+				c->Passability = PASSABLE_LAND;
+				if (Map.In_Local_Radar(c->CellID, true)) {
+					playable.push_back(c->CellID);
+				}
+			}
+		}
+	}
+	Rebuild_Smooth_Test_Zones();
+
+	Cell origin = CELL_NONE;
+	for (Cell const & c : playable) {
+		if ((c.X & 7) == 0 && (c.Y & 7) == 0
+			&& Map.In_Local_Radar(c + Cell(36, 0), true)
+			&& Map.In_Local_Radar(c + Cell(0, 28), true)
+			&& Map.In_Local_Radar(c + Cell(36, 28), true)) {
+			origin = c;
+			break;
+		}
+	}
+	TEST_CHECK(origin != CELL_NONE, "Allocated 36x28 playable region for regression suite");
+
+	SmoothCallbackRecorder recorder;
+	SmoothScaleArena arena;
+	Tactical * saved_tactical = TacticalMap;
+	HouseClass * saved_player = PlayerPtr;
+	TacticalMap = arena.Alloc<Tactical>();
+
+	HouseClass * h0 = arena.Alloc<HouseClass>();
+	h0->Class = arena.Alloc<HouseTypeClass>();
+	h0->HeapID = static_cast<HousesType>(0);
+
+	HouseClass * h1 = arena.Alloc<HouseClass>();
+	h1->Class = arena.Alloc<HouseTypeClass>();
+	h1->HeapID = static_cast<HousesType>(1);
+	PlayerPtr = h0;
+
+	HouseClass * enemy_house = arena.Alloc<HouseClass>();
+	enemy_house->Class = arena.Alloc<HouseTypeClass>();
+	enemy_house->HeapID = static_cast<HousesType>(2);
+
+	UnitTypeClass * tank_type = arena.Alloc<UnitTypeClass>();
+	tank_type->MaxStrength = 400;
+	tank_type->Speed = SPEED_TRACK;
+	tank_type->MZone = MZONE_NORMAL;
+	tank_type->MovementRestrictedTo = LAND_NONE;
+	tank_type->MaxSpeed = static_cast<MPHType>(24);
+	tank_type->ROT = 8;
+
+	InfantryTypeClass * inf_type = arena.Alloc<InfantryTypeClass>();
+	inf_type->MaxStrength = 100;
+	inf_type->Speed = SPEED_FOOT;
+	inf_type->MZone = MZONE_INFANTRY;
+	inf_type->MaxSpeed = static_cast<MPHType>(12);
+	inf_type->ROT = 8;
+	inf_type->DoControls = arena.Alloc<SequenceStruct>();
+
+	auto clear_map_state = [&]() {
+		Logic.Clear();
+		for (Cell const & c : playable) {
+			Map[c].OccupierPtr = nullptr;
+			Map[c].BridgeOccupierPtr = nullptr;
+			Map[c].Flag.Composite = 0;
+			Map[c].AdjacentObjectCount = 0;
+			Map[c].Land = LAND_CLEAR;
+			Map[c].Overlay = OVERLAY_NONE;
+		}
+	};
+
+	// 8A: Map-edge off-map probe (UsedInvalidCell) produces identical paths across 1, 4, and 8 workers.
+	{
+		Cell const unalloc_cell = origin + Cell(3, 4);
+		Cell const edge_cell = origin + Cell(4, 4);
+		Cell const interior_neighbor = origin + Cell(5, 4);
+		Cell const mover_src = origin + Cell(6, 4);
+		int const unalloc_idx = unalloc_cell.X + unalloc_cell.Y * MAP_CELL_W;
+		CellClass * const saved_slot = Map.Array[unalloc_idx];
+		Map.Array[unalloc_idx] = nullptr;
+
+		auto run_edge_probe = [&](int workers, std::array<FacingType, CONQUER_PATH_MAX> & out_moves, Cell & out_dest) -> bool {
+			clear_map_state();
+			Rebuild_Smooth_Test_Zones();
+
+			// Stationary allied unit at edge_cell triggers Nearby_Path_Destination and AVOIDANCE_HARD 5x5 off-map probes.
+			UnitClass * edge_occ = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12001, edge_cell);
+			Map[edge_cell].OccupierPtr = edge_occ;
+			Map[edge_cell].Flag.Occupy.Vehicle = true;
+
+			UnitClass * mover = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12002, mover_src);
+			mover->NavCom = &Map[edge_cell];
+			mover->Locomotion->Move_To(Coord(edge_cell));
+			Map[mover_src].OccupierPtr = mover;
+			Map[mover_src].Flag.Occupy.Vehicle = true;
+
+			// Second mover adjacent to edge_cell triggers AVOIDANCE_HARD 5x5 Find_Moving_Blocker off-map probe.
+			UnitClass * block_adj = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12003, interior_neighbor);
+			block_adj->NavCom = &Map[mover_src];
+			block_adj->IsToPathAroundBlockage = true;
+			block_adj->BlockagePathDelay = 0;
+			FacingType const toward_edge = DirType().Direction(Coord(interior_neighbor), Coord(edge_cell)).As_Dir8();
+			block_adj->PrimaryFacing.Set(DirType(toward_edge));
+			block_adj->Path[0] = toward_edge;
+			block_adj->Path[1] = FACING_NONE;
+			block_adj->Locomotion->Move_To(Coord(mover_src));
+			Map[interior_neighbor].OccupierPtr = block_adj;
+			Map[interior_neighbor].Flag.Occupy.Vehicle = true;
+
+			Logic.Add(mover);
+			Logic.Add(block_adj);
+
+			MTRuntime::Configure(workers, false, true);
+			MTPathfinder::Set_Smooth_Scale_Mode(true);
+			MTPathfinder::Set_Smooth_Path_Quota(256);
+			MTPathfinder::Set_Smooth_Flow_Field_Enabled(false);
+			MTPathfinder::Notify_Map_Replaced();
+			MTPathfinder::Reset_Stats();
+
+			++Frame;
+			MTPathfinder::Precompute_Tick_Paths(Logic);
+			TEST_CHECK(MTPathfinder::Stat_Smooth_Serial_Replay_Count() >= 1,
+				"Off-map probe triggers deterministic sim-thread replay under all worker counts");
+			mover->Locomotion->Process();
+			block_adj->Locomotion->Process();
+			MTPathfinder::End_Tick();
+
+			TEST_CHECK(MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0,
+				"Off-map probe replay completes with 0 intra-tick serial fallbacks");
+			std::copy(std::begin(block_adj->Path), std::end(block_adj->Path), out_moves.begin());
+			out_dest = Coord(mover->Locomotion->Destination()).As_Cell();
+			return true;
+		};
+
+		std::array<FacingType, CONQUER_PATH_MAX> m1{}, m4{}, m8{};
+		Cell d1{}, d4{}, d8{};
+		bool const edge_ok = run_edge_probe(1, m1, d1) && run_edge_probe(4, m4, d4) && run_edge_probe(8, m8, d8);
+		Map.Array[unalloc_idx] = saved_slot;
+		TEST_CHECK(edge_ok, "Completed 1/4/8-worker map-edge invalid-cell probes");
+		TEST_CHECK(m1 == m4 && m1 == m8 && d1 == d4 && d1 == d8,
+			"1, 4, and 8 workers produce bit-identical redirect destinations and paths at map edges");
+	}
+
+	// 8B: Flow-cluster membership at threshold=8 stays invariant across 1/4/8 workers with an exceptional occupier.
+	{
+		auto run_cluster_threshold = [&](int workers, std::vector<FacingType> & first_steps) -> bool {
+			clear_map_state();
+			Rebuild_Smooth_Test_Zones();
+
+			Cell const sector_base = origin + Cell(24, 8);
+			Cell const tunnel_dest = sector_base + Cell(2, 2);
+			UnitClass * tunnel_occ = arena.Make_Unit_With_Loco<TunnelLocomotionClass>(tank_type, h0, 12100, tunnel_dest);
+			Map[tunnel_dest].OccupierPtr = tunnel_occ;
+			Map[tunnel_dest].Flag.Occupy.Vehicle = true;
+
+			std::vector<UnitClass *> cluster_units;
+			for (int i = 0; i < 8; ++i) {
+				Cell const src = origin + Cell(2 + (i & 1) * 2, 8 + (i >> 1) * 2);
+				Cell const dst = (i == 0) ? tunnel_dest : (sector_base + Cell(1 + (i % 5), 3 + (i / 5)));
+				UnitClass * u = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12110 + i, src);
+				u->NavCom = &Map[dst];
+				u->Locomotion->Move_To(Coord(dst));
+				Map[src].OccupierPtr = u;
+				Map[src].Flag.Occupy.Vehicle = true;
+				Logic.Add(u);
+				cluster_units.push_back(u);
+			}
+
+			MTRuntime::Configure(workers, false, true);
+			MTPathfinder::Set_Smooth_Scale_Mode(true);
+			MTPathfinder::Set_Smooth_Path_Quota(256);
+			MTPathfinder::Set_Smooth_Flow_Field_Enabled(true);
+			MTPathfinder::Notify_Map_Replaced();
+			MTPathfinder::Reset_Stats();
+			MTFlowField::Reset_Stats();
+
+			++Frame;
+			MTPathfinder::Precompute_Tick_Paths(Logic);
+			TEST_CHECK(MTFlowField::Stat_Clusters_Built() == 1 && MTFlowField::Stat_Requests_Solved() == 8,
+				"Exceptional destination resolves before clustering so all 8 requests form 1 flow cluster");
+			first_steps.clear();
+			for (UnitClass * u : cluster_units) {
+				u->Locomotion->Process();
+				first_steps.push_back(u->Path[0]);
+			}
+			MTPathfinder::End_Tick();
+			TEST_CHECK(MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0,
+				"8-unit exceptional-destination flow cluster consumes with 0 serial fallbacks");
+			return true;
+		};
+
+		std::vector<FacingType> s1, s4, s8;
+		TEST_CHECK(run_cluster_threshold(1, s1) && run_cluster_threshold(4, s4) && run_cluster_threshold(8, s8),
+			"1/4/8-worker threshold-8 flow cluster runs succeeded");
+		TEST_CHECK(s1 == s4 && s1 == s8,
+			"Threshold-8 flow cluster membership and extracted paths match identically across 1/4/8 workers");
+	}
+
+	// 8C: Derived FootClass with stock locomotor and derived BuildingClass never invoke virtual callbacks on workers.
+	{
+		clear_map_state();
+		Rebuild_Smooth_Test_Zones();
+
+		recorder.SimThread = std::this_thread::get_id();
+
+		auto & raw_u = arena.RawBlocks.emplace_back(std::make_unique<unsigned char[]>(sizeof(CallbackProbeUnit)));
+		std::memset(raw_u.get(), 0, sizeof(CallbackProbeUnit));
+		auto * derived_unit = ::new (raw_u.get()) CallbackProbeUnit(NoInitClass{});
+		derived_unit->Recorder = &recorder;
+		derived_unit->ProbeTag = 101;
+		derived_unit->Class = tank_type;
+		derived_unit->House = h0;
+		derived_unit->ID = 12201;
+		derived_unit->AbstractFlags = 7;
+		derived_unit->Strength = 400;
+		derived_unit->IsActive = true;
+		derived_unit->IsDown = true;
+		derived_unit->IsInPlayfield = true;
+		derived_unit->IsOccupyingCell = true;
+		derived_unit->CurrentPath = PATH_NONE;
+		derived_unit->CurrentMission = MISSION_GUARD;
+		derived_unit->CurrentTube = -1;
+		std::fill(std::begin(derived_unit->Path), std::end(derived_unit->Path), FACING_NONE);
+		auto * stock_drive = new DriveLocomotionClass;
+		stock_drive->Link_To_Object(derived_unit);
+		derived_unit->Locomotion = static_cast<ILocomotion *>(stock_drive);
+		derived_unit->SetLinkCount(1);
+		Cell const probe_u_cell = origin + Cell(6, 6);
+		derived_unit->Position = Coord(probe_u_cell);
+		derived_unit->NavCom = &Map[origin + Cell(2, 6)];
+		derived_unit->PrimaryFacing.Set(DirType(FACING_W));
+		arena.FeetToClean.push_back(derived_unit);
+		Map[probe_u_cell].OccupierPtr = derived_unit;
+		Map[probe_u_cell].Flag.Occupy.Vehicle = true;
+
+		auto & raw_b = arena.RawBlocks.emplace_back(std::make_unique<unsigned char[]>(sizeof(CallbackProbeBuilding)));
+		std::memset(raw_b.get(), 0, sizeof(CallbackProbeBuilding));
+		auto * derived_bldg = ::new (raw_b.get()) CallbackProbeBuilding(NoInitClass{});
+		derived_bldg->Recorder = &recorder;
+		derived_bldg->ProbeTag = 202;
+		derived_bldg->Class = arena.Alloc<BuildingTypeClass>();
+		derived_bldg->House = h0;
+		derived_bldg->ID = 12202;
+		derived_bldg->AbstractFlags = 3;
+		derived_bldg->Strength = 500;
+		derived_bldg->IsActive = true;
+		derived_bldg->IsDown = true;
+		Cell const probe_b_cell = origin + Cell(6, 12);
+		derived_bldg->Position = Coord(probe_b_cell);
+		Map[probe_b_cell].OccupierPtr = derived_bldg;
+		Map[probe_b_cell].Flag.Occupy.Building = true;
+
+		// Mover 1 (ID 12210, admitted first) passes probe_u_cell (tag 101); Mover 2 (ID 12220, admitted second) passes probe_b_cell (tag 202).
+		UnitClass * m_first = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12210, origin + Cell(4, 6));
+		m_first->NavCom = &Map[origin + Cell(10, 6)];
+		m_first->Locomotion->Move_To(Coord(origin + Cell(10, 6)));
+		Map[origin + Cell(4, 6)].OccupierPtr = m_first;
+		Map[origin + Cell(4, 6)].Flag.Occupy.Vehicle = true;
+
+		UnitClass * m_second = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12220, origin + Cell(4, 12));
+		m_second->NavCom = &Map[origin + Cell(10, 12)];
+		m_second->Locomotion->Move_To(Coord(origin + Cell(10, 12)));
+		Map[origin + Cell(4, 12)].OccupierPtr = m_second;
+		Map[origin + Cell(4, 12)].Flag.Occupy.Vehicle = true;
+
+		Logic.Add(m_first);
+		Logic.Add(m_second);
+		for (int extra = 0; extra < 6; ++extra) {
+			Cell const es = origin + Cell(4, 16 + extra);
+			Cell const eg = origin + Cell(12, 16 + extra);
+			UnitClass * eu = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12230 + extra, es);
+			eu->NavCom = &Map[eg];
+			eu->Locomotion->Move_To(Coord(eg));
+			Map[es].OccupierPtr = eu;
+			Map[es].Flag.Occupy.Vehicle = true;
+			Logic.Add(eu);
+		}
+
+		MTRuntime::Configure(8, false, true);
+		MTPathfinder::Set_Smooth_Scale_Mode(true);
+		MTPathfinder::Set_Smooth_Path_Quota(256);
+		MTPathfinder::Set_Smooth_Flow_Field_Enabled(false);
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+		recorder.CallOrder.clear();
+		recorder.WorkerThreadCalls.store(0);
+
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		TEST_CHECK(recorder.WorkerThreadCalls.load() == 0,
+			"Zero virtual callbacks on derived FootClass or derived BuildingClass executed on worker threads");
+		TEST_CHECK(MTPathfinder::Stat_Smooth_Serial_Replay_Count() >= 2,
+			"Both derived-occupier searches replayed deterministically on the simulation thread");
+		auto pos_101 = std::find(recorder.CallOrder.begin(), recorder.CallOrder.end(), 101);
+		auto pos_202 = std::find(recorder.CallOrder.begin(), recorder.CallOrder.end(), 202);
+		TEST_CHECK(pos_101 != recorder.CallOrder.end() && pos_202 != recorder.CallOrder.end() && pos_101 < pos_202,
+			"Simulation-thread replay evaluated external callbacks in deterministic admission order");
+		m_first->Locomotion->Process();
+		m_second->Locomotion->Process();
+		MTPathfinder::End_Tick();
+		derived_unit->Recorder = nullptr;
+		derived_bldg->Recorder = nullptr;
+		TEST_CHECK(MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0,
+			"Replayed derived-occupier paths consumed with 0 intra-tick serial fallbacks");
+	}
+
+	// 8D: Blocked walker facing allied TunnelLocomotionClass unit at unlimited SmoothPathQuota=0 reroutes without deferring forever.
+	{
+		clear_map_state();
+		Rebuild_Smooth_Test_Zones();
+
+		Cell const walk_start = origin + Cell(4, 8);
+		Cell const block_cell = origin + Cell(5, 8);
+		Cell const walk_goal = origin + Cell(10, 8);
+
+		UnitClass * tunnel_ally = arena.Make_Unit_With_Loco<TunnelLocomotionClass>(tank_type, h0, 12301, block_cell);
+		tunnel_ally->NavCom = &Map[origin + Cell(5, 14)];
+		tunnel_ally->IsOccupyingCell = true;
+		Map[block_cell].OccupierPtr = tunnel_ally;
+		Map[block_cell].Flag.Occupy.Vehicle = true;
+
+		InfantryClass * walker = arena.Make_Infantry_Walker(inf_type, h0, 12302, walk_start);
+		walker->NavCom = &Map[walk_goal];
+		walker->Locomotion->Move_To(Coord(walk_goal));
+		walker->Path[0] = FACING_E;
+		walker->Path[1] = FACING_E;
+		walker->Path[2] = FACING_NONE;
+		walker->IsToPathAroundBlockage = true;
+		walker->BlockagePathDelay = 0;
+		walker->Set_Occupy_Bit(Coord(walk_start));
+		Logic.Add(walker);
+
+		MTRuntime::Configure(4, false, true);
+		MTPathfinder::Set_Smooth_Scale_Mode(true);
+		MTPathfinder::Set_Smooth_Path_Quota(0);
+		MTPathfinder::Set_Smooth_Flow_Field_Enabled(false);
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+
+		bool rerouted = false;
+		for (int tick = 0; tick < 3; ++tick) {
+			++Frame;
+			MTPathfinder::Precompute_Tick_Paths(Logic);
+			walker->Locomotion->Process();
+			MTPathfinder::End_Tick();
+			if (Coord(walker->Locomotion->Head_To_Coord()).As_Cell() != walk_start
+				|| (walker->Path[0] != FACING_NONE && walker->Path[0] != FACING_E)) {
+				rerouted = true;
+				break;
+			}
+		}
+		TEST_CHECK(rerouted && MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0,
+			"Blocked walker facing allied tunnel-locomotor unit reroutes at Quota=0 without deferring forever");
+	}
+
+	// 8E: Mid-tick Search.Reset() invalidates unconsumed batch results while preserving quota deferral and house cursors.
+	{
+		clear_map_state();
+		Rebuild_Smooth_Test_Zones();
+
+		std::vector<UnitClass *> reset_movers;
+		for (int h = 0; h < 2; ++h) {
+			HouseClass * owner = (h == 0) ? h0 : h1;
+			for (int k = 0; k < 12; ++k) {
+				Cell const src = origin + Cell(2 + (k % 4) * 2, 4 + h * 10 + (k / 4) * 2);
+				Cell const dst = src + Cell(10, 0);
+				UnitClass * u = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, owner, 12400 + h * 50 + k, src);
+				u->NavCom = &Map[dst];
+				u->Locomotion->Move_To(Coord(dst));
+				Map[src].OccupierPtr = u;
+				Map[src].Flag.Occupy.Vehicle = true;
+				Logic.Add(u);
+				reset_movers.push_back(u);
+			}
+		}
+
+		MTRuntime::Configure(4, false, true);
+		MTPathfinder::Set_Smooth_Scale_Mode(true);
+		MTPathfinder::Set_Smooth_Path_Quota(16);
+		MTPathfinder::Set_Smooth_Flow_Field_Enabled(false);
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		int const rot0_before = MTPathfinder::Smooth_House_Rotation_Cursor(0);
+		int const rot1_before = MTPathfinder::Smooth_House_Rotation_Cursor(1);
+		int const start_before = MTPathfinder::Smooth_House_Start_Cursor();
+		TEST_CHECK(rot0_before > 0 && rot1_before > 0 && start_before == 1,
+			"Quota=16 advanced per-house rotation cursors and house start cursor");
+
+		// Consume 2 movers, then simulate an exploding overlay calling Search.Reset() mid-tick.
+		reset_movers[0]->Locomotion->Process();
+		reset_movers[1]->Locomotion->Process();
+		Search.Reset();
+
+		TEST_CHECK(MTPathfinder::Smooth_House_Rotation_Cursor(0) == rot0_before
+			&& MTPathfinder::Smooth_House_Rotation_Cursor(1) == rot1_before
+			&& MTPathfinder::Smooth_House_Start_Cursor() == start_before,
+			"Live mid-tick Search.Reset() preserves house rotation cursors and start cursor");
+
+		for (std::size_t idx = 2; idx < reset_movers.size(); ++idx) {
+			reset_movers[idx]->Locomotion->Process();
+			TEST_CHECK(static_cast<int>(reset_movers[idx]->PathDelay) == 1,
+				"Remaining movers after mid-tick Search.Reset() defer cleanly with PathDelay=1");
+		}
+		MTPathfinder::End_Tick();
+		TEST_CHECK(MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0,
+			"Mid-tick Search.Reset() causes 0 synchronous Search.Find_Path fallbacks");
+
+		MTPathfinder::Notify_Map_Replaced();
+		TEST_CHECK(MTPathfinder::Smooth_House_Rotation_Cursor(0) == 0
+			&& MTPathfinder::Smooth_House_Rotation_Cursor(1) == 0
+			&& MTPathfinder::Smooth_House_Start_Cursor() == 0,
+			"Notify_Map_Replaced() performs full cursor reset across scenarios");
+	}
+
+	// 8F: Stale frame-start negative result when blocker vacates passage mid-tick preserves Team, NavCom, and TarCom.
+	{
+		clear_map_state();
+		Cell const room = origin + Cell(4, 4);
+		for (int i = 0; i <= 6; ++i) {
+			Map[room + Cell(i, 0)].Land = LAND_ROCK;
+			Map[room + Cell(i, 6)].Land = LAND_ROCK;
+			Map[room + Cell(0, i)].Land = LAND_ROCK;
+			Map[room + Cell(6, i)].Land = LAND_ROCK;
+		}
+		Cell const door = room + Cell(6, 3);
+		Map[door].Land = LAND_CLEAR;
+		Rebuild_Smooth_Test_Zones();
+
+		// Plug doorway with an enemy building at frame start so Can_Enter_Cell returns MOVE_NO for unarmed unit.
+		BuildingClass * door_plug = arena.Alloc<BuildingClass>();
+		door_plug->Class = arena.Alloc<BuildingTypeClass>();
+		door_plug->House = enemy_house;
+		door_plug->ID = 12500;
+		door_plug->AbstractFlags = 3;
+		door_plug->Strength = 300;
+		door_plug->IsActive = true;
+		door_plug->IsDown = true;
+		door_plug->Position = Coord(door);
+		Map[door].OccupierPtr = door_plug;
+		Map[door].Flag.Occupy.Building = true;
+
+		Cell const trapped_src = room + Cell(2, 3);
+		Cell const outside_goal = room + Cell(10, 3);
+		UnitClass * enemy_target = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, enemy_house, 12501, room + Cell(12, 3));
+
+		ScriptClass * script = arena.Alloc<ScriptClass>();
+		script->Stop_Script();
+		TeamClass * team = arena.Alloc<TeamClass>();
+		team->Class = arena.Alloc<TeamTypeClass>();
+		team->Script = script;
+
+		UnitClass * trapped = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12502, trapped_src);
+		team->Member = trapped;
+		trapped->Team = team;
+		trapped->IsDroppedFromTeam = false;
+		trapped->NavCom = &Map[outside_goal];
+		trapped->TarCom = enemy_target;
+		trapped->Locomotion->Move_To(Coord(outside_goal));
+		Map[trapped_src].OccupierPtr = trapped;
+		Map[trapped_src].Flag.Occupy.Vehicle = true;
+		Logic.Add(trapped);
+
+		MTRuntime::Configure(4, false, true);
+		MTPathfinder::Set_Smooth_Scale_Mode(true);
+		MTPathfinder::Set_Smooth_Path_Quota(256);
+		MTPathfinder::Set_Smooth_Flow_Field_Enabled(false);
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+
+		// Blocker vacates the doorway mid-tick before trapped->Locomotion->Process() executes.
+		Map[door].OccupierPtr = nullptr;
+		Map[door].Flag.Occupy.Building = false;
+
+		trapped->Locomotion->Process();
+		MTPathfinder::End_Tick();
+
+		TEST_CHECK(MTPathfinder::Stat_Smooth_Negative_Deferred_Count() == 1
+			&& MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0
+			&& static_cast<int>(trapped->PathDelay) == 1
+			&& trapped->Team == team
+			&& !trapped->IsDroppedFromTeam
+			&& trapped->NavCom == &Map[outside_goal]
+			&& trapped->TarCom == enemy_target,
+			"Stale frame-start negative result defers cleanly without dropping Team or clearing NavCom/TarCom");
+
+		// Next tick: fresh search sees the vacated doorway and drives out cleanly.
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		trapped->Locomotion->Process();
+		MTPathfinder::End_Tick();
+		TEST_CHECK((trapped->Path[0] != FACING_NONE || Coord(trapped->Locomotion->Head_To_Coord()).As_Cell() != trapped_src)
+			&& trapped->Team == team
+			&& trapped->NavCom == &Map[outside_goal]
+			&& MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0,
+			"Deferred unit acquires valid path through vacated doorway on the following tick");
+		trapped->Team = nullptr;
+	}
+
+	// 8G: End-to-end flow extraction avoids step 4+ enemy units and hands terminal 20x20 crushable-wall routes to queue A*.
+	{
+		clear_map_state();
+		int const saved_overlays = OverlayTypes.Count();
+		auto * crush_wall = arena.Alloc<OverlayTypeClass>();
+		crush_wall->IsWall = true;
+		crush_wall->IsCrushable = true;
+		crush_wall->DamageLevels = 1;
+		OverlayTypes.Add(crush_wall);
+		OverlayType const crush_wall_id = static_cast<OverlayType>(OverlayTypes.Count() - 1);
+
+		UnitTypeClass * crusher_type = arena.Alloc<UnitTypeClass>();
+		crusher_type->MaxStrength = 400;
+		crusher_type->Speed = SPEED_TRACK;
+		crusher_type->MZone = MZONE_CRUSHER;
+		crusher_type->IsCrusher = true;
+		crusher_type->MovementRestrictedTo = LAND_NONE;
+		crusher_type->MaxSpeed = static_cast<MPHType>(24);
+		crusher_type->ROT = 8;
+
+		Cell const base = origin + Cell(10, 14);
+		Cell const enemy_step5 = base + Cell(5, 2);
+		Cell const unarmed_goal = base + Cell(15, 2);
+		Cell const goal = base + Cell(20, 2);
+		for (int dy = -2; dy <= 6; ++dy) {
+			if (dy == 2) {
+				Map[base + Cell(17, dy)].Overlay = crush_wall_id;
+				Map[base + Cell(17, dy)].Land = LAND_WALL;
+			} else if (dy != 3) {
+				Map[base + Cell(17, dy)].Land = LAND_ROCK;
+			}
+		}
+		Rebuild_Smooth_Test_Zones();
+
+		UnitClass * enemy_occ = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, enemy_house, 12600, enemy_step5);
+		Map[enemy_step5].OccupierPtr = enemy_occ;
+		Map[enemy_step5].Flag.Occupy.Vehicle = true;
+
+		// Stationary allied plug in the 1-row open gap makes crushing (17, 2) win specifically inside terminal 20x20 A*.
+		Cell const open_gap = base + Cell(17, 3);
+		UnitClass * gap_plug = arena.Make_Unit_With_Loco<DriveLocomotionClass>(crusher_type, h0, 12601, open_gap);
+		Map[open_gap].OccupierPtr = gap_plug;
+		Map[open_gap].Flag.Occupy.Vehicle = true;
+
+		std::vector<UnitClass *> unarmed_squad;
+		std::vector<UnitClass *> crusher_squad;
+		for (int i = 0; i < 8; ++i) {
+			Cell const u_src = base + Cell(static_cast<short>(i & 1), static_cast<short>(i >> 1));
+			UnitClass * u = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12610 + i, u_src);
+			u->NavCom = &Map[unarmed_goal];
+			u->Locomotion->Move_To(Coord(unarmed_goal));
+			Map[u_src].OccupierPtr = u;
+			Map[u_src].Flag.Occupy.Vehicle = true;
+			Logic.Add(u);
+			unarmed_squad.push_back(u);
+
+			Cell const c_src = base + Cell(static_cast<short>(8 + (i & 1)), static_cast<short>(i >> 1));
+			UnitClass * c = arena.Make_Unit_With_Loco<DriveLocomotionClass>(crusher_type, h0, 12630 + i, c_src);
+			c->NavCom = &Map[goal];
+			c->Locomotion->Move_To(Coord(goal));
+			Map[c_src].OccupierPtr = c;
+			Map[c_src].Flag.Occupy.Vehicle = true;
+			Logic.Add(c);
+			crusher_squad.push_back(c);
+		}
+
+		MTRuntime::Configure(4, false, true);
+		MTPathfinder::Set_Smooth_Scale_Mode(true);
+		MTPathfinder::Set_Smooth_Path_Quota(0);
+		MTPathfinder::Set_Smooth_Flow_Field_Enabled(true);
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+		MTFlowField::Reset_Stats();
+
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		for (UnitClass * u : unarmed_squad) u->Basic_Path(unarmed_goal, 0, 0);
+		for (UnitClass * c : crusher_squad) c->Basic_Path(goal, 0, 0);
+		MTPathfinder::End_Tick();
+
+		TEST_CHECK(MTFlowField::Stat_Clusters_Built() == 2
+			&& MTFlowField::Stat_Fallback_Special() == 8
+			&& MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0,
+			"End-to-end flow field builds both clusters and hands terminal crushable-wall routes to queue A*");
+		for (UnitClass * u : unarmed_squad) {
+			Cell cur = u->Get_Cell();
+			for (int s = 0; s < CONQUER_PATH_MAX && u->Path[s] != FACING_NONE; ++s) {
+				Cell const nxt = Adjacent_Cell(cur, u->Path[s]);
+				TEST_CHECK(nxt != enemy_step5, "End-to-end unarmed flow path never steps onto step-5 enemy unit");
+				cur = nxt;
+			}
+		}
+		for (UnitClass * c : crusher_squad) {
+			TEST_CHECK(c->Path[0] != FACING_NONE, "Crushers falling back from terminal 20x20 special cell receive valid queue A* paths");
+		}
+
+		while (OverlayTypes.Count() > saved_overlays) {
+			OverlayTypes.Delete_Index(OverlayTypes.Count() - 1);
+		}
+	}
+
+	// 8H: Dangling retained mover UAF guard, consumption exception safety, unrecordable negative fallback,
+	// zone-splitting terrain edit order preservation, mid-tick TarCom/Mission change, bibbed east probe, and single budget.
+	{
+		// 8H-1: Page-guarded freed retained mover is never dereferenced when another live candidate exists.
+		clear_map_state();
+		Rebuild_Smooth_Test_Zones();
+		void * raw_page = ::VirtualAlloc(nullptr, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+		TEST_CHECK(raw_page != nullptr, "Allocated page for dangling retained mover UAF regression");
+		std::memset(raw_page, 0, sizeof(UnitClass));
+		UnitClass * ephemeral = ::new (raw_page) UnitClass(NoInitClass{});
+		ephemeral->Class = tank_type;
+		ephemeral->House = h0;
+		ephemeral->ID = 12701;
+		ephemeral->AbstractFlags = 7;
+		ephemeral->Strength = 400;
+		ephemeral->IsActive = true;
+		ephemeral->IsDown = true;
+		ephemeral->IsInPlayfield = true;
+		ephemeral->IsOccupyingCell = true;
+		ephemeral->CurrentPath = PATH_NONE;
+		ephemeral->CurrentMission = MISSION_MOVE;
+		ephemeral->CurrentTube = -1;
+		std::fill(std::begin(ephemeral->Path), std::end(ephemeral->Path), FACING_NONE);
+		auto * eph_loco = new DriveLocomotionClass;
+		eph_loco->Link_To_Object(ephemeral);
+		ephemeral->Locomotion = static_cast<ILocomotion *>(eph_loco);
+		ephemeral->SetLinkCount(1);
+		Cell const eph_src = origin + Cell(6, 6);
+		Cell const eph_dst = origin + Cell(18, 6);
+		ephemeral->Position = Coord(eph_src);
+		ephemeral->NavCom = &Map[eph_dst];
+		ephemeral->Locomotion->Move_To(Coord(eph_dst));
+
+		UnitClass * survivor = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12702, origin + Cell(6, 8));
+		survivor->NavCom = &Map[origin + Cell(18, 8)];
+		survivor->Locomotion->Move_To(Coord(origin + Cell(18, 8)));
+		Map[origin + Cell(6, 8)].OccupierPtr = survivor;
+		Map[origin + Cell(6, 8)].Flag.Occupy.Vehicle = true;
+
+		MTRuntime::Configure(4, false, true);
+		MTPathfinder::Set_Smooth_Scale_Mode(true);
+		MTPathfinder::Set_Smooth_Path_Quota(16);
+		MTPathfinder::Set_Smooth_Flow_Field_Enabled(false);
+		MTPathfinder::Notify_Map_Replaced();
+
+		Logic.Add(survivor);
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		// ephemeral was not in Logic at frame start, so Basic_Path retains it in NextRetainedDeferred.
+		Logic.Add(ephemeral);
+		TEST_CHECK(!ephemeral->Basic_Path(eph_dst, 0, 0) && MTPathfinder::Consume_Deferred_Path(),
+			"Ephemeral mover deferred and retained for next tick");
+		MTPathfinder::End_Tick();
+
+		// Destroy ephemeral, remove it from global arrays, and mark its memory PAGE_NOACCESS before next tick's admission.
+		Logic.Delete(ephemeral);
+		Technos.Delete(ephemeral);
+		Feet.Delete(ephemeral);
+		Units.Delete(ephemeral);
+		ephemeral->Locomotion = nullptr;
+		ephemeral->RadioLinks.Clear();
+		DWORD old_prot = 0;
+		BOOL const prot_ok = ::VirtualProtect(raw_page, sizeof(UnitClass), PAGE_NOACCESS, &old_prot);
+		TEST_CHECK(prot_ok != FALSE, "Protected dead mover memory with PAGE_NOACCESS");
+
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		TEST_CHECK(survivor->Basic_Path(origin + Cell(18, 8), 0, 0),
+			"Next-tick admission skips dead PAGE_NOACCESS retained mover without UAF and solves live candidate");
+		MTPathfinder::End_Tick();
+		::VirtualFree(raw_page, 0, MEM_RELEASE);
+
+		// 8H-2: Tunnel-locomotor blocker entering collision scan mid-tick throws no uncaught exception on consumption.
+		clear_map_state();
+		Cell const pock = origin + Cell(12, 12);
+		for (int dx = 0; dx <= 4; ++dx) {
+			for (int dy = 0; dy <= 4; ++dy) {
+				if (dx == 0 || dx == 4 || dy == 0 || dy == 4) {
+					Map[pock + Cell(dx, dy)].Land = LAND_ROCK;
+				}
+			}
+		}
+		Cell const pock_door = pock + Cell(4, 2);
+		Map[pock_door].Land = LAND_CLEAR;
+		Rebuild_Smooth_Test_Zones();
+		BuildingClass * door_plug = arena.Alloc<BuildingClass>();
+		door_plug->Class = arena.Alloc<BuildingTypeClass>();
+		door_plug->House = enemy_house;
+		door_plug->ID = 12710;
+		door_plug->AbstractFlags = 3;
+		door_plug->IsActive = true;
+		door_plug->IsDown = true;
+		door_plug->Position = Coord(pock_door);
+		Map[pock_door].OccupierPtr = door_plug;
+		Map[pock_door].Flag.Occupy.Building = true;
+
+		Cell const avoid_src = pock + Cell(1, 2);
+		Cell const avoid_fwd = pock + Cell(2, 2);
+		Cell const avoid_dst = pock + Cell(8, 2);
+		UnitClass * avoid_mover = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12711, avoid_src);
+		avoid_mover->PrimaryFacing.Set(DirType(FACING_E));
+		avoid_mover->Path[0] = FACING_E;
+		avoid_mover->Path[1] = FACING_NONE;
+		avoid_mover->IsToPathAroundBlockage = true;
+		avoid_mover->BlockagePathDelay = 0;
+		avoid_mover->NavCom = &Map[avoid_dst];
+		avoid_mover->Locomotion->Move_To(Coord(avoid_dst));
+		Map[avoid_src].OccupierPtr = avoid_mover;
+		Map[avoid_src].Flag.Occupy.Vehicle = true;
+
+		UnitClass * init_ally = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12712, avoid_fwd);
+		init_ally->NavCom = &Map[pock + Cell(2, 3)];
+		init_ally->Speed = 0.5;
+		Map[avoid_fwd].OccupierPtr = init_ally;
+		Map[avoid_fwd].Flag.Occupy.Vehicle = true;
+
+		UnitClass * tunnel_intruder = arena.Make_Unit_With_Loco<TunnelLocomotionClass>(tank_type, h0, 12713, pock + Cell(2, 1));
+
+		Logic.Clear();
+		Logic.Add(avoid_mover);
+		MTPathfinder::Set_Smooth_Path_Quota(0);
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		// Mid-tick: tunnel-locomotor unit enters avoid_fwd before consumption runs Capture_Collision_Paths.
+		Map[avoid_fwd].OccupierPtr = tunnel_intruder;
+		tunnel_intruder->Position = Coord(avoid_fwd);
+		bool const avoid_ret = avoid_mover->Basic_Path(avoid_dst, 0, 2);
+		bool const avoid_def = MTPathfinder::Consume_Deferred_Path();
+		MTPathfinder::End_Tick();
+		TEST_CHECK(!avoid_ret && avoid_def && MTPathfinder::Stat_Smooth_Negative_Deferred_Count() == 1,
+			"Tunnel-locomotor collision intruder caught cleanly in Validate_Smooth_Negative_Deps and deferred");
+
+		// 8H-3 & 8H-7: Unrecordable serial negative at Quota=0 uses live fallback (no PathDelay=1 livelock) + single node budget.
+		Map[avoid_src].OccupierPtr = nullptr;
+		Map[avoid_src].Flag.Occupy.Vehicle = false;
+		UnitClass * pocket_walker = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12714, avoid_src);
+		pocket_walker->NavCom = &Map[avoid_dst];
+		pocket_walker->Locomotion->Move_To(Coord(avoid_dst));
+		Map[avoid_src].OccupierPtr = pocket_walker;
+		Map[avoid_src].Flag.Occupy.Vehicle = true;
+		Map[avoid_fwd].OccupierPtr = tunnel_intruder;
+		Map[avoid_fwd].Flag.Occupy.Vehicle = true;
+		Logic.Clear();
+		Logic.Add(pocket_walker);
+
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		pocket_walker->Locomotion->Process();
+		MTPathfinder::End_Tick();
+		TEST_CHECK(pocket_walker->NavCom == nullptr
+			&& MTPathfinder::Stat_Smooth_Negative_Deferred_Count() == 0
+			&& MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 1,
+			"Unrecordable serial negative routes through live fallback instead of deferring every tick");
+
+		MTPathfinder::Reset_Stats();
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		pocket_walker->Locomotion->Process();
+		MTPathfinder::End_Tick();
+		TEST_CHECK(MTPathfinder::Stat_Smooth_Batch_Count() == 0 && MTPathfinder::Stat_Smooth_Deferred_Count() == 0,
+			"Unrecordable serial negative terminates cleanly with zero next-tick livelock at unlimited quota");
+
+		// Shared single node budget: ~169-cell pocket (13x13 interior) with SmoothJamMaxNodes=256 caps on single budget.
+		clear_map_state();
+		Cell const big_box = origin + Cell(6, 6);
+		for (int dx = 0; dx <= 14; ++dx) {
+			for (int dy = 0; dy <= 14; ++dy) {
+				if (dx == 0 || dx == 14 || dy == 0 || dy == 14) {
+					Map[big_box + Cell(dx, dy)].Land = LAND_ROCK;
+				} else {
+					Map[big_box + Cell(dx, dy)].AdjacentObjectCount = 1;
+				}
+			}
+		}
+		Cell const big_door = big_box + Cell(14, 7);
+		Map[big_door].Land = LAND_CLEAR;
+		Rebuild_Smooth_Test_Zones();
+		Map[big_door].OccupierPtr = door_plug;
+		Map[big_door].Flag.Occupy.Building = true;
+		door_plug->Position = Coord(big_door);
+
+		UnitClass * budget_mover = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12720, big_box + Cell(2, 7));
+		budget_mover->Path[0] = FACING_E;
+		budget_mover->Path[1] = FACING_NONE;
+		budget_mover->PrimaryFacing.Set(DirType(FACING_E));
+		Map[big_box + Cell(3, 7)].OccupierPtr = init_ally;
+		Map[big_box + Cell(3, 7)].Flag.Occupy.Vehicle = true;
+		init_ally->House = enemy_house;
+		budget_mover->NavCom = &Map[big_box + Cell(20, 7)];
+		budget_mover->Locomotion->Move_To(Coord(big_box + Cell(20, 7)));
+		Map[big_box + Cell(2, 7)].OccupierPtr = budget_mover;
+		Map[big_box + Cell(2, 7)].Flag.Occupy.Vehicle = true;
+		Logic.Clear();
+		Logic.Add(budget_mover);
+
+		MTPathfinder::Set_Smooth_Jam_Max_Nodes(256);
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		budget_mover->Basic_Path(big_box + Cell(20, 7), 0, 0);
+		MTPathfinder::End_Tick();
+		TEST_CHECK(MTPathfinder::Stat_Smooth_Jam_Capped_Count() == 1,
+			"Negative verification shares the single 256-node jam budget rather than spending 2x256 nodes");
+		MTPathfinder::Set_Smooth_Jam_Max_Nodes(4096);
+		init_ally->House = h0;
+
+		// 8H-4: Zone-disconnecting live terrain edit defers stale entry BEFORE cross-zone early exit, preserving walker order.
+		clear_map_state();
+		Rebuild_Smooth_Test_Zones();
+		Cell const z_src = origin + Cell(6, 10);
+		Cell const z_dst = origin + Cell(20, 10);
+		InfantryClass * z_walker = arena.Make_Infantry_Walker(inf_type, h0, 12730, z_src);
+		z_walker->NavCom = &Map[z_dst];
+		z_walker->Locomotion->Move_To(Coord(z_dst));
+		Map[z_src].OccupierPtr = z_walker;
+		Map[z_src].Flag.Occupy.Center = true;
+		Logic.Clear();
+		Logic.Add(z_walker);
+
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+
+		// Mid-tick terrain edit disconnects z_src from z_dst and calls Search.Reset().
+		for (int dx = -2; dx <= 2; ++dx) {
+			for (int dy = -2; dy <= 2; ++dy) {
+				if (dx == -2 || dx == 2 || dy == -2 || dy == 2) {
+					Map[z_src + Cell(static_cast<short>(dx), static_cast<short>(dy))].Land = LAND_ROCK;
+				}
+			}
+		}
+		Rebuild_Smooth_Test_Zones();
+		Search.Reset();
+		TEST_CHECK(!z_walker->Is_In_Same_Zone(Coord(z_dst)), "Mid-tick terrain edit split walker and destination zones");
+
+		z_walker->Locomotion->Process();
+		MTPathfinder::End_Tick();
+		TEST_CHECK(z_walker->NavCom == &Map[z_dst]
+			&& Coord(z_walker->Locomotion->Destination()) == Coord(z_dst)
+			&& static_cast<int>(z_walker->PathDelay) == 1
+			&& MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0,
+			"Stale entry after zone-disconnecting live terrain edit defers and preserves walker destination");
+
+		// Reopen passage on next tick: walker paths across cleanly.
+		Map[z_src + Cell(2, 0)].Land = LAND_CLEAR;
+		Rebuild_Smooth_Test_Zones();
+		Search.Reset();
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		z_walker->Locomotion->Process();
+		MTPathfinder::End_Tick();
+		TEST_CHECK((z_walker->Path[0] != FACING_NONE || Coord(z_walker->Locomotion->Head_To_Coord()) != COORD_NONE)
+			&& z_walker->NavCom == &Map[z_dst],
+			"Walker resumes pathing to preserved destination after zone reconnects");
+
+		// 8H-5: Mid-tick TarCom/Mission acquisition invalidates stale frame-start negative result for engineer capture.
+		clear_map_state();
+		InfantryTypeClass * eng_type = arena.Alloc<InfantryTypeClass>();
+		eng_type->MaxStrength = 100;
+		eng_type->Speed = SPEED_FOOT;
+		eng_type->MZone = MZONE_INFANTRY;
+		eng_type->MaxSpeed = static_cast<MPHType>(12);
+		eng_type->ROT = 8;
+		eng_type->IsEngineer = true;
+		eng_type->DoControls = arena.Alloc<SequenceStruct>();
+
+		Cell const cap_room = origin + Cell(10, 10);
+		for (int dx = 0; dx <= 4; ++dx) {
+			for (int dy = 0; dy <= 4; ++dy) {
+				if (dx == 0 || dx == 4 || dy == 0 || dy == 4) {
+					Map[cap_room + Cell(dx, dy)].Land = LAND_ROCK;
+				}
+			}
+		}
+		Cell const cap_bldg_cell = cap_room + Cell(4, 2);
+		Map[cap_bldg_cell].Land = LAND_CLEAR;
+		Rebuild_Smooth_Test_Zones();
+
+		BuildingTypeClass * cap_btype = arena.Alloc<BuildingTypeClass>();
+		cap_btype->IsCaptureable = true;
+		BuildingClass * cap_bldg = arena.Alloc<BuildingClass>();
+		cap_bldg->Class = cap_btype;
+		cap_bldg->House = enemy_house;
+		cap_bldg->ID = 12740;
+		cap_bldg->AbstractFlags = 3;
+		cap_bldg->Strength = 500;
+		cap_bldg->IsActive = true;
+		cap_bldg->IsDown = true;
+		cap_bldg->Position = Coord(cap_bldg_cell);
+		Map[cap_bldg_cell].OccupierPtr = cap_bldg;
+		Map[cap_bldg_cell].Flag.Occupy.Building = true;
+
+		ScriptClass * eng_script = arena.Alloc<ScriptClass>();
+		eng_script->Stop_Script();
+		TeamClass * eng_team = arena.Alloc<TeamClass>();
+		eng_team->Class = arena.Alloc<TeamTypeClass>();
+		eng_team->Script = eng_script;
+
+		Cell const eng_src = cap_room + Cell(1, 2);
+		Cell const eng_goal = cap_room + Cell(7, 2);
+		InfantryClass * eng = arena.Make_Infantry_Walker(eng_type, h0, 12741, eng_src);
+		eng->Team = eng_team;
+		eng_team->Member = eng;
+		eng->CurrentMission = MISSION_MOVE;
+		eng->NavCom = &Map[eng_goal];
+		eng->TarCom = nullptr;
+		eng->Locomotion->Move_To(Coord(eng_goal));
+		Map[eng_src].OccupierPtr = eng;
+		Map[eng_src].Flag.Occupy.Center = true;
+		TEST_CHECK(eng->Can_Enter_Cell(&Map[cap_bldg_cell]) == MOVE_NO, "Engineer without capture target cannot enter building");
+
+		Logic.Clear();
+		Logic.Add(eng);
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+
+		// Mid-tick: engineer switches to MISSION_CAPTURE and acquires cap_bldg as TarCom, opening the doorway.
+		eng->CurrentMission = MISSION_CAPTURE;
+		eng->TarCom = cap_bldg;
+		TEST_CHECK(eng->Can_Enter_Cell(&Map[cap_bldg_cell]) == MOVE_OK, "Engineer with capture target can now enter building");
+
+		bool const eng_ok = eng->Basic_Path(eng_goal, 0, 0);
+		bool const eng_def = MTPathfinder::Consume_Deferred_Path();
+		MTPathfinder::End_Tick();
+		TEST_CHECK(!eng_ok && eng_def
+			&& MTPathfinder::Stat_Smooth_Negative_Deferred_Count() == 1
+			&& eng->Team == eng_team
+			&& !eng->IsDroppedFromTeam
+			&& eng->TarCom == cap_bldg,
+			"Mid-tick Mission/TarCom change rejects stale negative result without dropping Team or clearing TarCom");
+		eng->Team = nullptr;
+
+		// 8H-6: Bibbed building with CallbackProbeUnit on eastern neighbor cell invokes zero callbacks on workers.
+		clear_map_state();
+		Rebuild_Smooth_Test_Zones();
+		recorder.WorkerThreadCalls.store(0, std::memory_order_relaxed);
+		recorder.CallOrder.clear();
+		recorder.SimThread = std::this_thread::get_id();
+
+		Cell const bib_cell = Cell(static_cast<short>(((origin.X + 18) & ~7) + 2), static_cast<short>(((origin.Y + 10) & ~7) + 2));
+		Cell const bib_east = Adjacent_Cell(bib_cell, FACING_E);
+
+		BuildingTypeClass * bib_btype = arena.Alloc<BuildingTypeClass>();
+		bib_btype->IsBibbed = true;
+		BuildingClass * bib_bldg = arena.Alloc<BuildingClass>();
+		bib_bldg->Class = bib_btype;
+		bib_bldg->House = enemy_house;
+		bib_bldg->ID = 12750;
+		bib_bldg->AbstractFlags = 3;
+		bib_bldg->Strength = 500;
+		bib_bldg->IsActive = true;
+		bib_bldg->IsDown = true;
+		bib_bldg->Position = Coord(bib_cell);
+		Map[bib_cell].OccupierPtr = bib_bldg;
+		Map[bib_cell].Flag.Occupy.Building = true;
+
+		auto & raw_east = arena.RawBlocks.emplace_back(std::make_unique<unsigned char[]>(sizeof(CallbackProbeUnit)));
+		std::memset(raw_east.get(), 0, sizeof(CallbackProbeUnit));
+		auto * east_probe = ::new (raw_east.get()) CallbackProbeUnit(NoInitClass{});
+		east_probe->Recorder = &recorder;
+		east_probe->ProbeTag = 303;
+		east_probe->Class = tank_type;
+		east_probe->House = h0;
+		east_probe->ID = 12751;
+		east_probe->AbstractFlags = 7;
+		east_probe->Strength = 400;
+		east_probe->IsActive = true;
+		east_probe->IsDown = true;
+		east_probe->IsInPlayfield = true;
+		east_probe->IsOccupyingCell = true;
+		east_probe->CurrentPath = PATH_NONE;
+		east_probe->CurrentMission = MISSION_GUARD;
+		east_probe->CurrentTube = -1;
+		std::fill(std::begin(east_probe->Path), std::end(east_probe->Path), FACING_NONE);
+		auto * east_drive = new DriveLocomotionClass;
+		east_drive->Link_To_Object(east_probe);
+		east_probe->Locomotion = static_cast<ILocomotion *>(east_drive);
+		east_probe->SetLinkCount(1);
+		east_probe->Position = Coord(bib_east);
+		arena.FeetToClean.push_back(east_probe);
+		Map[bib_east].OccupierPtr = east_probe;
+		Map[bib_east].Flag.Occupy.Vehicle = true;
+
+		Logic.Clear();
+		for (int i = 0; i < 8; ++i) {
+			Cell const s = bib_cell + Cell(static_cast<short>(-10 + (i & 1)), static_cast<short>(-1 + (i >> 1)));
+			Cell const g = (i == 7) ? bib_cell : (bib_cell + Cell(-1, 0));
+			UnitClass * u = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12760 + i, s);
+			u->NavCom = &Map[g];
+			u->Locomotion->Move_To(Coord(g));
+			Map[s].OccupierPtr = u;
+			Map[s].Flag.Occupy.Vehicle = true;
+			Logic.Add(u);
+		}
+
+		for (int const w : {1, 4}) {
+			recorder.WorkerThreadCalls.store(0, std::memory_order_relaxed);
+			recorder.CallOrder.clear();
+			MTRuntime::Configure(w, false, true);
+			MTPathfinder::Set_Smooth_Flow_Field_Enabled(true);
+			MTPathfinder::Notify_Map_Replaced();
+			MTPathfinder::Reset_Stats();
+			int const saved_active = GameActive;
+			GameActive = 1;
+			++Frame;
+			MTPathfinder::Precompute_Tick_Paths(Logic);
+			MTPathfinder::End_Tick();
+			GameActive = saved_active;
+
+			TEST_CHECK(recorder.WorkerThreadCalls.load() == 0 && !recorder.CallOrder.empty() && recorder.CallOrder.back() == 303,
+				"Bibbed building eastern-neighbor occupier callbacks never run in parallel regions and replay on simulation thread");
+		}
+	}
+
+	// 8I: Pre-admission unsafe callback deferral + Logic mutation safety, stale avoidance-change deferral,
+	// cached redirect order revalidation, and exceptional-exit node budget charging across serial replay.
+	{
+		// 8I-1: Unadmitted over-quota unsafe step probes never run callbacks; admitted probes fire in admission order
+		// (not Logic order) and safely retire movers deleted from Logic by an external callback.
+		clear_map_state();
+		Rebuild_Smooth_Test_Zones();
+		recorder.WorkerThreadCalls.store(0, std::memory_order_relaxed);
+		recorder.CallOrder.clear();
+		recorder.SimThread = std::this_thread::get_id();
+
+		class LogicMutatingProbeUnit final : public UnitClass
+		{
+		public:
+			SmoothCallbackRecorder * Recorder{nullptr};
+			int ProbeTag{0};
+			mutable UnitClass * VictimToDelete{nullptr};
+
+			explicit LogicMutatingProbeUnit(NoInitClass const & x) : UnitClass(x) {}
+
+			RTTIType Fetch_RTTI(void) const override
+			{
+				if (Recorder != nullptr) {
+					Recorder->Record(ProbeTag);
+				}
+				if (VictimToDelete != nullptr) {
+					Logic.Delete(VictimToDelete);
+					VictimToDelete = nullptr;
+				}
+				return UnitClass::Fetch_RTTI();
+			}
+		};
+
+		auto make_mutating_probe = [&](int id, int tag, Cell pos, UnitClass * victim) {
+			auto & raw = arena.RawBlocks.emplace_back(std::make_unique<unsigned char[]>(sizeof(LogicMutatingProbeUnit)));
+			std::memset(raw.get(), 0, sizeof(LogicMutatingProbeUnit));
+			auto * p = ::new (raw.get()) LogicMutatingProbeUnit(NoInitClass{});
+			p->Recorder = &recorder;
+			p->ProbeTag = tag;
+			p->VictimToDelete = victim;
+			p->Class = tank_type;
+			p->House = h0;
+			p->ID = id;
+			p->AbstractFlags = 7;
+			p->Strength = 400;
+			p->IsActive = true;
+			p->IsDown = true;
+			p->IsInPlayfield = true;
+			p->IsOccupyingCell = true;
+			p->CurrentPath = PATH_NONE;
+			p->CurrentMission = MISSION_GUARD;
+			p->CurrentTube = -1;
+			std::fill(std::begin(p->Path), std::end(p->Path), FACING_NONE);
+			auto * d = new DriveLocomotionClass;
+			d->Link_To_Object(p);
+			p->Locomotion = static_cast<ILocomotion *>(d);
+			p->SetLinkCount(1);
+			p->Position = Coord(pos);
+			arena.FeetToClean.push_back(p);
+			Map[pos].OccupierPtr = p;
+			Map[pos].Flag.Occupy.Vehicle = true;
+			return p;
+		};
+
+		UnitClass * victim_mover = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12803, origin + Cell(4, 10));
+		victim_mover->NavCom = &Map[origin + Cell(14, 10)];
+		victim_mover->Locomotion->Move_To(Coord(origin + Cell(14, 10)));
+		Map[origin + Cell(4, 10)].OccupierPtr = victim_mover;
+		Map[origin + Cell(4, 10)].Flag.Occupy.Vehicle = true;
+
+		make_mutating_probe(12881, 401, origin + Cell(5, 4), victim_mover);
+		make_mutating_probe(12882, 402, origin + Cell(5, 6), nullptr);
+		make_mutating_probe(12883, 999, origin + Cell(5, 8), nullptr);
+
+		// Admitted second by ID (12802) but inserted FIRST into Logic.
+		UnitClass * mover_second = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12802, origin + Cell(4, 6));
+		mover_second->Path[0] = FACING_E;
+		mover_second->Path[1] = FACING_NONE;
+		mover_second->PrimaryFacing.Set(DirType(FACING_E));
+		mover_second->NavCom = &Map[origin + Cell(14, 6)];
+		mover_second->Locomotion->Move_To(Coord(origin + Cell(14, 6)));
+		Map[origin + Cell(4, 6)].OccupierPtr = mover_second;
+		Map[origin + Cell(4, 6)].Flag.Occupy.Vehicle = true;
+
+		// Admitted first by ID (12801) but inserted SECOND into Logic.
+		UnitClass * mover_first = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12801, origin + Cell(4, 4));
+		mover_first->Path[0] = FACING_E;
+		mover_first->Path[1] = FACING_NONE;
+		mover_first->PrimaryFacing.Set(DirType(FACING_E));
+		mover_first->NavCom = &Map[origin + Cell(14, 4)];
+		mover_first->Locomotion->Move_To(Coord(origin + Cell(14, 4)));
+		Map[origin + Cell(4, 4)].OccupierPtr = mover_first;
+		Map[origin + Cell(4, 4)].Flag.Occupy.Vehicle = true;
+
+		// Unadmitted over-quota mover (ID 12890, placed FIRST in Logic before 16 lower-ID movers!).
+		UnitClass * mover_over_quota = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12890, origin + Cell(4, 8));
+		mover_over_quota->Path[0] = FACING_E;
+		mover_over_quota->Path[1] = FACING_NONE;
+		mover_over_quota->PrimaryFacing.Set(DirType(FACING_E));
+		mover_over_quota->NavCom = &Map[origin + Cell(14, 8)];
+		mover_over_quota->Locomotion->Move_To(Coord(origin + Cell(14, 8)));
+		Map[origin + Cell(4, 8)].OccupierPtr = mover_over_quota;
+		Map[origin + Cell(4, 8)].Flag.Occupy.Vehicle = true;
+
+		Logic.Clear();
+		Logic.Add(mover_over_quota);
+		Logic.Add(mover_second);
+		Logic.Add(mover_first);
+		Logic.Add(victim_mover);
+		for (int filler = 0; filler < 13; ++filler) {
+			Cell const fs = origin + Cell(static_cast<short>(4 + (filler & 1)), static_cast<short>(12 + (filler >> 1)));
+			Cell const fg = fs + Cell(10, 0);
+			UnitClass * fu = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12810 + filler, fs);
+			fu->NavCom = &Map[fg];
+			fu->Locomotion->Move_To(Coord(fg));
+			Map[fs].OccupierPtr = fu;
+			Map[fs].Flag.Occupy.Vehicle = true;
+			Logic.Add(fu);
+		}
+
+		MTRuntime::Configure(4, false, true);
+		MTPathfinder::Set_Smooth_Scale_Mode(true);
+		MTPathfinder::Set_Smooth_Path_Quota(16);
+		MTPathfinder::Set_Smooth_Flow_Field_Enabled(false);
+		MTPathfinder::Notify_Map_Replaced();
+
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		MTPathfinder::End_Tick();
+
+		bool const no_over_quota_cb = std::find(recorder.CallOrder.begin(), recorder.CallOrder.end(), 999) == recorder.CallOrder.end();
+		auto const pos_401 = std::find(recorder.CallOrder.begin(), recorder.CallOrder.end(), 401);
+		auto const pos_402 = std::find(recorder.CallOrder.begin(), recorder.CallOrder.end(), 402);
+		TEST_CHECK(recorder.WorkerThreadCalls.load() == 0
+			&& no_over_quota_cb
+			&& pos_401 != recorder.CallOrder.end()
+			&& pos_402 != recorder.CallOrder.end()
+			&& pos_401 < pos_402,
+			"Unsafe step probes skip over-quota entries, execute strictly in admission order, and survive Logic mutation");
+
+		// 8I-2: Moving-blocker SOFT/HARD prediction followed by terrain-edit zone split + avoidance NONE preserves destination.
+		clear_map_state();
+		Rebuild_Smooth_Test_Zones();
+		Cell const av_src = origin + Cell(6, 10);
+		Cell const av_nxt = origin + Cell(7, 10);
+		Cell const av_dst = origin + Cell(20, 10);
+		InfantryClass * av_walker = arena.Make_Infantry_Walker(inf_type, h0, 12830, av_src);
+		av_walker->Path[0] = FACING_E;
+		av_walker->Path[1] = FACING_NONE;
+		av_walker->NavCom = &Map[av_dst];
+		av_walker->Locomotion->Move_To(Coord(av_dst));
+		Map[av_src].OccupierPtr = av_walker;
+		Map[av_src].Flag.Occupy.Center = true;
+
+		UnitClass * av_ally = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12831, av_nxt);
+		av_ally->NavCom = &Map[origin + Cell(7, 12)];
+		av_ally->Speed = 0.5;
+		Map[av_nxt].OccupierPtr = av_ally;
+		Map[av_nxt].Flag.Occupy.Vehicle = true;
+
+		Logic.Clear();
+		Logic.Add(av_walker);
+		MTPathfinder::Set_Smooth_Path_Quota(0);
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+
+		// Mid-tick terrain edit turns av_nxt and surrounding ring into LAND_ROCK (avoidance becomes NONE + zone splits).
+		Map[av_nxt].OccupierPtr = nullptr;
+		Map[av_nxt].Flag.Occupy.Vehicle = false;
+		for (int dx = -1; dx <= 1; ++dx) {
+			for (int dy = -1; dy <= 1; ++dy) {
+				if (dx != 0 || dy != 0) {
+					Map[av_src + Cell(static_cast<short>(dx), static_cast<short>(dy))].Land = LAND_ROCK;
+				}
+			}
+		}
+		Rebuild_Smooth_Test_Zones();
+		Search.Reset();
+
+		av_walker->Locomotion->Process();
+		MTPathfinder::End_Tick();
+		TEST_CHECK(av_walker->NavCom == &Map[av_dst]
+			&& Coord(av_walker->Locomotion->Destination()) == Coord(av_dst)
+			&& static_cast<int>(av_walker->PathDelay) == 1
+			&& MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0,
+			"Stale entry with SOFT/HARD->NONE avoidance change and zone split defers and preserves walker destination");
+
+		// 8I-3: Cached frame-start building redirect does not overwrite a mid-tick MISSION_CAPTURE + TarCom order.
+		clear_map_state();
+		Rebuild_Smooth_Test_Zones();
+		InfantryTypeClass * eng_type2 = arena.Alloc<InfantryTypeClass>();
+		eng_type2->MaxStrength = 100;
+		eng_type2->Speed = SPEED_FOOT;
+		eng_type2->MZone = MZONE_INFANTRY;
+		eng_type2->MaxSpeed = static_cast<MPHType>(12);
+		eng_type2->ROT = 8;
+		eng_type2->IsEngineer = true;
+		eng_type2->DoControls = arena.Alloc<SequenceStruct>();
+
+		Cell const bldg_cell = origin + Cell(14, 10);
+		BuildingTypeClass * redir_btype = arena.Alloc<BuildingTypeClass>();
+		redir_btype->IsCaptureable = true;
+		BuildingClass * redir_bldg = arena.Alloc<BuildingClass>();
+		redir_bldg->Class = redir_btype;
+		redir_bldg->House = enemy_house;
+		redir_bldg->ID = 12840;
+		redir_bldg->AbstractFlags = 3;
+		redir_bldg->Strength = 500;
+		redir_bldg->IsActive = true;
+		redir_bldg->IsDown = true;
+		redir_bldg->Position = Coord(bldg_cell);
+		Map[bldg_cell].OccupierPtr = redir_bldg;
+		Map[bldg_cell].Flag.Occupy.Building = true;
+
+		Cell const eng2_src = origin + Cell(8, 10);
+		InfantryClass * eng2 = arena.Make_Infantry_Walker(eng_type2, h0, 12841, eng2_src);
+		eng2->CurrentMission = MISSION_MOVE;
+		eng2->NavCom = &Map[bldg_cell];
+		eng2->TarCom = nullptr;
+		eng2->Locomotion->Move_To(Coord(bldg_cell));
+		Map[eng2_src].OccupierPtr = eng2;
+		Map[eng2_src].Flag.Occupy.Center = true;
+
+		Logic.Clear();
+		Logic.Add(eng2);
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+
+		int const saved_active2 = GameActive;
+		GameActive = 1;
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+
+		// Mid-tick: engineer receives MISSION_CAPTURE and acquires redir_bldg as NavCom/TarCom.
+		eng2->CurrentMission = MISSION_CAPTURE;
+		eng2->NavCom = redir_bldg;
+		eng2->TarCom = redir_bldg;
+		bool const redir_ok = eng2->Basic_Path(bldg_cell, 0, 0);
+		bool const redir_def = MTPathfinder::Consume_Deferred_Path();
+		MTPathfinder::End_Tick();
+		GameActive = saved_active2;
+
+		TEST_CHECK(!redir_ok && redir_def
+			&& eng2->NavCom == redir_bldg
+			&& eng2->TarCom == redir_bldg,
+			"Stale frame-start nearby redirect defers instead of overwriting mid-tick engineer capture order");
+
+		// 8I-4: Exceptional worker exit charges expanded nodes and carries remaining budget into serial replay.
+		clear_map_state();
+		Cell const exp_box = origin + Cell(6, 6);
+		for (int dx = 0; dx <= 14; ++dx) {
+			for (int dy = 0; dy <= 14; ++dy) {
+				if (dx == 0 || dx == 14 || dy == 0 || dy == 14) {
+					Map[exp_box + Cell(dx, dy)].Land = LAND_ROCK;
+				} else {
+					Map[exp_box + Cell(dx, dy)].AdjacentObjectCount = 1;
+				}
+			}
+		}
+		Cell const exp_door = exp_box + Cell(14, 7);
+		Map[exp_door].Land = LAND_CLEAR;
+		Rebuild_Smooth_Test_Zones();
+
+		BuildingClass * exp_plug = arena.Alloc<BuildingClass>();
+		exp_plug->Class = arena.Alloc<BuildingTypeClass>();
+		exp_plug->House = enemy_house;
+		exp_plug->ID = 12850;
+		exp_plug->AbstractFlags = 3;
+		exp_plug->IsActive = true;
+		exp_plug->IsDown = true;
+		exp_plug->Position = Coord(exp_door);
+		Map[exp_door].OccupierPtr = exp_plug;
+		Map[exp_door].Flag.Occupy.Building = true;
+
+		// Place a non-native occupier in the far corner (13, 13) so worker A* expands >130 cells before throwing SerialPathRequired.
+		make_mutating_probe(12851, 505, exp_box + Cell(13, 13), nullptr);
+
+		UnitClass * replay_budget_u = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12852, exp_box + Cell(1, 7));
+		replay_budget_u->Path[0] = FACING_E;
+		replay_budget_u->Path[1] = FACING_NONE;
+		replay_budget_u->PrimaryFacing.Set(DirType(FACING_E));
+		UnitClass * step_enemy = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, enemy_house, 12853, exp_box + Cell(2, 7));
+		Map[exp_box + Cell(2, 7)].OccupierPtr = step_enemy;
+		Map[exp_box + Cell(2, 7)].Flag.Occupy.Vehicle = true;
+		replay_budget_u->NavCom = &Map[exp_box + Cell(20, 7)];
+		replay_budget_u->Locomotion->Move_To(Coord(exp_box + Cell(20, 7)));
+		Map[exp_box + Cell(1, 7)].OccupierPtr = replay_budget_u;
+		Map[exp_box + Cell(1, 7)].Flag.Occupy.Vehicle = true;
+
+		Logic.Clear();
+		Logic.Add(replay_budget_u);
+		MTRuntime::Configure(4, false, true);
+		MTPathfinder::Set_Smooth_Jam_Max_Nodes(256);
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		replay_budget_u->Basic_Path(exp_box + Cell(20, 7), 0, 0);
+		MTPathfinder::End_Tick();
+		TEST_CHECK(MTPathfinder::Stat_Smooth_Serial_Replay_Count() == 1
+			&& MTPathfinder::Stat_Smooth_Jam_Capped_Count() == 1,
+			"Exceptional worker exit charges expanded nodes and caps serial replay within the single 256-node budget");
+		MTPathfinder::Set_Smooth_Jam_Max_Nodes(4096);
+	}
+
+	// 8J: Cached redirect vehicle-reservation rejection, road-restricted unusable redirect fallback,
+	// and multi-entry serial probe batch validation parity.
+	{
+		// 8J-1: Mid-tick vehicle reservation (MOVE_MOVING_BLOCK) on cached redirect cell rejects stale redirect,
+		// and repeated reservation races break out through live fallback instead of retaining forever.
+		clear_map_state();
+		Rebuild_Smooth_Test_Zones();
+		Search.Reset();
+
+		Cell const occ_goal = origin + Cell(18, 10);
+		Cell const mover_src = origin + Cell(8, 10);
+		UnitClass * goal_occ = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12900, occ_goal);
+		Map[occ_goal].OccupierPtr = goal_occ;
+		Map[occ_goal].Flag.Occupy.Vehicle = true;
+
+		UnitClass * redir_u = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12901, mover_src);
+		redir_u->CurrentMission = MISSION_MOVE;
+		redir_u->NavCom = &Map[occ_goal];
+		redir_u->Locomotion->Move_To(Coord(occ_goal));
+		Map[mover_src].OccupierPtr = redir_u;
+		Map[mover_src].Flag.Occupy.Vehicle = true;
+
+		Logic.Clear();
+		Logic.Add(redir_u);
+		MTRuntime::Configure(4, false, true);
+		MTPathfinder::Set_Smooth_Scale_Mode(true);
+		MTPathfinder::Set_Smooth_Path_Quota(0);
+		MTPathfinder::Set_Smooth_Flow_Field_Enabled(false);
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+
+		bool burrow_8j = false;
+		Cell const first_nearby = MTPathfinder::Nearby_Path_Destination(redir_u, occ_goal, burrow_8j);
+		TEST_CHECK(first_nearby != CELL_NONE && first_nearby != occ_goal,
+			"Frame-start occupied-goal redirect chooses a clear nearby cell");
+
+		int const saved_active_8j = GameActive;
+		GameActive = 1;
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+
+		// Reserve first_nearby mid-tick as another moving vehicle's Head_To_Coord mark (MOVE_MOVING_BLOCK).
+		Map[first_nearby].Flag.Occupy.Vehicle = true;
+		TEST_CHECK(redir_u->Can_Enter_Cell(&Map[first_nearby]) == MOVE_MOVING_BLOCK,
+			"Vehicle reservation bit makes cached redirect cell report MOVE_MOVING_BLOCK");
+		bool const ok_t0 = redir_u->Basic_Path(occ_goal, 0, 0);
+		bool const def_t0 = MTPathfinder::Consume_Deferred_Path();
+		MTPathfinder::End_Tick();
+		TEST_CHECK(!ok_t0 && def_t0
+			&& redir_u->NavCom == &Map[occ_goal]
+			&& MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0,
+			"Mid-tick vehicle reservation on cached redirect cell defers once without assigning reserved destination");
+
+		Cell const second_nearby = MTPathfinder::Nearby_Path_Destination(redir_u, occ_goal, burrow_8j);
+		TEST_CHECK(second_nearby != CELL_NONE && second_nearby != occ_goal && second_nearby != first_nearby,
+			"Next frame-start redirect skips the vehicle-reserved cell");
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		Map[second_nearby].Flag.Occupy.Vehicle = true;
+		bool const ok_t1 = redir_u->Basic_Path(occ_goal, 0, 0);
+		bool const def_t1 = MTPathfinder::Consume_Deferred_Path();
+		MTPathfinder::End_Tick();
+		TEST_CHECK(!ok_t1 && def_t1 && redir_u->NavCom == &Map[occ_goal],
+			"Second consecutive redirect reservation race defers cleanly before reaching bypass threshold");
+
+		Cell const third_nearby = MTPathfinder::Nearby_Path_Destination(redir_u, occ_goal, burrow_8j);
+		TEST_CHECK(third_nearby != CELL_NONE && third_nearby != occ_goal
+			&& third_nearby != first_nearby && third_nearby != second_nearby,
+			"Third frame-start redirect skips all previously vehicle-reserved cells");
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		Map[third_nearby].Flag.Occupy.Vehicle = true;
+		bool const ok_t2 = redir_u->Basic_Path(occ_goal, 0, 0);
+		bool const def_t2 = MTPathfinder::Consume_Deferred_Path();
+		MTPathfinder::End_Tick();
+		GameActive = saved_active_8j;
+		TEST_CHECK(ok_t2 && !def_t2
+			&& redir_u->NavCom != &Map[first_nearby]
+			&& redir_u->NavCom != &Map[second_nearby]
+			&& redir_u->NavCom != &Map[third_nearby]
+			&& redir_u->Path[0] != FACING_NONE,
+			"Consecutive cached redirect reservation races fall back to live nearby selection and advance");
+
+		// 8J-2: Road-restricted unit (MovementRestrictedTo = LAND_ROAD) whose Nearby_Path_Destination proposes grass
+		// routes immediately through LiveFallback at Quota=0 instead of retaining PathDelay=1 forever.
+		clear_map_state();
+		UnitTypeClass * road_tank_type = arena.Alloc<UnitTypeClass>();
+		road_tank_type->MaxStrength = 400;
+		road_tank_type->Speed = SPEED_WHEEL;
+		road_tank_type->MZone = MZONE_NORMAL;
+		road_tank_type->MovementRestrictedTo = LAND_ROAD;
+		road_tank_type->MaxSpeed = static_cast<MPHType>(24);
+		road_tank_type->ROT = 8;
+
+		for (short dx = 8; dx <= 18; ++dx) {
+			Map[origin + Cell(dx, 12)].Land = LAND_ROAD;
+			Map[origin + Cell(dx, 15)].Land = LAND_ROAD;
+		}
+		Rebuild_Smooth_Test_Zones();
+		Search.Reset();
+
+		Cell const road_src = origin + Cell(8, 12);
+		Cell const road_prev = origin + Cell(17, 12);
+		Cell const road_goal = origin + Cell(18, 12);
+		UnitClass * road_occ_prev = arena.Make_Unit_With_Loco<DriveLocomotionClass>(road_tank_type, h0, 12910, road_prev);
+		Map[road_prev].OccupierPtr = road_occ_prev;
+		Map[road_prev].Flag.Occupy.Vehicle = true;
+		UnitClass * road_occ_goal = arena.Make_Unit_With_Loco<DriveLocomotionClass>(road_tank_type, h0, 12911, road_goal);
+		Map[road_goal].OccupierPtr = road_occ_goal;
+		Map[road_goal].Flag.Occupy.Vehicle = true;
+
+		UnitClass * road_u = arena.Make_Unit_With_Loco<DriveLocomotionClass>(road_tank_type, h0, 12912, road_src);
+		road_u->CurrentMission = MISSION_MOVE;
+		road_u->NavCom = &Map[road_goal];
+		road_u->Locomotion->Move_To(Coord(road_goal));
+		Map[road_src].OccupierPtr = road_u;
+		Map[road_src].Flag.Occupy.Vehicle = true;
+
+		Cell const grass_nearby = MTPathfinder::Nearby_Path_Destination(road_u, road_goal, burrow_8j);
+		TEST_CHECK(grass_nearby != CELL_NONE
+			&& Map[grass_nearby].Land_Type() == LAND_CLEAR
+			&& road_u->Can_Enter_Cell(&Map[grass_nearby]) == MOVE_NO,
+			"Nearby_Path_Destination proposes an off-road grass cell that Can_Enter_Cell rejects for road-restricted unit");
+
+		Cell const road_bldg_src = origin + Cell(8, 15);
+		Cell const road_bldg_prev = origin + Cell(17, 15);
+		Cell const road_bldg_goal = origin + Cell(18, 15);
+		UnitClass * road_bldg_occ = arena.Make_Unit_With_Loco<DriveLocomotionClass>(road_tank_type, h0, 12913, road_bldg_prev);
+		Map[road_bldg_prev].OccupierPtr = road_bldg_occ;
+		Map[road_bldg_prev].Flag.Occupy.Vehicle = true;
+		BuildingClass * road_bldg = arena.Alloc<BuildingClass>();
+		road_bldg->Class = arena.Alloc<BuildingTypeClass>();
+		road_bldg->House = h0;
+		road_bldg->ID = 12914;
+		road_bldg->AbstractFlags = 3;
+		road_bldg->IsActive = true;
+		road_bldg->IsDown = true;
+		road_bldg->Position = Coord(road_bldg_goal);
+		Map[road_bldg_goal].OccupierPtr = road_bldg;
+		Map[road_bldg_goal].Flag.Occupy.Building = true;
+
+		UnitClass * road_u2 = arena.Make_Unit_With_Loco<HoverLocomotionClass>(road_tank_type, h0, 12915, road_bldg_src);
+		road_u2->CurrentMission = MISSION_MOVE;
+		road_u2->NavCom = &Map[road_bldg_goal];
+		road_u2->Locomotion->Power_Off();
+		road_u2->Locomotion->Move_To(Coord(road_bldg_goal));
+		road_u2->Locomotion->Power_On();
+		road_u2->PathDelay = 0;
+		Map[road_bldg_src].OccupierPtr = road_u2;
+		Map[road_bldg_src].Flag.Occupy.Vehicle = true;
+
+		Logic.Clear();
+		Logic.Add(road_u);
+		Logic.Add(road_u2);
+		MTPathfinder::Set_Smooth_Path_Quota(0);
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+
+		GameActive = 1;
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		road_u->Basic_Path(road_goal, 0, 0);
+		bool const road_def1 = MTPathfinder::Consume_Deferred_Path();
+		road_u2->Basic_Path(road_bldg_goal, 0, 0);
+		bool const road_def2 = MTPathfinder::Consume_Deferred_Path();
+		MTPathfinder::End_Tick();
+		GameActive = saved_active_8j;
+		TEST_CHECK(!road_def1 && !road_def2 && MTPathfinder::Stat_Smooth_Deferred_Count() == 0,
+			"Road-restricted units with off-road Nearby_Path_Destination route immediately through LiveFallback without retention livelock");
+
+		// 8J-3: Multi-entry serial probe batch validates directly in O(N) with 1 vs 4 worker parity.
+		auto run_serial_batch = [&](int workers, std::array<FacingType, 8> & out_first_steps) -> bool {
+			clear_map_state();
+			Rebuild_Smooth_Test_Zones();
+			Search.Reset();
+			Logic.Clear();
+			std::array<UnitClass *, 8> movers{};
+			for (int i = 0; i < 8; ++i) {
+				Cell const ms = origin + Cell(4, static_cast<short>(4 + i * 2));
+				Cell const mg = origin + Cell(16, static_cast<short>(4 + i * 2));
+				Cell const mp = ms + Cell(1, 0);
+				auto & raw_p = arena.RawBlocks.emplace_back(std::make_unique<unsigned char[]>(sizeof(CallbackProbeUnit)));
+				std::memset(raw_p.get(), 0, sizeof(CallbackProbeUnit));
+				auto * probe = ::new (raw_p.get()) CallbackProbeUnit(NoInitClass{});
+				probe->Recorder = &recorder;
+				probe->ProbeTag = 700 + i;
+				probe->Class = tank_type;
+				probe->House = enemy_house;
+				probe->ID = 12930 + i;
+				probe->AbstractFlags = 7;
+				probe->Strength = 400;
+				probe->IsActive = true;
+				probe->IsDown = true;
+				probe->IsInPlayfield = true;
+				probe->IsOccupyingCell = true;
+				probe->CurrentPath = PATH_NONE;
+				probe->CurrentMission = MISSION_GUARD;
+				probe->CurrentTube = -1;
+				std::fill(std::begin(probe->Path), std::end(probe->Path), FACING_NONE);
+				auto * p_drive = new DriveLocomotionClass;
+				p_drive->Link_To_Object(probe);
+				probe->Locomotion = static_cast<ILocomotion *>(p_drive);
+				probe->SetLinkCount(1);
+				probe->Position = Coord(mp);
+				arena.FeetToClean.push_back(probe);
+				Map[mp].OccupierPtr = probe;
+				Map[mp].Flag.Occupy.Vehicle = true;
+				UnitClass * mu = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12950 + i, ms);
+				mu->Path[0] = FACING_E;
+				mu->Path[1] = FACING_NONE;
+				mu->PrimaryFacing.Set(DirType(FACING_E));
+				mu->NavCom = &Map[mg];
+				mu->Locomotion->Move_To(Coord(mg));
+				Map[ms].OccupierPtr = mu;
+				Map[ms].Flag.Occupy.Vehicle = true;
+				Logic.Add(mu);
+				movers[static_cast<std::size_t>(i)] = mu;
+			}
+			MTRuntime::Configure(workers, false, true);
+			MTPathfinder::Set_Smooth_Scale_Mode(true);
+			MTPathfinder::Set_Smooth_Path_Quota(0);
+			MTPathfinder::Set_Smooth_Flow_Field_Enabled(false);
+			MTPathfinder::Notify_Map_Replaced();
+			MTPathfinder::Reset_Stats();
+			++Frame;
+			MTPathfinder::Precompute_Tick_Paths(Logic);
+			for (int i = 0; i < 8; ++i) {
+				Cell const mg = origin + Cell(16, static_cast<short>(4 + i * 2));
+				if (!movers[static_cast<std::size_t>(i)]->Basic_Path(mg, 0, 0)) {
+					MTPathfinder::End_Tick();
+					return false;
+				}
+				out_first_steps[static_cast<std::size_t>(i)] = movers[static_cast<std::size_t>(i)]->Path[0];
+			}
+			std::uint64_t const replays = MTPathfinder::Stat_Smooth_Serial_Replay_Count();
+			std::uint64_t const fallbacks = MTPathfinder::Stat_Smooth_Serial_Fallback_Count();
+			MTPathfinder::End_Tick();
+			return replays >= 8 && fallbacks == 0;
+		};
+		std::array<FacingType, 8> steps_w1{};
+		std::array<FacingType, 8> steps_w4{};
+		TEST_CHECK(run_serial_batch(1, steps_w1) && run_serial_batch(4, steps_w4) && steps_w1 == steps_w4,
+			"Multi-entry serial probe batch completes deterministically across 1 and 4 workers with zero intra-tick fallbacks");
+
+		// 8J-4: Blocked building with all nearby approach cells reserved (Nearby_Location == CELL_NONE)
+		// preserves the original building destination instead of redirecting NavCom to CELL_NONE / (0,0).
+		clear_map_state();
+		Rebuild_Smooth_Test_Zones();
+		Search.Reset();
+
+		Cell const boxed_src = origin + Cell(8, 10);
+		Cell const boxed_bldg_cell = origin + Cell(14, 10);
+		BuildingClass * boxed_bldg = arena.Alloc<BuildingClass>();
+		boxed_bldg->Class = arena.Alloc<BuildingTypeClass>();
+		boxed_bldg->House = enemy_house;
+		boxed_bldg->ID = 12970;
+		boxed_bldg->AbstractFlags = 3;
+		boxed_bldg->IsActive = true;
+		boxed_bldg->IsDown = true;
+		boxed_bldg->Position = Coord(boxed_bldg_cell);
+		Map[boxed_bldg_cell].OccupierPtr = boxed_bldg;
+		Map[boxed_bldg_cell].Flag.Occupy.Building = true;
+
+		UnitClass * boxed_u = arena.Make_Unit_With_Loco<DriveLocomotionClass>(tank_type, h0, 12971, boxed_src);
+		boxed_u->CurrentMission = MISSION_MOVE;
+		boxed_u->NavCom = &Map[boxed_bldg_cell];
+		boxed_u->Locomotion->Move_To(Coord(boxed_bldg_cell));
+		Map[boxed_src].OccupierPtr = boxed_u;
+		Map[boxed_src].Flag.Occupy.Vehicle = true;
+
+		for (Cell const & pc : playable) {
+			if (pc != boxed_src && pc != boxed_bldg_cell) {
+				Map[pc].Flag.Occupy.Vehicle = true;
+			}
+		}
+		TEST_CHECK(MTPathfinder::Nearby_Path_Destination(boxed_u, boxed_bldg_cell, burrow_8j) == CELL_NONE,
+			"Nearby_Path_Destination returns CELL_NONE when all approach cells around building are reserved");
+
+		Logic.Clear();
+		Logic.Add(boxed_u);
+		MTPathfinder::Set_Smooth_Path_Quota(0);
+		MTPathfinder::Notify_Map_Replaced();
+		MTPathfinder::Reset_Stats();
+
+		GameActive = 1;
+		++Frame;
+		MTPathfinder::Precompute_Tick_Paths(Logic);
+		boxed_u->Basic_Path(boxed_bldg_cell, 0, 0);
+		bool const boxed_def0 = MTPathfinder::Consume_Deferred_Path();
+		MTPathfinder::End_Tick();
+		TEST_CHECK(!boxed_def0
+			&& boxed_u->NavCom == &Map[boxed_bldg_cell]
+			&& MTPathfinder::Stat_Smooth_Serial_Fallback_Count() == 0,
+			"Frame-start blocked building with Nearby_Location == CELL_NONE keeps original building NavCom with 0 fallbacks");
+
+		// Also verify live Bypass when the final 3 free approach cells around the building become reserved mid-tick.
+		Cell const free_a = origin + Cell(13, 10);
+		Cell const free_b = origin + Cell(13, 9);
+		Cell const free_c = origin + Cell(13, 11);
+		Map[free_a].Flag.Occupy.Vehicle = false;
+		Map[free_b].Flag.Occupy.Vehicle = false;
+		Map[free_c].Flag.Occupy.Vehicle = false;
+		boxed_u->PathDelay = 0;
+		boxed_u->Path[0] = FACING_NONE;
+		boxed_u->NavCom = &Map[boxed_bldg_cell];
+		for (int attempt = 0; attempt < 3; ++attempt) {
+			++Frame;
+			Cell const pick = MTPathfinder::Nearby_Path_Destination(boxed_u, boxed_bldg_cell, burrow_8j);
+			TEST_CHECK(pick != CELL_NONE, "Expected an unreserved building approach cell before mid-tick reservation");
+			MTPathfinder::Precompute_Tick_Paths(Logic);
+			Map[pick].Flag.Occupy.Vehicle = true;
+			boxed_u->Basic_Path(boxed_bldg_cell, 0, 0);
+			(void)MTPathfinder::Consume_Deferred_Path();
+			MTPathfinder::End_Tick();
+		}
+		GameActive = saved_active_8j;
+		TEST_CHECK(MTPathfinder::Nearby_Path_Destination(boxed_u, boxed_bldg_cell, burrow_8j) == CELL_NONE
+			&& boxed_u->NavCom == &Map[boxed_bldg_cell],
+			"Live fallback building redirect with Nearby_Location == CELL_NONE preserves original building NavCom");
+	}
+
+	clear_map_state();
+	TacticalMap = saved_tactical;
+	PlayerPtr = saved_player;
+	Scen = nullptr;
+	Rule = nullptr;
+	std::printf("  PASS\n");
+	return true;
+}
+
+#endif // RA2_MODERN_BUILD
+
 } // namespace
 
 int __cdecl main(void)
@@ -3510,6 +6593,13 @@ int __cdecl main(void)
 	ok = ok && Test_Worker_Pool_And_FPU();
 	ok = ok && Test_Multithreaded_Rendering_Parity();
 	ok = ok && Test_Multithreaded_Pathfinding_Determinism();
+#ifdef RA2_MODERN_BUILD
+	ok = ok && Test_Smooth_Scale_Config_Env_And_Session_Gate();
+	ok = ok && Test_Smooth_Quota_32_Fair_Round_Robin_All_Locomotors_And_Jam_Cap();
+	ok = ok && Test_Smooth_Scale_400_Unit_MultiTick_Worker_Determinism();
+	ok = ok && Test_Smooth_FlowField_EndToEnd_Parity_And_Fallback();
+	ok = ok && Test_Smooth_Scale_Review_Regressions();
+#endif
 	MTRuntime::Shutdown();
 
 	if (!ok) {
