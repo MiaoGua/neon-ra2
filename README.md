@@ -1,177 +1,169 @@
-# ra2-decomp
+# ra2new
 
-A matching decompilation of *Command & Conquer: Red Alert 2 – Yuri's Revenge*
-(`gamemd.exe` 1.001): C++ source that the original compiler builds back into the shipped
-executable, function by function.
+基于《命令与征服：红色警戒 2 – 尤里的复仇》（`gamemd.exe` 1.001）完整反编译源码构建的**现代 C++20 原生 x64 / x86 多线程引擎与 Ares / Phobos / 心灵终结兼容加速插件**。
 
-**Made with AI assistance.** Functions are matched by AI agents (Claude) working in batches
-under human direction. That does not loosen what counts as a match: a function counts only
-when the checker shows its compiled bytes equal the original's, and stand-ins such as casts
-over real objects or hard-coded addresses are rejected however well they score.
-`docs/AGENTS.md` holds the rules the agents follow and every lesson learned. Pull requests
-from people are just as welcome and go through the same checker and rules (`CONTRIBUTING.md`).
+本项目以 [ra2-decomp](https://github.com/gibbo101/ra2-decomp) 100% 字节级匹配的反编译代码树为基座：所有现代化改造均隔离在 `#ifdef RA2_MODERN_BUILD` 条件编译分支内，而 `#else` 分支完整保留原版零售二进制语义与类内存布局（`sizeof` / 虚表 / 字段偏移严格对齐）。
 
-**Status (December 2026):** every function in the game is matched or reconstructed. 3.81 MB
-of the game's 3.82 MB of engine code matches byte for byte, in 19,347 of its 19,353 functions,
-and the other 6 are hand-written assembly routines reconstructed from the executable. Each function is checked on
-its own, and `tools/exelink/` (`--hybrid --source-data --search-literals --source-resources`) links the whole executable with every matched function, data table, `.bss` extent, RTTI/vtable record, `.CRT$X*` initialiser, import record, PE debug directory and Win32 resource at its
-original address: the linked image is byte-identical to retail 1.001 across `.text`, `.rdata`, `.data` and `.rsrc` with **`0` bytes of retail fill across all four sections (`7,926,029 / 7,926,029` B = `100.00%`:** `98.44%` project source, `1.49%` toolchain libraries and `0.07%` `RC`/`CVTRES`-compiled icon/cursor art unpacked from the player's executable at build time). Across symbols, relocations and class layouts, **100.00%** of matched functions (`19,347 / 19,347`) carry non-placeholder names (`0` `FUN_*`), **`0` `DAT_*`** global placeholders, **`0` `vt_entry_*`** placeholders, **`0`** vtable slot aliases and **`0`** RTTI/class checker warnings remain, and `data/names.csv` binds 9,566 globals, statics and caller ABI aliases (**100.00%** of relocation fields verified, `0` unverified, `0` mismatching), with **`0`** functions remaining in `docs/REMATCH.md`.
-`docs/PLAN.md` has the method, and `docs/rounds/` records every batch.
+---
 
-## Getting started
+## 核心特性
 
-1. Run `tools/setup_toolchain.sh`. It fetches Visual C++ 6.0 with Service Pack 3, sets it
-   up under Wine, and clones the OpenTS TibSun archive (whose headers the build falls back
-   on) into `reference/tibsun`. It also clones [YRpp](https://github.com/Phobos-developers/YRpp)
-   and builds two local tables from it (`data/symbols.csv`, `data/layouts.csv`, needs
-   `clang`). YRpp serves only as a guide to names and layouts; nothing derived from it is
-   shipped here.
-2. Copy your Yuri's Revenge 1.001 `gamemd.exe` to `orig/gamemd.exe`. Any of these builds
-   will do; the checker puts back the few bytes the later ones changed after linking:
+### 1. 原生 x64 / x86 C++20 现代工具链构建
+- 支持 **MSVC（Visual Studio 2022 / 2026）+ CMake + Ninja** 直接编译原生 **64 位（x64）** 与 **32 位（x86）** `gamemd.exe`，默认纯 C++20 构建无需依赖 32 位旧版 MASM 或 VC6。
+- 默认启用 `/LARGEADDRESSAWARE`，x64 原生构建彻底解除 32 位地址空间上限。
+- 若存在 `orig/gamemd.exe`，构建脚本自动提取原版窗口图标与指针资源；若不存在，则自动生成合法占位资源以保证独立编译通过。
 
-   | build | size | MD5 |
-   |---|---:|---|
-   | retail CD, updated with the official 1.001 patch | 4,813,072 | `937b14db32f07ee47e92a8114ebdbdde` |
-   | The First Decade | 4,813,072 | `6604fd6f4ab71a11c708ea423dc0a29e` |
-   | Steam | 5,286,208 | `2a1307f6f57c9c492f985b4e3afb88e6` |
-3. Check one file, or everything:
+### 2. D3D11 / DXGI Flip-Model 呈现器与 144–240 FPS 插值渲染
+- **现代显示后端**（`src/present_dxgi.cpp`、`src/gpu_render.cpp`）：使用 DXGI Flip-Model 交换链与 D3D11 HLSL 着色器完成 RGB565 表面零拷贝绑定上传与硬件光标局部合成，失败时自动无感回退至 GDI。
+- **高刷子帧姿态插值**（`src/mt_interp.cpp`）：在传统模拟逻辑帧之间对单位坐标、朝向、炮塔旋转及弹体轨迹进行平滑插值，支持 `144–240+ FPS` 画面输出。
+- **高回报率鼠标防饿死消息泵**（`src/msgloop.cpp`、`src/winstub.cpp`、`src/wwmous.cpp`）：针对 `1,000–8,000 Hz` 现代电竞鼠标实现严格保序的连续 `WM_MOUSEMOVE` 合并、单次调用时间片/消息数双上限控制，并将战术帧循环中的光标重绘与 Win32 `WM_PAINT` 解耦，彻底消除移动鼠标导致的帧循环与主线程饥饿卡死。
 
-   ```sh
-   uv run tools/check.py src/house.cpp            # every annotated function in the file
-   uv run tools/check.py src/house.cpp 0x004F5190 # one function
-   uv run tools/checkall.py                       # the whole tree
-   ```
+### 3. 独立异步模拟线程（`AsyncSimThread`）与双线程池（`MTRuntime`）
+- **逻辑与 UI 解耦**（`src/mt_async_sim.cpp`、`src/mt_runtime.cpp`）：模拟主循环（`Logic.AI()`）运行在专用 `SimThread` + `SimPool` 工作线程池上；主线程（Thread 0）与独立的 `RenderPool` 在模拟帧执行期间持续响应键盘/鼠标输入、平滑卷屏、框选预览与异步快照重放（Option A+ / Option B 双缓冲回退），即使在 **4K 2000v2000** 超大规模交战下界面依然保持高帧率丝滑响应。
+- **确定性主线程检查点与输入对账**：世界锚定的框选/点击/滚轮队列在帧屏障处与实时镜头位移精确对账，跨线程 UI/音频调用通过协作式检查点安全执行。
 
-   Each function prints MATCH, or how close it came and why. A near miss prints a diff
-   with two lines of context; `CHECK_CTX=40` before the command widens it.
+### 4. 超大规模战场优化（`SmoothScale`）
+- **流场宏观导航 + 配额预算寻路队列 + 分层波前 A\***（`src/mt_flowfield.cpp`、`src/mt_pathfind.cpp`）：反向 Dijkstra 共享流场（`MTFlowField`）配合每帧配额预算队列（`MTPathQueue`）与多线程波前寻路，消除数千单位同时拥堵寻路时的单帧尖峰。
+- **多线程空间分桶索敌**（`src/mt_combat.cpp`）：按阵营与 4×4 空间网格分桶并行预筛地面威胁目标，支持扩展至 **128 阵营**（`EnableExtendedHouses`）位集同盟关系与燃料计量沙盒扩展 C ABI（`src/ra2_ext_host.cpp`）。
+- **4,096 槽体素姿态缓存与并行地表/迷雾准备**（`src/mt_render.cpp`）：缓存 VXL 体素渲染姿态切片并并行化地面图层、表面位块拷贝与视野揭开计算。
+- **每对象独立确定性随机数与深度空闲休眠**（`src/mt_world_opt.cpp`）：基于 `SplitMix64` 的每对象回合 RNG、深度 Idle Sleep 与共享弹体动画索引，大幅降低静止或待机单位的每帧轮询开销。
 
-## Layout
+### 5. Ares 3.0 / Phobos / 心灵终结（Mental Omega）兼容插件（`RA2ModernMT.dll`）
+- 针对依赖原版 32 位 `gamemd.exe` 二进制地址钩子的 Mod（如 **Ares 3.0**、**Phobos**、**Mental Omega 3.3.6**），x86 构建会额外生成独立的 Syringe 伴随加速插件 **`RA2ModernMT.dll`**（`plugins/syringe/ra2_modern_mt_dll.cpp`）。
+- 同时支持 Syringe 0.8+（PE `.syhks00` / `.syexe00` 段）与 Syringe 0.7.x（附带 `RA2ModernMT.dll.inj` 描述表），运行时自动校验内存机器码片段哈希（`InspectRetail`），与 Ares 3.0 的 1,400+ 个钩子零冲突共存，自动注入多核空间索敌、4096 槽体素缓存、并行 `DSurface`/`XSurface` 位块传输与填充、并行图层排序与视野揭开加速。
 
-- `src/`, `include/`: the reconstructed source. A marker in reccmp's format
-  (`// FUNCTION: GAMEMD 0x...`) ties each function to its address in the original.
-  `src/ra2asm/` holds the few routines the original wrote in assembly that no source
-  release contains, rebuilt from the executable; the checker prints `RECONSTRUCTED` for
-  them, never `MATCH`, and the counts list them apart. `src/resources/gamemd.rc` holds the
-  reconstructed Win32 dialog templates (98 dialogs), menus, version resource and string table.
-- `data/`: the map of the executable (`functions.csv`, `modules.csv`), what matches
-  (`progress.csv`), proven names for globals (`names.csv`), and every attempt that fell
-  short (`attempts.csv`).
-- `tools/`: the checker and its helpers.
-- `docs/`: `PLAN.md` (method, facts about the binary, status), `rounds/` (a record of
-  each round of batches and each set of merged pull requests, one file per month, newest
-  first), `AGENTS.md` (how a function is matched, and the lessons learned), `BUGS.md`
-  (bugs in the original game, kept for the match and listed for fixing later),
-  `MANIFEST.md` (the crosscheck manifest's format) and `COMMIT_GUARD.md`.
+---
 
-## Verifying a claim
+## 快速编译与测试
 
-`data/manifest.csv` lists every matched function: address, size, the decorated symbol our
-object gives it, the source file, and the SHA-256 of the original's bytes at that address
-(so you know exactly which bytes a claim covers). C++ uses Visual C++ 6.0 SP3
-(`C2.DLL` 12.00.8447) with `/O2 /Ob2 /Gr /GR /MT /DWIN32 /DNDEBUG`. Archived assembly uses
-MASM with `/c /coff /Cx`. `tools/manifest.py` regenerates the list. Disagreements with another decompilation's labels at the same
-address are welcome as issues.
+### 环境要求
+- Windows 10 / 11（64 位）
+- Visual Studio 2022 或 Visual Studio 2026（含 C++ 桌面开发工作负载、MSVC `cl.exe`、CMake 3.24+、Ninja）
+- Python 3.9+
+- 正版《红色警戒 2：尤里的复仇》1.001 游戏资源文件（编译期无需游戏资源；运行游戏需将编译产物放入游戏目录，或可选将原版 `gamemd.exe` 置于 `orig/gamemd.exe` 以提取原版图标/光标）
 
-## Contributing
+### 编译原生 x64 版本（推荐独立运行与大规模战役/遭遇战测试）
 
-Only matching work is accepted; see `CONTRIBUTING.md` before you start.
+在已加载 MSVC x64 环境的终端（或通过 `vcvars64.bat`）中执行：
 
-Read `docs/AGENTS.md` first: it says what counts as a match and what does not (no inline
-asm, hard-coded addresses or stand-in structs to force one). Turn on the commit guard
-before your first commit (`docs/COMMIT_GUARD.md`); it keeps game files and personal data
-out of history.
-
-## Credits
-
-- [dk8827](https://github.com/dk8827): matched functions in jumpjet, the capture manager,
-  house, team, foot, planning, tactical, isotype, techno, the random map generator,
-  netshare, the co-op campaign, text and subtitles, the sidebar and radar, custom dialogs
-  and load progress, cells, the display, pathfinding, the INI readers, UI commands, the
-  World Domination Tour, the dropship and score screens, bridge destruction,
-  reinforcements, spawn managers and ion blasts; brought Westwood's archived
-  assembly into the build with MASM; added the checker's completion checks and
-  function-map callbacks; wrote out natural forms that retired nine steered matches,
-  among them the default owner-draw handler's dictionary removal; and named and bound
-  globals across the audio, INI, trigger, terrain and exception code.
-- [meastes](https://github.com/meastes): matched functions in the map, VQA loading,
-  static-sound saving, Techno line drawing, the conflict-territory lookup, unit destination assignment and the random map's
-  region seeding (Create_Region_From_Cell's side cells), the lobby join's narrow-text
-  helper, Allocate_Surfaces' memory-flag helper, the opening of the isometric tile
-  drawer (Draw_Tile's lock point and y-clip test), the owner-draw control position
-  adjustment (0x0060B950), the random map's region lookup and water growth, which let
-  dk8827's region splitter match, the tactical overlay pass's named steps, and the surface
-  ellipse drawer (Draw_Ellipse), the float-then-double strength conversion of both Read_INIs and the planning
-  mode's written-out house count step, the owner-draw combo drop-down, and their exact
-  list box handler, the base of ours, with its dictionary removal and colour helpers (with them the default and track bar
-  handlers match unsteered), ported from
-  their matching decompilation
-  of Red Alert 2 ([meastes/redalert2-decomp](https://github.com/meastes/redalert2-decomp),
-  GPL-3.0-or-later), whose names also named 328 functions and 58 globals here and confirmed 8 more, placed six
-  contested audio and lobby names, and gave twin evidence for 149 data bindings.
-- [r-melvin](https://github.com/r-melvin): wrote `tools/exelink/`, the whole-executable
-  link, ported from their matching decompilation of Yuri's Revenge
-  ([r-melvin/gagarin](https://github.com/r-melvin/gagarin)), and found the duplicate
-  definitions and the padding row it exposed.
-- [mischa85](https://github.com/mischa85): named 102 functions and globals in audio, Bink,
-  the bit font, dialogs, the radar and the window stub from their byte-for-byte rebuild of
-  Red Alert 2 1.006 ([mischa85/RedAlert2](https://github.com/mischa85/RedAlert2), GPL-3.0), and, through
-  meastes' tree, 83 more.
-- [RobinDigitalPro](https://github.com/RobinDigitalPro): shared matched source and names from
-  their byte-matching rebuild of Red Alert 2 1.001
-  ([RobinDigitalPro/ra2-1001-decomp](https://github.com/RobinDigitalPro/ra2-1001-decomp) and
-  [RobinDigitalPro/ra2-decomp-help](https://github.com/RobinDigitalPro/ra2-decomp-help),
-  GPL-3.0-or-later), from which both Tunnel_AI functions' coordinate forms, the lobby join's wait-event
-  reset, Fire_At's turret facing, DSurface's unsigned char memory flag and the rocket
-  locomotor's named turn rate, coordinate, spawner and exploded/step values and the load
-  screen's briefing rectangle, nested briefing block, per-branch colours and named text area
-  Exit_Object's shipyard heading and named foot, the WDT territory reader's unbias
-  helper and the owner-draw combo box (their 1.001 port of meastes' body) are adapted and the rule that placed TechnoTypeClass's self-clearing member comes;
-  their function pairs named 48 functions here and confirmed 71 more, their sidebar Draw_It's shared row-count inline
-  made ours natural, and their tree evidenced 16 data bindings.
-
-## You need your own copy of the game
-
-This repository is **source code only**. It contains no game files: no executables, art,
-audio, maps, strings or other assets, and it never will. You must own a legal copy of
-*Red Alert 2* and *Yuri's Revenge* (for example from Steam) to build or run anything here.
-
-- **Building** reads your own `gamemd.exe`: the checker compares against it, and the resource
-  build compiles `src/resources/gamemd.rc` (`94.08%` of `.rsrc`) together with the remaining
-  copyrighted icon and cursor bitmaps (`5,836` B, `5.92%`) unpacked from your `gamemd.exe`
-  through `RC.EXE` and `CVTRES.EXE` (`0` B raw section fill).
-- **Running** the result needs your installed game for all of its data.
-
-`tools/setup_toolchain.sh` fetches Visual C++ 6.0, Service Pack 3 and the Processor Pack
-from archive.org, checks them against pinned hashes and sets them up under Wine (needs
-`curl`, `7z`, `cabextract`, `wine` and `python3`). Only MASM 6.15 and its diagnostics
-come from the Processor Pack. The C++ compiler stays at SP3.
-
-## Not affiliated with EA
-
-This is an independent, unofficial project. It is not made, endorsed or supported by
-Electronic Arts. *Command & Conquer*, *Red Alert* and *Yuri's Revenge* are trademarks of
-Electronic Arts Inc.
-
-## Licence
-
-- **Game source** (`src/`, `include/`): GNU GPL version 3 or later, in `COPYING.md`. Part
-  of it derives from source Electronic Arts released under the GPL (Command & Conquer,
-  Red Alert, Renegade, Generals) and from [OpenTS](https://github.com/OpenTS-Developers), so
-  Electronic Arts' additional terms at the end of `COPYING.md` apply to that material.
-- **Tooling and data** (everything else): MIT, in `LICENSE`.
-  `tools/permute.py` and `tools/permute_mutate.py` are adapted from the MIT-licensed
-  tools of [Byte Tactics](https://github.com/HectorBailey/byte-tactics) and keep their
-  notice.
-
-Neither licence grants any right to Electronic Arts' trademarks or to the game itself.
-
-The standalone assembly files retain the pinned archive's licence headers. C++ files in
-`src/` and `include/` start with this header; the second copyright line and the last line
-appear only when the file carries Electronic Arts or OpenTS material:
-
-```cpp
-// SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright 2026 ra2-decomp contributors
-// Copyright 2025 Electronic Arts Inc.; 2026 OpenTS contributors
-// Derived from Electronic Arts source code; EA's GPL Section 7 terms apply (COPYING.md).
+```powershell
+cmake --preset x64-release
+cmake --build --preset x64-release
+ctest --test-dir build/modern-x64-release --output-on-failure
 ```
+
+产出文件：`build/modern-x64-release/gamemd.exe`。
+
+### 编译 x86 版本与 `RA2ModernMT.dll`（用于 Syringe / Ares / Phobos / 心灵终结）
+
+在已加载 MSVC x86 环境的终端（或通过 `vcvars32.bat`）中执行：
+
+```powershell
+cmake --preset x86-release
+cmake --build --preset x86-release
+ctest --test-dir build/modern-x86-release --output-on-failure
+```
+
+产出文件：
+- `build/modern-x86-release/gamemd.exe`（现代 C++20 32 位主程序）
+- `build/modern-x86-release/RA2ModernMT.dll`（原版 1.001 + Syringe 兼容多线程插件）
+
+---
+
+## 配置说明（`RA2MD.INI` / `RA2MO.INI`）
+
+在游戏目录的 `RA2MD.INI`（心灵终结为 `RA2MO.INI`）中添加或调整 `[MultiThreading]` 段即可控制所有多线程与高刷特性（所有选项默认均已开启最优值）：
+
+```ini
+[Video]
+ScreenWidth=3840
+ScreenHeight=2160
+
+[MultiThreading]
+; 0 = 自动按 CPU 硬件线程数分配模拟与渲染线程池
+WorkerThreads=0
+RenderWorkerThreads=0
+
+; 独立异步模拟线程 + 高刷插值呈现（原生现代 gamemd.exe）
+EnableAsyncSim=true
+EnableRenderInterpolation=true
+MaxRenderFPS=144
+EnableGpuRender=true
+
+; 并行子系统开关
+EnableMultithreadedRender=true
+EnableMultithreadedPathfinding=true
+EnableMultithreadedCombat=true
+EnableParallelSight=true
+EnableIdleSleep=true
+
+; 超大规模战场平滑缩放模式（单机默认开启；联机/录像回放自动门控保证确定性）
+SmoothScaleMode=true
+SmoothPathQuota=256
+SmoothJamMaxNodes=4096
+SmoothFlowField=true
+EnableTurnRNG=true
+EnableDeepIdleSleep=true
+AllowMultiplayerSmoothScale=false
+
+; 128 阵营扩展与沙盒扩展燃料预算
+EnableExtendedHouses=true
+ExtensionFuelBudget=100000
+```
+
+常用环境变量覆盖（便于基准测试与脚本启动）：
+- `RA2_WORKER_THREADS`、`RA2_RENDER_WORKERS`、`RA2_MAX_RENDER_FPS`
+- `RA2_ASYNC_SIM=0|1`、`RA2_SMOOTH_SCALE=0|1`、`RA2_STRICT_RETAIL=1`
+
+---
+
+## 在 Mental Omega（心灵终结 3.3.x）/ Ares / Phobos 中挂载 `RA2ModernMT.dll`
+
+1. 将 `build/modern-x86-release/RA2ModernMT.dll` 复制到 Mod 根目录（与 `Syringe.exe`、`Ares.dll`、`gamemd.exe` 同级）。
+2. 若使用 **Syringe 0.7.x**（例如心灵终结自带的 `Syringe 0.7.3.0 mo`），在同目录新建 `RA2ModernMT.dll.inj`：
+   ```ini
+   6F9C7A = MTGroundScan, 6
+   6A73B1 = MTSidebarPresent, 6
+   4BB52E = MTDSurfaceBlit, 8
+   7BBDB4 = MTXSurfaceBlit, 7
+   7BB161 = MTXSurfaceFillRect, 7
+   707480 = MTVoxelCacheBlit, 6
+   5F99E0 = MTVoxelCacheReset, 5
+   551A41 = MTLayerSort, 7
+   567602 = MTRevealArea1, 5
+   567E9A = MTRevealArea3, 6
+   ```
+   （Syringe 0.8+ / Phobos 可直接识别 DLL 内的 `.syhks00` 段，无需 `.inj` 文件。）
+3. **重要**：打开 Mod 目录下的 `ddraw.ini`（以及 `Resources/cnc-ddraw.ini`），将 `singlecpu=true` 改为 **`singlecpu=false`**，并将 `maxfps=60` 调高（如 `maxfps=144`），否则 `cnc-ddraw` 会将整个游戏进程锁死在单个 CPU 核心上。
+4. 通过 `MentalOmegaClient.exe` 或 `Syringe.exe "gamemd.exe" -SPAWN -CD -SPEEDCONTROL -LOG` 启动，可在 `syringe.log` 中确认 `Recognized DLL: "RA2ModernMT.dll"` 握手成功。
+
+---
+
+## 目录结构
+
+- `src/`、`include/`：完整引擎与现代多线程子系统源码（`mt_runtime`、`mt_async_sim`、`mt_render`、`mt_interp`、`mt_pathfind`、`mt_flowfield`、`mt_combat`、`mt_world_opt`、`present_dxgi`、`gpu_render`、`ra2_ext_host`）。
+- `plugins/syringe/`：原版 1.001 + Ares / Phobos 兼容的 `RA2ModernMT.dll` Syringe 插件实现。
+- `tests/`：多线程确定性、异步模拟/高频输入风暴、流场寻路、空间索敌、渲染插值、DXGI 呈现器、Syringe 插件 ABI 及 ASM 差分测试套件（11+ 项 CTest 测试目标）。
+- `cmake/`：构建输入与资源准备脚本。
+- `tools/`、`data/`、`docs/`：上游字节级反编译校验工具（`check.py`、`checkall.py`、`exelink`）、符号映射表与提交安全守卫（`tools/hooks/guard.sh`）。
+
+---
+
+## 需自备正版游戏资源（You need your own copy of the game）
+
+本仓库**仅包含源代码与构建工具**，不包含也不会分发任何受版权保护的原版游戏二进制文件、`.mix` 资源包、美术、音频、地图或文本资产。编译后的程序需要配合你合法拥有的《命令与征服：红色警戒 2》及《尤里的复仇》（如 Steam / EA App 版本）安装目录方可运行。
+
+## 非 EA 官方项目（Not affiliated with EA）
+
+本项目为独立的非官方开源技术项目，与 Electronic Arts Inc.（艺电）无任何隶属、授权或支持关系。*Command & Conquer*、*Red Alert* 与 *Yuri's Revenge* 均为 Electronic Arts Inc. 的商标。
+
+## 上游致谢（Upstream Credits）
+
+本项目的完整反编译基座源自 [ra2-decomp](https://github.com/gibbo101/ra2-decomp) 及其贡献者与上游社区成果：
+- [gibbo101/ra2-decomp](https://github.com/gibbo101/ra2-decomp) 维护者及贡献者：[dk8827](https://github.com/dk8827)、[meastes](https://github.com/meastes)（[meastes/redalert2-decomp](https://github.com/meastes/redalert2-decomp)）、[r-melvin](https://github.com/r-melvin)（[r-melvin/gagarin](https://github.com/r-melvin/gagarin) / `tools/exelink/`）、[mischa85](https://github.com/mischa85)（[mischa85/RedAlert2](https://github.com/mischa85/RedAlert2)）、[RobinDigitalPro](https://github.com/RobinDigitalPro)（[RobinDigitalPro/ra2-1001-decomp](https://github.com/RobinDigitalPro/ra2-1001-decomp)）。
+- [OpenTS](https://github.com/OpenTS-Developers)、[YRpp](https://github.com/Phobos-developers/YRpp)（仅作名称与布局参考）以及 [Byte Tactics](https://github.com/HectorBailey/byte-tactics) 工具链。
+
+## 许可证（Licence）
+
+- **引擎与游戏源码**（`src/`、`include/`、`plugins/`）：遵循 **GNU GPL v3 或更高版本**（详见 `COPYING.md`）。部分源码派生自 Electronic Arts 依据 GPL 发布的开源代码（Command & Conquer、Red Alert、Renegade、Generals）及 [OpenTS](https://github.com/OpenTS-Developers)，适用 `COPYING.md` 末尾所列的 EA GPL 第 7 条附加条款。
+- **工具链与数据文件**（其余目录）：遵循 **MIT 许可证**（详见 `LICENSE`）。
