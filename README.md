@@ -1,6 +1,6 @@
-# ra2new
+# neon-ra2
 
-基于《命令与征服：红色警戒 2 – 尤里的复仇》（`gamemd.exe` 1.001）完整反编译源码构建的**现代 C++20 原生 x64 / x86 多线程引擎与 Ares / Phobos / 心灵终结兼容加速插件**。
+基于 [ra2new](https://github.com/MiaoGua/ra2new) 与《命令与征服：红色警戒 2 – 尤里的复仇》（`gamemd.exe` 1.001）完整反编译源码独立演进的**超大规模 4K 现代化 C++20 多线程引擎与原版心灵终结 3.3.6 解压即用加速/修复插件**。
 
 本项目以 [ra2-decomp](https://github.com/gibbo101/ra2-decomp) 100% 字节级匹配的反编译代码树为基座：所有现代化改造均隔离在 `#ifdef RA2_MODERN_BUILD` 条件编译分支内，而 `#else` 分支完整保留原版零售二进制语义与类内存布局（`sizeof` / 虚表 / 字段偏移严格对齐）。
 
@@ -124,7 +124,7 @@ ExtensionFuelBudget=100000
 
 ## 在原版心灵终结（Mental Omega 3.3.6）中解压即用
 
-1. 从 Releases 下载 **`RA2ModernMT-MentalOmega.zip`**，或在本地运行 `.\package-mo-release.ps1` 自动构建并打包。
+1. 从 [Releases](https://github.com/MiaoGua/neon-ra2/releases) 下载 **`RA2ModernMT-MentalOmega.zip`**，或在本地运行 `.\package-mo-release.ps1` 自动构建并打包。
 2. 将压缩包内的文件（`RA2ModernMT.dll`、`RA2ModernMT.dll.inj`、`RA2ModernMT.ini`）**直接解压到原版心灵终结根目录**（与 `Syringe.exe`、`Ares.dll`、`gamemd.exe` 同级）。
 3. 直接双击 `MentalOmegaClient.exe` 启动游戏即可生效：
    - 无需覆盖或修改原有的 `RA2MO.ini`、`ddraw.ini`、`Ares.dll` 或任何 `.mix` 文件（不触发客户端文件校验，删除上述 3 个文件即可无痕卸载）。

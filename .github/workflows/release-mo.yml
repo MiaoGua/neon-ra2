@@ -3,7 +3,7 @@ name: Mental Omega release
 on:
   workflow_dispatch:
   push:
-    branches: [neon-ra2]
+    branches: [main, neon-ra2]
     tags: ['v*']
 
 permissions:
@@ -45,5 +45,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: RA2ModernMT for Mental Omega ${{ github.ref_name }}
+          generate_release_notes: true
           files: build/RA2ModernMT-MentalOmega.zip
           fail_on_unmatched_files: true
