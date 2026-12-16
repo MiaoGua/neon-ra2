@@ -735,6 +735,15 @@ void UnlimitedControlAndSelect() {
     auto const &entries = extra.Entries();
     Require(entries[0].x == -3 && entries[0].y == 4 && entries[1].x == 7 && entries[1].y == -8,
             "detach changed selectable coordinates");
+    extra.SyncBaseCount(500);
+    Require(extra.Count() == 2, "base count increase dropped extra selectables");
+    // Buildings can fill the first 20 slots before MTAddSelectable sees the next frame.
+    extra.SyncBaseCount(20);
+    Require(extra.Count() == 0 && extra.ObjectAt(0) == 0, "base count decrease retained stale selectables");
+    Require(extra.Add(44, 1, 2), "could not add selectable after base count decrease");
+    extra.SyncBaseCount(0);
+    Require(extra.Count() == 0, "zero base count retained extra selectables");
+    Require(extra.Add(55, 3, 4), "could not add selectable before clear");
     extra.Clear();
     Require(extra.Count() == 0 && extra.ObjectAt(0) == 0, "clear retained extra selectables");
     constexpr auto limit = ExtraSelectableList::MaxExtra;
@@ -803,7 +812,8 @@ constexpr Signature signatures[] = {
     {walk_arrive_hook, 9, "MTWalkArrive",    {0x83, 0xF8, 0x11, 0x0F, 0x8D, 0x0C, 0x02, 0x00, 0x00}},
     {walk_clamp_hook,  7, "MTWalkStepClamp", {0x8B, 0x4D, 0x0C, 0x89, 0x44, 0x24, 0x14}},
     {mech_arrive_hook, 9, "MTMechArrive",    {0x83, 0xF8, 0x10, 0x0F, 0x8D, 0xC4, 0x02, 0x00, 0x00}},
-    {mech_clamp_hook,  7, "MTMechStepClamp", {0x8B, 0x4B, 0x0C, 0x89, 0x44, 0x24, 0x18}}
+    {mech_clamp_hook,  7, "MTMechStepClamp", {0x8B, 0x4B, 0x0C, 0x89, 0x44, 0x24, 0x18}},
+    {reset_selectables_hook, 10, "MTResetSelectables", {0xC7, 0x85, 0xB0, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}}
 };
 
 struct Interval { unsigned begin, end; };
@@ -831,7 +841,7 @@ T FileRecord(const std::vector<char> &file, std::size_t offset) {
     return value;
 }
 
-unsigned CheckExternalHookSection(const std::vector<char> &file, const char *label) {
+std::vector<unsigned> CheckExternalHookSection(const std::vector<char> &file, const char *label) {
     auto dos = FileRecord<IMAGE_DOS_HEADER>(file, 0);
     Require(dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0, "invalid external PE DOS header");
     auto pe = FileRecord<IMAGE_NT_HEADERS32>(file, static_cast<std::size_t>(dos.e_lfanew));
@@ -839,7 +849,7 @@ unsigned CheckExternalHookSection(const std::vector<char> &file, const char *lab
             "external plugin is not PE32 x86");
     std::size_t const table = static_cast<std::size_t>(dos.e_lfanew)
         + offsetof(IMAGE_NT_HEADERS32, OptionalHeader) + pe.FileHeader.SizeOfOptionalHeader;
-    unsigned checked = 0;
+    std::vector<unsigned> addresses;
     for (unsigned n = 0; n < pe.FileHeader.NumberOfSections; ++n) {
         auto s = FileRecord<IMAGE_SECTION_HEADER>(file, table + n * sizeof(IMAGE_SECTION_HEADER));
         if (std::memcmp(s.Name, ".syhks00", 8) != 0) continue;
@@ -859,11 +869,11 @@ unsigned CheckExternalHookSection(const std::vector<char> &file, const char *lab
                     throw std::runtime_error(msg);
                 }
             }
-            ++checked;
+            addresses.push_back(addr);
         }
     }
-    Require(checked > 0, "external DLL contains no .syhks00 hook records");
-    return checked;
+    Require(!addresses.empty(), "external DLL contains no .syhks00 hook records");
+    return addresses;
 }
 
 void VerifyExternalHookBufferSelfTest() {
@@ -894,11 +904,11 @@ void VerifyExternalHookBufferSelfTest() {
     };
     write_rec(0, 0x00551A30, 6);
     write_rec(1, 0x006F398E, 6);
-    Require(CheckExternalHookSection(mock, "mock-clean") == 2, "clean external .syhks00 rejected");
+    Require(CheckExternalHookSection(mock, "mock-clean").size() == 2, "clean external .syhks00 rejected");
 
     write_rec(0, infantry_draw_hook - 5, 5);
     write_rec(1, infantry_draw_hook + 6, 5);
-    Require(CheckExternalHookSection(mock, "mock-adjacent") == 2, "adjacent infantry hooks collided");
+    Require(CheckExternalHookSection(mock, "mock-adjacent").size() == 2, "adjacent infantry hooks collided");
     for (unsigned addr : {dsurface_blit_hook + 4u, infantry_draw_hook - 4u, infantry_draw_hook + 5u}) {
         write_rec(1, addr, 5);
         bool caught = false;
@@ -911,10 +921,10 @@ void VerifyExternalHookBufferSelfTest() {
     }
 }
 
-bool RetailBytes(const fs::path &path) {
+std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
     if (!fs::exists(path)) {
         std::puts("Retail image absent, skipped on-disk signatures");
-        return false;
+        return {};
     }
     std::ifstream in(path, std::ios::binary);
     std::vector<char> file{std::istreambuf_iterator<char>(in), {}};
@@ -971,9 +981,45 @@ bool RetailBytes(const fs::path &path) {
         std::uint32_t hash = 2166136261u;
         for (unsigned i = 0; i < s.Misc.VirtualSize; ++i)
             hash = (hash ^ static_cast<unsigned char>(file[s.PointerToRawData + i])) * 16777619u;
-        return hash == 0x42056010 || hash == 0x177F7D86;
+        if (hash == 0x42056010 || hash == 0x177F7D86) return s;
+        return {};
     }
     throw std::runtime_error("retail .text missing");
+}
+
+void CheckPatchedRetail(const void *mapped, const IMAGE_SECTION_HEADER &section,
+                        const std::vector<unsigned> &external_hooks, const std::string &label) {
+    auto const *image = static_cast<const unsigned char *>(mapped);
+    auto const *start = image + section.VirtualAddress;
+    unsigned const text_va = retail_image_base + section.VirtualAddress;
+    std::vector<unsigned char> code(start, start + section.Misc.VirtualSize);
+    auto patch = [&](unsigned va) {
+        constexpr unsigned char jump[] = {0xE9, 0x00, 0x00, 0x00, 0x00};
+        unsigned const offset = va - text_va;
+        Require(offset <= code.size() && sizeof(jump) <= code.size() - offset, "hook outside retail .text");
+        std::memcpy(code.data() + offset, jump, sizeof(jump));
+    };
+    for (auto const &sig : signatures) patch(sig.address);
+    for (unsigned va : external_hooks) patch(va);
+
+    auto bytes = [&](unsigned va) -> const unsigned char * {
+        unsigned const offset = va - text_va;
+        return offset < code.size() ? code.data() + offset : image + (va - retail_image_base);
+    };
+    auto const paths = InspectRetail(PluginSettings{}, [&](unsigned begin, unsigned end, unsigned hash) {
+        for (unsigned va = begin; va < end; ++va) hash = (hash ^ *bytes(va)) * 16777619u;
+        return hash;
+    }, [&](unsigned va) {
+        unsigned word;
+        std::memcpy(&word, bytes(va), sizeof(word));
+        return word;
+    });
+    Require(paths.targeting && paths.whole_loop && paths.zone_filter && paths.sidebar
+            && paths.dsurface_blit && paths.xsurface_blit && paths.xsurface_fill && paths.voxel_cache
+            && paths.bullet_voxel_cache && paths.detach_bullet_fast && paths.ionblast_draw
+            && paths.bullet_create_fast && paths.infantry_draw_fast && paths.unlimited_control
+            && paths.unlimited_select && paths.arcing_fix && paths.fast_walk_fix,
+            ("InspectRetail disabled required features with " + label).c_str());
 }
 
 // Exercise the retail scorer's early exits with small, resource-free virtual methods.
@@ -1035,8 +1081,11 @@ void RetailBenchmark(const fs::path &path) {
             "modified zone lookup did not disable just the zone filter");
     Require(inspect_cfg(defaults, 0x646E90u).Mask() == (original_paths.Mask() & ~(1u << 20)),
             "modified mission code did not disable just unlimited control");
-    Require(inspect_cfg(defaults, 0x6D9EF6u).Mask() == (original_paths.Mask() & ~(1u << 21)),
-            "modified selectable code did not disable just unlimited selection");
+    for (unsigned va : {0x6DA665u, 0x6DA66Eu})
+        Require(inspect_cfg(defaults, va, true).unlimited_select, "Ares GroupAs disabled unlimited selection");
+    for (unsigned va : {0x6D9EF6u, reset_selectables_hook - 1u, reset_selectables_hook + 10u, 0x6DA664u, 0x6DA66Fu})
+        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1u << 21)),
+                "modified selectable code did not disable just unlimited selection");
     Require(inspect_cfg(defaults, 0x48A8D7u).Mask() == (original_paths.Mask() & ~(1u << 22)),
             "modified projectile pitch code did not disable just the arcing fix");
     Require(inspect_cfg(defaults, 0x75BD30u).Mask() == (original_paths.Mask() & ~(1u << 23)),
@@ -1263,8 +1312,9 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
     Require(inspect_mod != nullptr && inspect_mod(nullptr, 0) == 0, "MTSyringeInspectModule export missing");
     fs::remove(L".\\RA2MD.INI");
     fs::remove(L".\\RA2MO.INI");
-    bool const has_retail = RetailBytes(retail);
-    if (has_retail) {
+    auto const retail_text = RetailBytes(retail);
+    Require(retail_text || external_dlls.empty(), "external hook inspection requires a recognized retail image");
+    if (retail_text) {
         auto mapped = LoadLibraryExW(retail.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
         Require(mapped != nullptr, "could not map retail image for DLL inspection");
         auto const mapped_base = reinterpret_cast<const void *>(reinterpret_cast<std::uintptr_t>(mapped) & ~3u);
@@ -1279,6 +1329,15 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         expected.unlimited_control = expected.unlimited_select = expected.arcing_fix = expected.fast_walk_fix = true;
         Require(expected.Mask() == 0xFFFFFDu && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
                 "DLL MTSyringeInspectModule disabled retail gamemd.exe features");
+        for (const auto &ext : external_dlls) {
+            Require(fs::exists(ext), "external Syringe plugin DLL not found");
+            std::ifstream in(ext, std::ios::binary);
+            std::vector<char> ext_bytes{std::istreambuf_iterator<char>(in), {}};
+            auto const label = ext.filename().string();
+            auto const hooks = CheckExternalHookSection(ext_bytes, label.c_str());
+            CheckPatchedRetail(mapped_base, *retail_text, hooks, label);
+            std::printf("Verified 0 hook overlaps against %s (%zu .syhks00 entries)\n", label.c_str(), hooks.size());
+        }
         Require(inspect_mod(mapped_base, 123) == 0, "DLL MTSyringeInspectModule accepted wrong file size");
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableMultithreadedRender", L"false", L".\\RA2MD.INI") != FALSE,
                 "INI render disable write failed");
@@ -1317,15 +1376,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         FreeLibrary(mapped);
     }
     Require(FreeLibrary(handle) != FALSE, "DLL unload failed");
-    if (has_retail) RetailBenchmark(retail);
-    for (const auto &ext : external_dlls) {
-        Require(fs::exists(ext), "external Syringe plugin DLL not found");
-        std::ifstream in(ext, std::ios::binary);
-        std::vector<char> ext_bytes{std::istreambuf_iterator<char>(in), {}};
-        auto const label = ext.filename().string();
-        unsigned const n = CheckExternalHookSection(ext_bytes, label.c_str());
-        std::printf("Verified 0 hook overlaps against %s (%u .syhks00 entries)\n", label.c_str(), n);
-    }
+    if (retail_text) RetailBenchmark(retail);
 }
 #endif
 }

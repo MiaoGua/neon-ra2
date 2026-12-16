@@ -72,7 +72,8 @@ extern "C" {
         {walk_arrive_hook, 9, "MTWalkArrive"},
         {walk_clamp_hook, 7, "MTWalkStepClamp"},
         {mech_arrive_hook, 9, "MTMechArrive"},
-        {mech_clamp_hook, 7, "MTMechStepClamp"}
+        {mech_clamp_hook, 7, "MTMechStepClamp"},
+        {reset_selectables_hook, 10, "MTResetSelectables"}
     };
     extern __declspec(allocate(".syexe00")) const SyringeHost MTRetailHost = {0x098465B3, "gamemd"};
 }
@@ -662,13 +663,17 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTQueueAIMulti(SyringeRegister
     return 0;
 }
 
+extern "C" __declspec(dllexport) unsigned __cdecl MTResetSelectables(SyringeRegisters *r) {
+    if (r && r->origin == reset_selectables_hook && Features().unlimited_select) {
+        g_ExtraSelect.Clear();
+    }
+    return 0;
+}
+
 extern "C" __declspec(dllexport) unsigned __cdecl MTAddSelectable(SyringeRegisters *r) {
     if (!r || r->origin != add_selectable_hook || !Features().unlimited_select || !r->ECX || !r->ESP) return 0;
     int const sel_count = Read<int>(r->ECX, 0xDB0);
-    if (sel_count == 0) {
-        g_ExtraSelect.Clear();
-        return 0;
-    }
+    g_ExtraSelect.SyncBaseCount(sel_count);
     if (sel_count < 500) return 0;
 
     Address const obj = Read<Address>(r->ESP, 4);
@@ -691,10 +696,9 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTDetachSelectable(SyringeRegi
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTRubberBandExtra(SyringeRegisters *r) {
     if (!r || r->origin != rubber_band_extra_hook || !Features().unlimited_select || !r->ECX) return 0;
-    if (Read<int>(r->ECX, 0xDB0) == 0) {
-        g_ExtraSelect.Clear();
-        return 0;
-    }
+    int const sel_count = Read<int>(r->ECX, 0xDB0);
+    g_ExtraSelect.SyncBaseCount(sel_count);
+    if (sel_count == 0) return 0;
     int const sx = Read<int>(r->ECX, 0xD90), sy = Read<int>(r->ECX, 0xD94);
     int const ex = Read<int>(r->ECX, 0xD98), ey = Read<int>(r->ECX, 0xD9C);
     int const x0 = std::min(sx, ex), x1 = std::max(sx, ex);
@@ -710,10 +714,9 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTRubberBandExtra(SyringeRegis
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTSelectAtExtra(SyringeRegisters *r) {
     if (!r || r->origin != select_at_extra_hook || !Features().unlimited_select || !r->EBP || !r->ESP) return 0;
-    if (Read<int>(r->EBP, 0xDB0) == 0) {
-        g_ExtraSelect.Clear();
-        return 0;
-    }
+    int const sel_count = Read<int>(r->EBP, 0xDB0);
+    g_ExtraSelect.SyncBaseCount(sel_count);
+    if (sel_count == 0) return 0;
     if (g_ExtraSelect.Count() == 0) return 0;
 
     unsigned bestdist = Read<unsigned>(r->ESP, 0x10);
@@ -741,10 +744,9 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTSelectAtExtra(SyringeRegiste
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTSelectTheseExtra(SyringeRegisters *r) {
     if (!r || r->origin != select_these_extra_hook || !Features().unlimited_select || !r->EBP || !r->ESP) return 0;
-    if (Read<int>(r->EBP, 0xDB0) == 0) {
-        g_ExtraSelect.Clear();
-        return 0;
-    }
+    int const sel_count = Read<int>(r->EBP, 0xDB0);
+    g_ExtraSelect.SyncBaseCount(sel_count);
+    if (sel_count == 0) return 0;
     if (g_ExtraSelect.Count() == 0) return 0;
     Address const rect_ptr = Read<Address>(r->ESP, 0x18);
     Address const callback = Read<Address>(r->ESP, 0x1C);
@@ -792,9 +794,9 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTSelectTheseExtra(SyringeRegi
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTSelectableCount(SyringeRegisters *r) {
     if (!r || r->origin != selectable_count_hook || !Features().unlimited_select || !r->ECX) return 0;
-    int const base_cnt = Read<int>(r->ECX, 0xDB0);
-    if (base_cnt == 0) g_ExtraSelect.Clear();
-    r->EAX = static_cast<unsigned>(base_cnt + static_cast<int>(g_ExtraSelect.Count()));
+    int const sel_count = Read<int>(r->ECX, 0xDB0);
+    g_ExtraSelect.SyncBaseCount(sel_count);
+    r->EAX = static_cast<unsigned>(sel_count + static_cast<int>(g_ExtraSelect.Count()));
     return 0x006DC426u;
 }
 

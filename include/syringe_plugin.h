@@ -82,6 +82,7 @@ inline constexpr std::uint32_t outlist_mission6_hook = 0x646FD2u;
 inline constexpr std::uint32_t outlist_techno_hook = 0x6FFE55u;
 inline constexpr std::uint32_t queue_ai_normal_hook = 0x647586u;
 inline constexpr std::uint32_t queue_ai_multi_hook = 0x6475C8u;
+inline constexpr std::uint32_t reset_selectables_hook = 0x6D3D21u;
 inline constexpr std::uint32_t add_selectable_hook = 0x6D9EF0u;
 inline constexpr std::uint32_t detach_selectable_hook = 0x6DA564u;
 inline constexpr std::uint32_t rubber_band_extra_hook = 0x6DA14Bu;
@@ -304,13 +305,17 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(queue_ai_normal_hook + 7, queue_ai_multi_hook) == 0x17F393CEu
         && span(queue_ai_multi_hook + 5, 0x6475D6u) == 0x0C8AF98Du;
     p.unlimited_select = s.EffectiveUnlimitedSelect()
+        && span(0x6D3D10u, reset_selectables_hook) == 0x3D062DD7u
+        && span(reset_selectables_hook + 10, 0x6D3D40u) == 0x85BC1C8Cu
         && span(add_selectable_hook + 6, 0x6D9F7Bu) == 0x1BC1DEEEu
         && span(0x6DA560u, detach_selectable_hook) == 0x2D77A712u
         && span(detach_selectable_hook + 5, 0x6DA5B0u) == 0xE8F5D1C3u
         && span(0x6DA080u, rubber_band_extra_hook) == 0x6C9AB73Cu
         && span(0x6DA380u, select_at_extra_hook) == 0x513E6723u
         && span(select_at_extra_hook + 5, 0x6DA510u) == 0x088A0847u
-        && span(0x6DA5C0u, select_these_extra_hook) == 0x54B0AB1Du
+        // Ares 3.0 can replace the ten GroupAs bytes without disabling selection.
+        && span(0x6DA5C0u, 0x6DA665u) == 0x8E466AC1u
+        && span(0x6DA66Fu, select_these_extra_hook) == 0xC30DD1B8u
         && span(selectable_count_hook + 6, 0x6DC427u) == 0x460B3072u
         && span(selectable_object_hook + 7, 0x6DC441u) == 0x2A6194B7u;
     p.arcing_fix = s.EffectiveArcingFix()
@@ -479,11 +484,20 @@ struct SelectableEntry {
 
 class ExtraSelectableList {
     std::vector<SelectableEntry> entries_;
+    int last_base_ = 0;
 
 public:
     static constexpr std::size_t MaxExtra = 32268;
 
-    void Clear() { entries_.clear(); }
+    void Clear() {
+        entries_.clear();
+        last_base_ = 0;
+    }
+
+    void SyncBaseCount(int base_count) {
+        if (base_count == 0 || base_count < last_base_) Clear();
+        last_base_ = base_count;
+    }
 
     bool Add(std::uintptr_t object, int x, int y) {
         if (!object || entries_.size() >= MaxExtra) return false;
