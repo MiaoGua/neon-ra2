@@ -40,6 +40,7 @@ extern "C" {
 extern "C" {
     extern __declspec(allocate(".syhks00")) const SyringeHook MTSyringeHooks[] = {
         {ground_hook, 6, "MTGroundScan"},
+        {ground_spiral_hook, 6, "MTGroundSpiralSkip"},
         {sidebar_hook, 6, "MTSidebarPresent"},
         {dsurface_blit_hook, 8, "MTDSurfaceBlit"},
         {xsurface_blit_hook, 7, "MTXSurfaceBlit"},
@@ -144,6 +145,8 @@ PluginSettings ReadSettings() {
     s.arcing_fix = flag(L"EnableArcingFix", true);
     s.fast_walk_fix = flag(L"EnableFastWalkFix", true);
     s.ground_frame_cache = flag(L"EnableGroundFrameCache", true);
+    s.ground_spiral_fast = flag(L"EnableGroundSpiralFast", true);
+    s.ground_tile_cache = flag(L"EnableGroundTileCache", true);
     s.smooth_path_budget = flag(L"EnableSmoothPathBudget", true);
     for (auto file : {mo, md, mt}) {
         s.workers = static_cast<int>(GetPrivateProfileIntW(section, L"WorkerThreads", s.workers, file));
@@ -205,6 +208,14 @@ RetailPaths InspectMappedModule(Address mapped_base, std::uint64_t disk_size, co
 static std::atomic<bool> g_AutoMultiCore{true};
 static PathBudgetTracker g_PathBudget;
 static thread_local GroundFrameCache g_GroundCache;
+static thread_local GroundTileCache g_TileCache;
+static thread_local int g_TileCacheLastFrame = -1;
+static thread_local bool g_GroundBusy = false;
+
+struct GroundScanGuard {
+    GroundScanGuard() { g_GroundBusy = true; }
+    ~GroundScanGuard() { g_GroundBusy = false; }
+};
 
 void EnsureMultiCoreAffinity(bool enabled, bool final_pass) {
     static std::atomic<bool> unlocked{false};
@@ -237,7 +248,8 @@ const RetailPaths &Features() {
             || paths.bullet_voxel_cache || paths.detach_bullet_fast || paths.ionblast_draw
             || paths.bullet_create_fast || paths.infantry_draw_fast
             || paths.unlimited_control || paths.unlimited_select || paths.arcing_fix || paths.fast_walk_fix
-            || paths.ground_frame_cache || paths.smooth_path_budget) {
+            || paths.ground_frame_cache || paths.ground_spiral_fast || paths.ground_tile_cache
+            || paths.smooth_path_budget) {
             HMODULE pinned{};
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                     reinterpret_cast<LPCWSTR>(&MTSyringeHooks), &pinned)) {
@@ -424,6 +436,38 @@ GroundFrameEntry ReadGroundFrameEntry(Address vec, int index) {
             static_cast<std::uint8_t>(owner), rtti, flags};
 }
 
+template<class Work>
+void ParallelGround(int count, int workers, Work work) {
+    if (workers > 1 && !MTRuntime::In_Parallel_Region()) {
+        MTRuntime::Parallel_For(count, GroundGrain(count, workers), [&](int begin, int end, int) {
+            work(begin, end);
+        });
+    } else {
+        work(0, count);
+    }
+}
+
+Address EnsureGroundFrameCache(int frame, int count, int workers) {
+    if (frame < g_TileCacheLastFrame) g_TileCache.Clear();
+    g_TileCacheLastFrame = frame;
+    Address const vec = Read<Address>(technos, 4);
+    if (!vec || count <= 0 || Read<int>(technos, 0x10) != count) {
+        g_GroundCache.Invalidate();
+        return 0;
+    }
+    Address const first = Read<Address>(vec);
+    Address const mid = Read<Address>(vec, static_cast<unsigned>(count / 2) * 4u);
+    Address const last = Read<Address>(vec, static_cast<unsigned>(count - 1) * 4u);
+    if (g_GroundCache.Matches(frame, count, vec, first, mid, last)) return vec;
+    bool const ready = g_GroundCache.Build(frame, count, vec, first, mid, last,
+        [vec](int i) { return ReadGroundFrameEntry(vec, i); },
+        [workers](int n, auto work) {
+            if (n >= 256) ParallelGround(n, workers, work);
+            else work(0, n);
+        });
+    return ready ? vec : 0;
+}
+
 using QueryInt = int (__thiscall *)(Address);
 using QueryType = Address (__thiscall *)(Address);
 using CombatDamage = int (__thiscall *)(Address, int);
@@ -431,35 +475,38 @@ using HumanPlayer = bool (__thiscall *)(Address);
 using CanTarget = bool (__thiscall *)(Address, int, int, int, Address, int &, int, Address);
 
 struct GroundScan {
-    Address attacker, stack;
-    int method, mask, zone;
+    Address attacker, stack, attacker_tclass;
+    int method, mask, zone, range;
     Address coord;
     bool controlled, enemy_only;
     bool check_rtti, require_discovered, check_zone;
     int attacker_mzone;
     BestTarget<Address> best;
 
-    explicit GroundScan(const SyringeRegisters &r)
-        : attacker(r.ESI), stack(r.ESP), method(Read<int>(stack, 0x70)), mask(Read<int>(stack, 0x14)),
-          zone(Read<int>(stack, 0x3C)), coord(r.EBP),
+    explicit GroundScan(const SyringeRegisters &r, Address spiral_type = 0, Address spiral_coord = 0)
+        : attacker(r.ESI), stack(r.ESP),
+          attacker_tclass(spiral_type ? spiral_type : Method<QueryType>(attacker, 0x84)(attacker)),
+          method(Read<int>(stack, 0x70)), mask(Read<int>(stack, 0x14)),
+          zone(spiral_type ? -1 : Read<int>(stack, 0x3C)), range(spiral_type ? Read<int>(stack, 0x2C) : -1),
+          coord(spiral_type ? spiral_coord : r.EBP),
           controlled(Read<unsigned char>(stack, 0x13) != 0), enemy_only(Read<unsigned char>(stack, 0x78) != 0),
           best{Read<Address>(stack, 0x20), Read<int>(stack, 0x1C)} {
         check_rtti = (mask & 2) == 0;
         Address const attacker_house = Read<Address>(attacker, 0x21C);
         require_discovered = Read<int>(0x00A8B238) == 0 && attacker_house
             && reinterpret_cast<HumanPlayer>(0x0050B6F0)(attacker_house);
-        check_zone = Features().zone_filter && zone >= 0;
-        attacker_mzone = check_zone ? Read<int>(Method<QueryType>(attacker, 0x84)(attacker), 0x5B4) : -1;
+        check_zone = Features().zone_filter && zone >= 0 && attacker_tclass;
+        attacker_mzone = check_zone ? Read<int>(attacker_tclass, 0x5B4) : -1;
         if (static_cast<unsigned>(attacker_mzone) >= 12u) check_zone = false;
     }
 
     static int Count() { return Read<int>(technos, 0x10); }
     static Address ObjectAt(int i) { return Read<const Address *>(technos, 4)[i]; }
 
-    bool InZone(int x, int y) const {
+    int QueryZone(int x, int y) const {
         short cell[2] = {static_cast<short>(x >> 8), static_cast<short>(y >> 8)};
-        using QueryZone = int (__thiscall *)(Address, const short *, int, bool);
-        return reinterpret_cast<QueryZone>(0x0056D230)(0x0087F7E8, cell, attacker_mzone, false) == zone;
+        using QueryZoneFn = int (__thiscall *)(Address, const short *, int, bool);
+        return reinterpret_cast<QueryZoneFn>(0x0056D230)(0x0087F7E8, cell, attacker_mzone, false);
     }
 
     GroundCandidate Describe(Address object) const {
@@ -485,15 +532,14 @@ struct GroundScan {
             return c;
         }
         if (check_zone && (rtti == 1 || rtti == 15) && Read<unsigned char>(object, 0x8C) == 0) {
-            c.skip = !InZone(c.x, c.y);
+            c.skip = QueryZone(c.x, c.y) != zone;
         }
         return c;
     }
 
     bool AllowsFriendly() const {
         if (controlled || Read<unsigned char>(attacker, 0x298)) return true;
-        auto type = Method<QueryType>(attacker, 0x84)(attacker);
-        if (Read<unsigned char>(type, 0x6C0)) return true;
+        if (!attacker_tclass || Read<unsigned char>(attacker_tclass, 0x6C0)) return true;
         if (reinterpret_cast<CombatDamage>(0x6F3970)(attacker, -1) < 0) return true;
         return !reinterpret_cast<HumanPlayer>(0x50B730)(Read<Address>(attacker, 0x21C))
             && Method<QueryInt>(attacker, 0x2C)(attacker) == 15
@@ -509,21 +555,136 @@ struct GroundScan {
                                    (method & 0x4000) != 0, enemy_only, Read<int>(house, 0x5600));
     }
 
-    void Score(Address object) {
-        best.Consider(object, [&](Address candidate, int &value) {
-            return reinterpret_cast<CanTarget>(0x6F7CA0)(attacker, method, mask, -1, candidate, value, zone, coord);
-        });
+    void Score(Address object);
+
+    unsigned Finish() const {
+        Write(stack, best.object, 0x20);
+        Write(stack, best.score, 0x1C);
+        return 0x006F9DA1u;
     }
 
     unsigned Resume(SyringeRegisters &r, int index) const {
-        Write(stack, best.object, 0x20);
-        Write(stack, best.score, 0x1C);
+        Finish();
         if (index >= Read<int>(technos, 0x10)) return 0x6F9DA1;
         r.EBX = index;
         r.EBP = coord;
         return 0x6F9C7A;
     }
 };
+
+void ScoreWithTop(GroundScan &scan, Address object, GroundTileCache::TopCollector *top, int index = -1) {
+    int val = 0;
+    if (!reinterpret_cast<CanTarget>(0x6F7CA0)(scan.attacker, scan.method, scan.mask, scan.range,
+                                               object, val, scan.zone, scan.coord)) return;
+    if (val > scan.best.score) scan.best = {object, val};
+    if (top) top->Add(object, val, index);
+}
+
+void GroundScan::Score(Address object) {
+    ScoreWithTop(*this, object, nullptr);
+}
+
+unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int frame, int count,
+                         int pad_radius = -1) {
+    auto const relations = scan.Relations();
+    if (!relations) return 0;
+    auto const owners = relations->permitted & (scan.AllowsFriendly() ? ~0u : ~relations->allied);
+    bool const spiral = pad_radius >= 0;
+    int const cx = spiral ? Read<short>(r.ESP, 0x58) : Read<int>(scan.attacker, 0x9C) >> 8;
+    int const cy = spiral ? Read<short>(r.ESP, 0x5A) : Read<int>(scan.attacker, 0xA0) >> 8;
+    auto unchanged = [&] { return GroundScan::Count() == count && Read<Address>(technos, 4) == vec; };
+    if (!unchanged()) {
+        g_GroundCache.Invalidate();
+        return 0;
+    }
+    if (spiral && !g_GroundCache.HasAnyInCellBox(owners, cx, cy, pad_radius)) return 0x006F9DA1u;
+
+    auto eligible = [&](const GroundFrameEntry &e) {
+        if (e.object == scan.attacker) return false;
+        if (spiral && (std::abs((e.x >> 8) - cx) > pad_radius || std::abs((e.y >> 8) - cy) > pad_radius)) {
+            return false;
+        }
+        if (scan.check_rtti && e.rtti && ((1u << e.rtti) & static_cast<unsigned>(scan.mask)) == 0) return false;
+        if (scan.require_discovered && e.rtti != 2 && (e.flags & 2u) == 0) return false;
+        if (!spiral && (scan.method & 0x9000) != 0 && e.rtti != 6) return false;
+        if (scan.check_zone && (e.rtti == 1 || e.rtti == 15) && (e.flags & 1u) == 0) {
+            return g_GroundCache.CachedZone(scan.attacker_mzone, e.index, e.x, e.y,
+                [&](int x, int y) { return scan.QueryZone(x, y); }) == scan.zone;
+        }
+        return true;
+    };
+    auto current = [&](const GroundFrameEntry &e) {
+        return unchanged() && Read<Address>(vec, static_cast<unsigned>(e.index) * 4u) == e.object;
+    };
+    auto live = [](Address object) {
+        return Read<int>(object, 0x6C) > 0 && !Read<unsigned char>(object, 0x81)
+            && Read<unsigned char>(object, 0x3D5) != 0;
+    };
+
+    int const st = Read<int>(0x00A8B238);
+    bool const use_tile = Features().ground_tile_cache && (st == 0 || st == 5) && scan.attacker_tclass
+        && !Read<unsigned char>(scan.attacker_tclass, 0x6B0) && (spiral || !scan.best.object);
+    GroundTileCache::Key key{};
+    GroundTileCache::TopCollector top;
+    if (use_tile) {
+        Address const house = Read<Address>(scan.attacker, 0x21C);
+        if (!house) return 0;
+        key = {Read<int>(house, 0x30), scan.attacker_tclass, scan.method, scan.mask, scan.zone,
+               scan.range, cx >> 2, cy >> 2, scan.enemy_only, spiral};
+        auto const *hit = scan.best.object ? nullptr : g_TileCache.Find(key, frame);
+        if (hit) {
+            auto const previous = scan.best;
+            auto const &indices = g_TileCache.TargetIndices(key);
+            for (unsigned i = 0; i < hit->count; ++i) {
+                // A target must still occupy its original Technos slot before it can be read.
+                auto const *e = g_GroundCache.EntryAt(indices[i]);
+                if (!e || e->object != hit->targets[i] || !(owners & (1u << e->owner)) || !eligible(*e)) continue;
+                if (!current(*e)) {
+                    g_GroundCache.Invalidate();
+                    return 0;
+                }
+                if (!live(e->object)) continue;
+                ScoreWithTop(scan, e->object, nullptr);
+                if (!current(*e)) {
+                    g_GroundCache.Invalidate();
+                    return 0;
+                }
+            }
+            Address const tclass = scan.attacker_tclass;
+            int const vhp_scan = Read<int>(tclass, 0x394);
+            Address const best_obj = scan.best.object;
+            if (best_obj && scan.best.score > previous.score
+                && (vhp_scan == 0 || Read<int>(best_obj, 0x70) > 0)) {
+                return spiral ? scan.Finish() : scan.Resume(r, count);
+            }
+            scan.best = previous;
+        }
+    }
+
+    bool mutated = false, resume_current = false;
+    int next = g_GroundCache.VisitHousesOrdered(owners, [&](const GroundFrameEntry &e) {
+        if (!eligible(e)) return true;
+        if (!current(e)) {
+            mutated = resume_current = true;
+            return false;
+        }
+        if (!live(e.object)) return true;
+        ScoreWithTop(scan, e.object, use_tile ? &top : nullptr, e.index);
+        if (!unchanged()) {
+            mutated = true;
+            return false;
+        }
+        return true;
+    });
+    if (next < 0) return 0;
+    if (mutated || !unchanged()) {
+        g_GroundCache.Invalidate();
+        if (spiral) return 0;
+        return scan.Resume(r, next - static_cast<int>(resume_current));
+    }
+    if (use_tile && top.count) g_TileCache.Store(key, frame, top);
+    return spiral ? scan.Finish() : scan.Resume(r, count);
+}
 
 // Resume before the native friendship branch so modified friendly-fire and layer rules still run.
 unsigned CheckOwner(SyringeRegisters &r) {
@@ -1016,83 +1177,58 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTDrivePathDelay2(SyringeRegis
     return 0;
 }
 
+extern "C" __declspec(dllexport) unsigned __cdecl MTGroundSpiralSkip(SyringeRegisters *r) {
+    if (!r || r->origin != ground_spiral_hook || !Features().ground_spiral_fast || !r->ESI || !r->ESP) return 0;
+    int const crange = Read<int>(r->ESP, 0x38);
+    if (crange < 2 || crange > INT32_MAX - 32768 - 6 || g_GroundBusy) return 0;
+    Address const attacker = r->ESI;
+    if (!RetailTechnoTable(attacker)) return 0;
+    GroundScanGuard guard;
+    Address const tclass = Method<QueryType>(attacker, 0x84)(attacker);
+    if (!tclass || Read<unsigned char>(tclass, 0x6B0) != 0) return 0;
+
+    Address const house = Read<Address>(attacker, 0x21C);
+    if (!house) return 0;
+    bool const human = reinterpret_cast<HumanPlayer>(0x0050B730)(house);
+    if (!human && Read<Address>(r->ESP, 0x20) == 0) {
+        Address const rules = Read<Address>(0x008871E0);
+        int const diff = Read<int>(house, 0x184);
+        if (!rules || static_cast<unsigned>(diff) >= 3u
+            || Read<unsigned char>(rules, 0x1581u + static_cast<unsigned>(diff) * 0x50u) != 0) return 0;
+    }
+
+    EnsureMultiCoreAffinity(g_AutoMultiCore.load(std::memory_order_relaxed), true);
+    int const frame = Read<int>(0x00A8ED84);
+    int const count = GroundScan::Count();
+    int const workers = MTRuntime::Is_Combat_Enabled() ? MTRuntime::Worker_Count() : 1;
+    Address const vec = EnsureGroundFrameCache(frame, count, workers);
+    if (!vec) return 0;
+    int zero_coord[3]{};
+    GroundScan scan(*r, tclass, reinterpret_cast<Address>(zero_coord));
+    return ScanGroundFrame(*r, scan, vec, frame, count, crange + 6);
+}
+
 extern "C" __declspec(dllexport) unsigned __cdecl MTGroundScan(SyringeRegisters *r) {
     const auto &features = Features();
-    if (!r || r->origin != ground_hook || !features.targeting) return 0;
+    if (!r || r->origin != ground_hook || !features.targeting || !r->ESI || !r->ESP) return 0;
     EnsureMultiCoreAffinity(g_AutoMultiCore.load(std::memory_order_relaxed), true);
     if (!features.whole_loop || r->EBX != 0 || !RetailTechnoTable(r->ESI)) {
         return features.owner_check ? CheckOwner(*r) : 0;
     }
     int const count = Read<int>(technos, 0x10);
-    if (count <= 0 || (count < 64 && !features.ground_frame_cache)) return 0;
-    static thread_local bool busy = false;
-    if (busy) return 0;
-    busy = true;
-    struct Reset { bool &flag; ~Reset() { flag = false; } } reset{busy};
+    if (count <= 0 || (count < 64 && !features.ground_frame_cache) || g_GroundBusy) return 0;
+    GroundScanGuard guard;
     GroundScan scan(*r);
     int const workers = MTRuntime::Is_Combat_Enabled() ? MTRuntime::Worker_Count() : 1;
-    int const grain = GroundGrain(count, workers);
-    auto parallel = [&](int n, auto work) {
-        if (workers > 1 && !MTRuntime::In_Parallel_Region()) {
-            MTRuntime::Parallel_For(n, grain, [&](int begin, int end, int) { work(begin, end); });
-        } else {
-            work(0, n);
-        }
-    };
     if (features.ground_frame_cache) {
         int const frame = Read<int>(0x00A8ED84);
-        Address const vec = Read<Address>(technos, 4);
-        if (!vec) {
-            g_GroundCache.Invalidate();
-            return 0;
-        }
-        Address const first = Read<Address>(vec, 0);
-        Address const mid = Read<Address>(vec, static_cast<unsigned>(count / 2) * 4u);
-        Address const last = Read<Address>(vec, static_cast<unsigned>(count - 1) * 4u);
-        bool ready = g_GroundCache.Matches(frame, count, vec, first, mid, last);
-        if (!ready) {
-            ready = g_GroundCache.Build(frame, count, vec, first, mid, last,
-                [vec](int i) { return ReadGroundFrameEntry(vec, i); },
-                [&](int n, auto work) {
-                    if (n >= 256) parallel(n, work);
-                    else work(0, n);
-                });
-        }
-        if (ready) {
-            auto const relations = scan.Relations();
-            if (!relations) return 0;
-            auto const owners = relations->permitted & (scan.AllowsFriendly() ? ~0u : ~relations->allied);
-            bool resume_current = false;
-            int next = g_GroundCache.VisitHousesOrdered(owners, [&](const GroundFrameEntry &e) {
-                if (e.object == scan.attacker) return true;
-                if (scan.check_rtti && e.rtti != 0 && ((1u << e.rtti) & static_cast<unsigned>(scan.mask)) == 0) {
-                    return true;
-                }
-                if (scan.require_discovered && e.rtti != 2 && (e.flags & 2u) == 0) return true;
-                if ((scan.method & 0x9000) != 0 && e.rtti != 6) return true;
-                if (scan.check_zone && (e.rtti == 1 || e.rtti == 15) && (e.flags & 1u) == 0
-                    && !scan.InZone(e.x, e.y)) return true;
-
-                if (Read<int>(technos, 0x10) != count || Read<Address>(technos, 4) != vec
-                    || Read<Address>(vec, static_cast<unsigned>(e.index) * 4u) != e.object) {
-                    g_GroundCache.Invalidate();
-                    resume_current = true;
-                    return false;
-                }
-                if (Read<unsigned char>(e.object, 0x81) != 0 || Read<int>(e.object, 0x6C) == 0) return true;
-                scan.Score(e.object);
-                if (Read<int>(technos, 0x10) != count) {
-                    g_GroundCache.Invalidate();
-                    return false;
-                }
-                return true;
-            });
-            if (resume_current) --next;
-            return scan.Resume(*r, next);
-        }
+        Address const vec = EnsureGroundFrameCache(frame, count, workers);
+        if (vec) return ScanGroundFrame(*r, scan, vec, frame, count);
+        if (!Read<Address>(technos, 4) || GroundScan::Count() != count) return 0;
     }
     static thread_local GroundIndex snapshot;
-    int const next = ScanGround(snapshot, scan, features.stable, features.stable, parallel);
+    int const next = ScanGround(snapshot, scan, features.stable, features.stable,
+        [workers](int n, auto work) { ParallelGround(n, workers, work); });
     return next < 0 ? 0 : scan.Resume(*r, next);
 }
 

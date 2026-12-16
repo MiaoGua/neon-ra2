@@ -62,6 +62,7 @@ static_assert(offsetof(SyringeHook, hook_name) == 8 && offsetof(SyringeHost, hos
 namespace ra2mt {
 
 inline constexpr std::uint32_t ground_hook = 0x006F9C7A;
+inline constexpr std::uint32_t ground_spiral_hook = 0x6F93A1u;
 inline constexpr std::uint32_t sidebar_hook = 0x006A73B1;
 inline constexpr std::uint32_t dsurface_blit_hook = 0x004BB52E;
 inline constexpr std::uint32_t xsurface_blit_hook = 0x007BBDB4;
@@ -174,6 +175,8 @@ struct PluginSettings {
     bool smooth_path_budget = true;
     int path_budget_us = 3500;
     int path_min_quota = 16;
+    bool ground_spiral_fast = true;
+    bool ground_tile_cache = true;
 
     bool EffectiveTargeting() const { return enable_combat && targeting; }
     bool EffectiveOwnerCheck() const { return EffectiveTargeting() && owner_check; }
@@ -194,6 +197,8 @@ struct PluginSettings {
     bool EffectiveArcingFix() const { return arcing_fix; }
     bool EffectiveFastWalkFix() const { return fast_walk_fix; }
     bool EffectiveGroundFrameCache() const { return enable_combat && targeting && ground_frame_cache; }
+    bool EffectiveGroundSpiralFast() const { return EffectiveGroundFrameCache() && ground_spiral_fast; }
+    bool EffectiveGroundTileCache() const { return EffectiveGroundFrameCache() && ground_tile_cache; }
     bool EffectiveSmoothPathBudget() const { return smooth_path_budget; }
 };
 
@@ -211,6 +216,8 @@ struct RetailPaths {
     bool fast_walk_fix = false;
     bool ground_frame_cache = false;
     bool smooth_path_budget = false;
+    bool ground_spiral_fast = false;
+    bool ground_tile_cache = false;
 
     bool AnyParallel() const {
         return whole_loop || sidebar || dsurface_blit || xsurface_blit || xsurface_fill
@@ -230,7 +237,8 @@ struct RetailPaths {
             | (std::uint32_t(infantry_draw_fast) << 18) | (std::uint32_t(zone_filter) << 19)
             | (std::uint32_t(unlimited_control) << 20) | (std::uint32_t(unlimited_select) << 21)
             | (std::uint32_t(arcing_fix) << 22) | (std::uint32_t(fast_walk_fix) << 23)
-            | (std::uint32_t(ground_frame_cache) << 24) | (std::uint32_t(smooth_path_budget) << 25);
+            | (std::uint32_t(ground_frame_cache) << 24) | (std::uint32_t(smooth_path_budget) << 25)
+            | (std::uint32_t(ground_spiral_fast) << 26) | (std::uint32_t(ground_tile_cache) << 27);
     }
 };
 
@@ -244,6 +252,10 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
     p.owner_check = p.targeting && s.EffectiveOwnerCheck();
     p.whole_loop = p.targeting && span(ground_hook + 6, 0x6F9DA1) == 0x3964124D;
     p.ground_frame_cache = p.whole_loop && s.EffectiveGroundFrameCache();
+    p.ground_spiral_fast = p.ground_frame_cache && s.EffectiveGroundSpiralFast()
+        && span(0x6F9388u, ground_spiral_hook) == 0x65A1375Fu
+        && span(ground_spiral_hook + 6, 0x6F93D0u) == 0x04EB7F01u;
+    p.ground_tile_cache = p.ground_frame_cache && s.EffectiveGroundTileCache();
     p.zone_filter = p.whole_loop && span(0x56D230u, 0x56D385u) == 0x838A4DD5u;
     p.stable = p.whole_loop && span(0x6F7CA0, 0x6F8960) == 0x7F0B39DD
         && span(0x7E1608, 0x811074) == 0x23795907;
@@ -611,6 +623,9 @@ class GroundFrameCache {
     bool valid_ = false;
     std::array<std::vector<GroundFrameEntry>, 32> by_house_;
     std::vector<GroundFrameEntry> scratch_;
+    std::array<std::array<std::uint64_t, 16>, 32> tile_mask_{};
+    mutable std::array<std::vector<std::int16_t>, 12> zone_cache_;
+    mutable std::uint16_t zone_ready_mask_ = 0;
 
 public:
     bool Matches(int frame, int count, std::uintptr_t vec, std::uintptr_t first,
@@ -619,7 +634,16 @@ public:
             && cached_first_ == first && cached_mid_ == mid && cached_last_ == last;
     }
 
-    void Invalidate() { valid_ = false; }
+    void Invalidate() {
+        valid_ = false;
+        zone_ready_mask_ = 0;
+    }
+
+    const GroundFrameEntry *EntryAt(int index) const {
+        if (!valid_ || index < 0 || index >= cached_count_) return nullptr;
+        auto const &entry = scratch_[static_cast<std::size_t>(index)];
+        return entry.index == index ? &entry : nullptr;
+    }
 
     template<class Read, class Parallel>
     bool Build(int frame, int count, std::uintptr_t vec, std::uintptr_t first, std::uintptr_t mid,
@@ -649,8 +673,14 @@ public:
 
             // Scattering after the workers finish keeps each house in Technos order.
             for (auto &house : by_house_) house.clear();
+            tile_mask_.fill({});
             for (auto const &entry : scratch_) {
-                if (entry.index >= 0) by_house_[entry.owner].push_back(entry);
+                if (entry.index < 0) continue;
+                by_house_[entry.owner].push_back(entry);
+                int const tx = std::clamp(entry.x >> 11, 0, 31);
+                int const ty = std::clamp(entry.y >> 11, 0, 31);
+                int const bit = (ty << 5) | tx;
+                tile_mask_[entry.owner][bit >> 6] |= UINT64_C(1) << (bit & 63);
             }
         } catch (...) {
             return false;
@@ -663,6 +693,39 @@ public:
         cached_last_ = last;
         valid_ = true;
         return true;
+    }
+
+    bool HasAnyInCellBox(std::uint32_t owner_mask, int cx, int cy, int pad_radius) const {
+        if (!valid_ || !owner_mask || pad_radius < 0) return false;
+        int const tx0 = std::clamp((cx - pad_radius) >> 3, 0, 31);
+        int const tx1 = std::clamp((cx + pad_radius) >> 3, 0, 31);
+        int const ty0 = std::clamp((cy - pad_radius) >> 3, 0, 31);
+        int const ty1 = std::clamp((cy + pad_radius) >> 3, 0, 31);
+        auto const row_mask = ((UINT64_C(1) << (tx1 - tx0 + 1)) - 1) << tx0;
+        for (; owner_mask; owner_mask &= owner_mask - 1) {
+            auto const &tiles = tile_mask_[std::countr_zero(owner_mask)];
+            for (int ty = ty0; ty <= ty1; ++ty) {
+                if (tiles[ty >> 1] & (row_mask << ((ty & 1) * 32))) return true;
+            }
+        }
+        return false;
+    }
+
+    template<class Query>
+    int CachedZone(int mzone, int index, int x, int y, Query query) const {
+        if (!valid_ || static_cast<unsigned>(mzone) >= 12u
+            || static_cast<unsigned>(index) >= static_cast<unsigned>(cached_count_)) return query(x, y);
+        if ((zone_ready_mask_ & (1u << mzone)) == 0) {
+            try {
+                zone_cache_[mzone].assign(static_cast<std::size_t>(cached_count_), std::int16_t(-2));
+            } catch (...) {
+                return query(x, y);
+            }
+            zone_ready_mask_ |= static_cast<std::uint16_t>(1u << mzone);
+        }
+        std::int16_t &slot = zone_cache_[mzone][static_cast<std::size_t>(index)];
+        if (slot == -2) slot = static_cast<std::int16_t>(query(x, y));
+        return slot;
     }
 
     template<class Visit>
@@ -686,6 +749,91 @@ public:
             if (++cursor.current == cursor.end) cursor = cursors[--active];
         }
         return cached_count_;
+    }
+};
+
+class GroundTileCache {
+public:
+    struct Key {
+        int house;
+        std::uintptr_t tclass;
+        int method, mask, zone, range;
+        int tx, ty;
+        bool enemy_only, spiral;
+        bool operator==(const Key &) const = default;
+    };
+
+    struct Slot {
+        Key key;
+        int frame = -1000;
+        std::uint8_t count = 0;
+        std::array<std::uintptr_t, 4> targets{};
+    };
+
+    struct TopCollector {
+        std::uint8_t count = 0;
+        std::array<std::uintptr_t, 4> targets{};
+        std::array<int, 4> scores{};
+        std::array<int, 4> indices{};
+
+        void Add(std::uintptr_t target, int score, int index = -1) {
+            if (!target || (count == targets.size() && score <= scores.back())) return;
+            std::size_t pos = 0;
+            while (pos < count && targets[pos] != target) ++pos;
+            if (pos < count) {
+                if (score <= scores[pos]) return;
+            } else if (pos == targets.size()) {
+                --pos;
+            } else {
+                ++count;
+            }
+            while (pos > 0 && score > scores[pos - 1]) {
+                targets[pos] = targets[pos - 1];
+                scores[pos] = scores[pos - 1];
+                indices[pos] = indices[pos - 1];
+                --pos;
+            }
+            targets[pos] = target;
+            scores[pos] = score;
+            indices[pos] = index;
+        }
+    };
+
+    const Slot *Find(const Key &key, int frame, int max_age = 2) const {
+        auto const &slot = slots_[Index(key)];
+        return slot.count > 0 && frame >= slot.frame && std::int64_t(frame) - slot.frame <= max_age
+            && slot.key == key ? &slot : nullptr;
+    }
+
+    const std::array<int, 4> &TargetIndices(const Key &key) const {
+        return indices_[Index(key)];
+    }
+
+    void Store(const Key &key, int frame, const TopCollector &top) {
+        if (!top.count) return;
+        auto const index = Index(key);
+        slots_[index] = {key, frame, top.count, top.targets};
+        indices_[index] = top.indices;
+    }
+
+    void Clear() { slots_.fill({}); }
+
+private:
+    std::array<Slot, 256> slots_{};
+    std::array<std::array<int, 4>, 256> indices_{};
+
+    static unsigned Index(const Key &key) {
+        auto hash = static_cast<std::uint32_t>(key.tclass);
+        auto mix = [&](int value) { hash = (hash ^ static_cast<std::uint32_t>(value)) * 16777619u; };
+        mix(key.house);
+        mix(key.method);
+        mix(key.mask);
+        mix(key.zone);
+        mix(key.range);
+        mix(key.tx);
+        mix(key.ty);
+        mix(static_cast<int>(key.enemy_only) | (static_cast<int>(key.spiral) << 1));
+        return (hash ^ (hash >> 16)) & 255u;
     }
 };
 
