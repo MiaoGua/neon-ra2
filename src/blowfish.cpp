@@ -15,6 +15,7 @@
 #include "iblowfish.h"
 #endif
 #ifdef RA2_MODERN_BUILD
+#include "blitblit.h"
 #include <cstdint>
 #include <cstring>
 #include <intrin.h>
@@ -82,14 +83,23 @@ bool Bit_Blit(Surface & dest, Rect const & dcliprect, Rect const & ddrect, Surfa
 		return(false);
 	}
 
+#ifdef RA2_MODERN_BUILD
+	bool const color_only = (dynamic_cast<ColorOnlyBlitter const *>(&blitter) != nullptr);
+	if (!color_only && AlphaBuffer != NULL) {
+#else
 	if (AlphaBuffer != NULL) {
+#endif
 		Point2D pt = dcliprect.Top_Left() + drect.Top_Left();
 		pt.Y -= AlphaBuffer->Bounds.Y;
 		abuffer_offset = AlphaBuffer->Get_Buffer_Offset(pt);
 		warp_offset = ((pt.Y ^ pt.X) & 1) | ((pt.Y & 1) << 1);
 	}
 
+#ifdef RA2_MODERN_BUILD
+	if (!color_only && DepthBuffer != NULL) {
+#else
 	if (DepthBuffer != NULL) {
+#endif
 		Point2D pt = dcliprect.Top_Left() + drect.Top_Left();
 		pt.Y -= DepthBuffer->Bounds.Y;
 		zbuffer_offset = DepthBuffer->Get_Buffer_Offset(pt);
@@ -130,10 +140,18 @@ bool Bit_Blit(Surface & dest, Rect const & dcliprect, Rect const & ddrect, Surfa
 	} else {
 		int sstride = source.Stride();
 		int dstride = dest.Stride();
+#ifdef RA2_MODERN_BUILD
+		if (!color_only && DepthBuffer != NULL) {
+#else
 		if (DepthBuffer != NULL) {
+#endif
 			zbuffer_pitch = DepthBuffer->Get_Buffer_Width();
 		}
+#ifdef RA2_MODERN_BUILD
+		if (!color_only && AlphaBuffer != NULL) {
+#else
 		if (AlphaBuffer != NULL) {
+#endif
 			abuffer_pitch = AlphaBuffer->Get_Buffer_Width();
 		}
 		if (overlapped) {
@@ -143,21 +161,23 @@ bool Bit_Blit(Surface & dest, Rect const & dcliprect, Rect const & ddrect, Surfa
 			abuffer_pitch = -abuffer_pitch;
 			sbuffer = ((char*)sbuffer) + (srect.Height-1) * source.Stride();
 			dbuffer = ((char*)dbuffer) + (drect.Height-1) * dest.Stride();
-			if (DepthBuffer != NULL) {
 #ifdef RA2_MODERN_BUILD
+			if (!color_only && DepthBuffer != NULL) {
 				zbuffer_offset = (zbuffer_offset + static_cast<uintptr_t>(2 * srect.Height)) - static_cast<uintptr_t>(2 * DepthBuffer->Get_Buffer_Width());
 				zbuffer_offset = DepthBuffer->Wrap_Overflow(zbuffer_offset);
 #else
+			if (DepthBuffer != NULL) {
 				zbuffer_offset = (zbuffer_offset + 2 * srect.Height) - 2 * DepthBuffer->Get_Buffer_Width();
 				zbuffer_offset = DepthBuffer->Wrap_Overflow(zbuffer_offset);
 #endif
 				current_z -= srect.Height - 1;
 			}
-			if (AlphaBuffer != NULL) {
 #ifdef RA2_MODERN_BUILD
+			if (!color_only && AlphaBuffer != NULL) {
 				abuffer_offset = (abuffer_offset + static_cast<uintptr_t>(2 * srect.Height)) - static_cast<uintptr_t>(2 * AlphaBuffer->Get_Buffer_Width());
 				abuffer_offset = AlphaBuffer->Wrap_Overflow(abuffer_offset);
 #else
+			if (AlphaBuffer != NULL) {
 				abuffer_offset = (abuffer_offset + 2 * srect.Height) - 2 * AlphaBuffer->Get_Buffer_Width();
 				abuffer_offset = AlphaBuffer->Wrap_Overflow(abuffer_offset);
 #endif
@@ -174,11 +194,12 @@ bool Bit_Blit(Surface & dest, Rect const & dcliprect, Rect const & ddrect, Surfa
 				}
 				dbuffer = (void*)(((char*)dbuffer) + dstride);
 				sbuffer = (void*)(((char*)sbuffer) + sstride);
-				if (DepthBuffer != NULL) {
 #ifdef RA2_MODERN_BUILD
+				if (!color_only && DepthBuffer != NULL) {
 					zbuffer_offset += static_cast<uintptr_t>(static_cast<intptr_t>(2 * zbuffer_pitch));
 					zbuffer_offset = DepthBuffer->Wrap_Underflow(zbuffer_offset);
 #else
+				if (DepthBuffer != NULL) {
 					zbuffer_offset += 2 * zbuffer_pitch;
 					zbuffer_offset = DepthBuffer->Wrap_Underflow(zbuffer_offset);
 #endif
@@ -188,11 +209,12 @@ bool Bit_Blit(Surface & dest, Rect const & dcliprect, Rect const & ddrect, Surfa
 						z_fraction -= z_step_numerator;
 					}
 				}
-				if (AlphaBuffer != NULL) {
 #ifdef RA2_MODERN_BUILD
+				if (!color_only && AlphaBuffer != NULL) {
 					abuffer_offset += static_cast<uintptr_t>(static_cast<intptr_t>(2 * abuffer_pitch));
 					abuffer_offset = AlphaBuffer->Wrap_Underflow(abuffer_offset);
 #else
+				if (AlphaBuffer != NULL) {
 					abuffer_offset += 2 * abuffer_pitch;
 					abuffer_offset = AlphaBuffer->Wrap_Underflow(abuffer_offset);
 #endif
@@ -208,11 +230,12 @@ bool Bit_Blit(Surface & dest, Rect const & dcliprect, Rect const & ddrect, Surfa
 				warp_offset ^= 3;
 				dbuffer = (void*)(((char*)dbuffer) + dstride);
 				sbuffer = (void*)(((char*)sbuffer) + sstride);
-				if (DepthBuffer != NULL) {
 #ifdef RA2_MODERN_BUILD
+				if (!color_only && DepthBuffer != NULL) {
 					zbuffer_offset += static_cast<uintptr_t>(static_cast<intptr_t>(2 * zbuffer_pitch));
 					zbuffer_offset = DepthBuffer->Wrap_Overflow(zbuffer_offset);
 #else
+				if (DepthBuffer != NULL) {
 					zbuffer_offset += 2 * zbuffer_pitch;
 					zbuffer_offset = DepthBuffer->Wrap_Overflow(zbuffer_offset);
 #endif
@@ -222,11 +245,12 @@ bool Bit_Blit(Surface & dest, Rect const & dcliprect, Rect const & ddrect, Surfa
 						z_fraction -= z_step_numerator;
 					}
 				}
-				if (AlphaBuffer != NULL) {
 #ifdef RA2_MODERN_BUILD
+				if (!color_only && AlphaBuffer != NULL) {
 					abuffer_offset += static_cast<uintptr_t>(static_cast<intptr_t>(2 * abuffer_pitch));
 					abuffer_offset = AlphaBuffer->Wrap_Overflow(abuffer_offset);
 #else
+				if (AlphaBuffer != NULL) {
 					abuffer_offset += 2 * abuffer_pitch;
 					abuffer_offset = AlphaBuffer->Wrap_Overflow(abuffer_offset);
 #endif

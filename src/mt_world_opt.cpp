@@ -5,6 +5,9 @@
 
 #include "mt_world_opt.h"
 #include "mt_combat.h"
+#include "mt_pathfind.h"
+#include "mt_runtime.h"
+#include "mt_stage_prof.h"
 #include "_logic.h"
 #include "_map.h"
 #include "_rules.h"
@@ -14,15 +17,20 @@
 #include "building.h"
 #include "builtype.h"
 #include "bullet.h"
+#include "bullettype.h"
+#include "weapon.h"
 #include "cell.h"
 #include "drive.h"
 #include "dsurface.h"
+#include "geometry.h"
 #include "globals.h"
 #include "house.h"
 #include "houstype.h"
 #include "infantry.h"
 #include "infatype.h"
 #include "ini.h"
+#include "inline.h"
+#include "logic.h"
 #include "map.h"
 #include "psystype.h"
 #include "rules.h"
@@ -42,9 +50,11 @@
 #include <bit>
 #include <cctype>
 #include <climits>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <iterator>
 #include <mutex>
 #include <string_view>
 #include <type_traits>
@@ -190,7 +200,7 @@ void const * Read_Vtable(void const * object) noexcept
 bool Is_Native_Terrain(ObjectClass const * obj)
 {
 	// Cache only the native MSVC vtable. Subclasses can override AI with the same game RTTI.
-	static void const * native_vtable = nullptr;
+	static thread_local void const * native_vtable = nullptr;
 	void const * const vtable = Read_Vtable(obj);
 	if (native_vtable) return vtable == native_vtable;
 	if (&typeid(*obj) != &typeid(TerrainClass)) return false;
@@ -219,6 +229,18 @@ template<int DriveLocomotionClass::* Field> struct BindDriveTrackNumber {
 	friend int DriveLocomotionClass::* Access_Field(DriveTrackNumberTag) { return Field; }
 };
 template struct BindDriveTrackNumber<&DriveLocomotionClass::TrackNumber>;
+
+struct DriveSpeedAccumTag { friend int DriveLocomotionClass::* Access_Field(DriveSpeedAccumTag); };
+template<int DriveLocomotionClass::* Field> struct BindDriveSpeedAccum {
+	friend int DriveLocomotionClass::* Access_Field(DriveSpeedAccumTag) { return Field; }
+};
+template struct BindDriveSpeedAccum<&DriveLocomotionClass::SpeedAccum>;
+
+struct DriveTurretLockedDownTag { friend bool DriveLocomotionClass::* Access_Field(DriveTurretLockedDownTag); };
+template<bool DriveLocomotionClass::* Field> struct BindDriveTurretLockedDown {
+	friend bool DriveLocomotionClass::* Access_Field(DriveTurretLockedDownTag) { return Field; }
+};
+template struct BindDriveTurretLockedDown<&DriveLocomotionClass::IsTurretLockedDown>;
 
 struct DriveDestTag { friend Coord DriveLocomotionClass::* Access_Field(DriveDestTag); };
 template<Coord DriveLocomotionClass::* Field> struct BindDriveDest {
@@ -304,33 +326,134 @@ bool Valid_Map_Coord(Coord const & pos) noexcept
 	return idx >= 0 && idx < Map.Array.Length() && Map.Array[idx] != nullptr;
 }
 
-bool Can_Techno_Shared_Sleep(TechnoClass const & tech, TechnoTypeClass const * tclass, RTTIType kind, int & wake_frame)
+inline bool Has_Idle_Mission(TechnoClass const & tech)
+{
+	return (tech.CurrentMission == MISSION_SLEEP || tech.CurrentMission == MISSION_HARMLESS ||
+		tech.CurrentMission == MISSION_GUARD) && tech.MissionQueue == MISSION_NONE && tech.TarCom == nullptr;
+}
+
+inline bool Waiting_Target_Strictly_Out_Of_Range(TechnoClass const & tech, TechnoTypeClass const * tclass,
+	RTTIType kind, long long & out_max_r)
+{
+	if (!tech.TarCom || (kind != RTTI_UNIT && kind != RTTI_INFANTRY)) return false;
+	auto const & foot = static_cast<FootClass const &>(tech);
+	if (tech.Arm.Value() != 0 || foot.IsOnBridge || foot.DirectRockerLinkedUnit != nullptr) return false;
+	if (tech.SpawnManager != nullptr || tech.TemporalTargetingMe != nullptr) return false;
+	if (tech.Cloak != UNCLOAKED || tech.BeingWarpedOut || tech.WarpingOut) return false;
+	if (foot.LocomotorTarget != nullptr || foot.TemporalImUsing != nullptr || foot.Transporter != nullptr ||
+		foot.InOpenToppedTransport || foot.BunkerLinkedItem != nullptr) return false;
+	if (tclass->HasMultipleTurrets() || tclass->IsGattling) return false;
+
+	int wslot = 0;
+	if (kind == RTTI_UNIT) {
+		auto const & unit = static_cast<UnitClass const &>(tech);
+		auto const * const type = static_cast<UnitTypeClass const *>(tclass);
+		if (type->DeployFire || type->DeployToFire || type->DeploysInto != nullptr) return false;
+		if (type->Weapons[1].Weapon || type->EliteWeapons[1].Weapon) return false;
+		if (unit.IsFiring || unit.DeathCounter >= 0 || unit.FiringSyncDelay != -1) return false;
+	} else {
+		auto const & inf = static_cast<InfantryClass const &>(tech);
+		auto const * const type = static_cast<InfantryTypeClass const *>(tclass);
+		if (inf.IsFiring || type->IsEngineer || type->IsVehicleThief || type->IsBomber ||
+			type->IsThief || type->IsAgent || inf.IsParalyzed()) return false;
+		if (type->DeployFire) {
+			wslot = (inf.Doing >= 0x1b && inf.Doing <= 0x1e) ? type->DeployFireWeapon : 0;
+		} else if (type->Weapons[1].Weapon || type->EliteWeapons[1].Weapon) {
+			return false;
+		}
+	}
+	if (static_cast<std::size_t>(wslot) >= std::size(tclass->Weapons) ||
+		static_cast<std::size_t>(wslot) >= std::size(tclass->EliteWeapons)) return false;
+	auto const * const w0 = tech.Veterancy.Is_Elite() && tclass->EliteWeapons[wslot].Weapon
+		? tclass->EliteWeapons[wslot].Weapon : tclass->Weapons[wslot].Weapon;
+	if (!w0 || !w0->Bullet || w0->Range <= 0 || w0->Range > 262144 || tclass->AirRangeBonus > 262144) return false;
+	if (static_cast<long long>(w0->Attack) + w0->AmbientDamage < 0 || w0->CellRangefinding ||
+		w0->Spawner || w0->IsMagBeam || w0->UseFireParticles || w0->IsRailgun ||
+		w0->UseSparkParticles || w0->IsSonic) return false;
+
+	bool const tgt_unit = MTCombat::Is_Native_Unit(*tech.TarCom);
+	bool const tgt_inf = !tgt_unit && (tech.TarCom->AbstractFlags & 2) &&
+		MTCombat::Is_Native_Ground_Occupier(*static_cast<ObjectClass const *>(tech.TarCom));
+	if (!tgt_unit && !tgt_inf) return false;
+	auto const * const target_foot = static_cast<FootClass const *>(tech.TarCom);
+	if (!target_foot->IsActive || target_foot->IsInLimbo || target_foot->Strength <= 0) return false;
+	if (target_foot->IsOnBridge || target_foot->Cloak != UNCLOAKED || target_foot->Disguised) return false;
+	ILocomotion const * const iloco = static_cast<ILocomotion const *>(target_foot->Locomotion);
+	if (tgt_unit ? !MTCombat::Has_Drive_Locomotor(iloco) : !MTCombat::Has_Walk_Locomotor(iloco)) return false;
+
+	Cell const src_cell_id = tech.Position.As_Cell();
+	Cell const tgt_cell_id = target_foot->Position.As_Cell();
+	if (unsigned(src_cell_id.X) < MAP_CELL_W && unsigned(src_cell_id.Y) < MAP_CELL_H
+		&& unsigned(tgt_cell_id.X) < MAP_CELL_W && unsigned(tgt_cell_id.Y) < MAP_CELL_H) {
+		int const src_idx = src_cell_id.Y * MAP_CELL_W + src_cell_id.X;
+		int const tgt_idx = tgt_cell_id.Y * MAP_CELL_W + tgt_cell_id.X;
+		int const map_len = Map.Array.Length();
+		if (src_idx < map_len && tgt_idx < map_len) {
+			CellClass const * const src_cell = Map.Array[src_idx];
+			CellClass const * const tgt_cell = Map.Array[tgt_idx];
+			if (src_cell != nullptr && tgt_cell != nullptr
+				&& src_cell->CellID == src_cell_id && tgt_cell->CellID == tgt_cell_id
+				&& (!w0->Bullet->SubjectToElevation
+					|| (Rule->ElevationIncrement > 0
+						&& Rule->ElevationIncrementBonus >= 0.0
+						&& Rule->ElevationBonusCap >= 0.0
+						&& Rule->ElevationBonusCap <= 256.0))) {
+				long long max_r = static_cast<long long>(w0->Range)
+					+ (tclass->AirRangeBonus > 0 ? static_cast<long long>(tclass->AirRangeBonus) : 0LL);
+				if (w0->Bullet->SubjectToElevation) {
+					long long const dh = src_cell->Height > tgt_cell->Height
+						? (static_cast<long long>(src_cell->Height) - static_cast<long long>(tgt_cell->Height) + 4LL)
+						: 4LL;
+					max_r += ((static_cast<long long>(Rule->ElevationBonusCap) + 1LL) << 8)
+						+ dh * LEVEL_LEPTON_H;
+				}
+				max_r += (max_r >> 11) + 4LL;
+				out_max_r = max_r;
+				long long const dx = static_cast<long long>(tech.Position.X) - static_cast<long long>(target_foot->Position.X);
+				long long const dy = static_cast<long long>(tech.Position.Y) - static_cast<long long>(target_foot->Position.Y);
+				return (dx < 0 ? -dx : dx) > max_r || (dy < 0 ? -dy : dy) > max_r;
+			}
+		}
+	}
+	return false;
+}
+
+bool Can_Techno_Shared_Sleep(TechnoClass const & tech, TechnoTypeClass const * tclass, RTTIType kind,
+	int & wake_frame, bool allow_waiting_hunt, bool allow_parallel,
+	TechnoClass const *& out_wait_tar, long long & out_wait_max_r)
 {
 	if (!tclass || !tech.House || !Rule || !Map.RadarSurface) return false;
+	if (!Has_Idle_Mission(tech)) {
+		if (!allow_waiting_hunt || tech.CurrentMission != MISSION_HUNT || tech.MissionQueue != MISSION_NONE) return false;
+		if (tech.TarCom != nullptr) {
+			if (!Waiting_Target_Strictly_Out_Of_Range(tech, tclass, kind, out_wait_max_r)) return false;
+			out_wait_tar = static_cast<TechnoClass const *>(tech.TarCom);
+			// A moving target can enter range before the mission timer expires.
+			Clamp_Wake_Frame(wake_frame, static_cast<long long>(Frame) + 1);
+		}
+	}
 	if (!tech.IsActive || tech.IsInLimbo || tech.IsFalling || tech.IsMouseHovering) return false;
 	if (tclass->AmbientSound != -1 || tech.CustomSound != -1) return false;
 	if (tech.Strength <= 0 || tech.Strength != tclass->MaxStrength || tech.EstimatedHealth != tech.Strength) return false;
+	bool const native_foot = (kind == RTTI_UNIT || kind == RTTI_INFANTRY);
+	int const agl = native_foot ? tech.HeightAGL : tech.Get_Height_AGL();
 	if (tclass->IsDamageSparks && 1.0 < Rule->ConditionYellow &&
-		tech.Get_Height_AGL() > -10 &&
+		agl > -10 &&
 		tech.ParticleSystems[ATTACHED_PARTICLE_SPARK] == nullptr) {
 		for (int i = 0; i < tclass->DamageParticleSystems.Count(); ++i) {
 			ParticleSystemTypeClass const * const pst = tclass->DamageParticleSystems[i];
 			if (pst != nullptr && pst->BehavesLike == PSYS_BEHAVIOR_SPARK) return false;
 		}
 	}
-	if (!Valid_Map_Coord(tech.Position) || !Valid_Map_Coord(tech.Center_Coord())) return false;
+	if (!Valid_Map_Coord(tech.Position)) return false;
+	Coord const center_coord = native_foot ? tech.Position : tech.Center_Coord();
+	if (!native_foot && !Valid_Map_Coord(center_coord)) return false;
 
-	if (tech.CurrentMission != MISSION_SLEEP &&
-		tech.CurrentMission != MISSION_HARMLESS &&
-		tech.CurrentMission != MISSION_GUARD) {
-		return false;
-	}
-	if (tech.MissionQueue != MISSION_NONE) return false;
 	int const mission_rem = tech.Mission_Timer_Value();
 	if (mission_rem < 1) return false;
 	Clamp_Wake_Frame(wake_frame, static_cast<long long>(Frame) + mission_rem);
 
-	if (tech.TarCom != nullptr || tclass->IsGattling) return false;
+	if (tclass->IsGattling) return false;
 	if (tech.IsIronCurtained() || tech.IronTintStage != 0) return false;
 	if (tech.Airstrike != nullptr || tech.AirstrikeTintStage != 0) return false;
 	if (static_cast<int>(tech.QueuedVoiceIndex) != -1 || tech.Berzerk) return false;
@@ -354,12 +477,15 @@ bool Can_Techno_Shared_Sleep(TechnoClass const & tech, TechnoTypeClass const * t
 	if (tech.TemporalTargetingMe != nullptr || tech.IsBeingWarpedOut() || tech.IsWarpingIn()) return false;
 	if (tech.BeingWarpedOut || tech.WarpingOut) return false;
 
-	if (tech.Cloak != UNCLOAKED || tech.IsCloakable || tech.Is_Allowed_To_Recloak() || tech.Has_Ability(ABILITY_CLOAK)) {
+	if (tech.Cloak != UNCLOAKED || tech.IsCloakable || tech.Is_Allowed_To_Recloak() ||
+		((tech.Veterancy.Is_Veteran() || tech.Veterancy.Is_Elite()) && tech.Has_Ability(ABILITY_CLOAK))) {
 		return false;
 	}
 
-	Cell const center_cell = tech.Center_Coord().As_Cell();
-	CellClass const & cover = Map[center_cell];
+	Cell const center_cell = center_coord.As_Cell();
+	CellClass const & cover = allow_parallel
+		? *Map.Array[center_cell.Y * MAP_CELL_W + center_cell.X] : Map[center_cell];
+	if (allow_parallel && cover.CellID != center_cell) return false;
 	HousesType const owner_id = tech.House->HeapID;
 	bool const cell_cloaked = static_cast<unsigned>(owner_id) < 32u
 		? (cover.CloakedBy & (1u << static_cast<unsigned>(owner_id))) != 0
@@ -380,7 +506,7 @@ bool Can_Techno_Shared_Sleep(TechnoClass const & tech, TechnoTypeClass const * t
 		if (cover.OccupyHeightsCoveringMe != 0) return false;
 		if (GameActive) {
 			for (ObjectClass const * occ = cover.OccupierPtr; occ != nullptr; occ = occ->Next) {
-				if (occ != &tech && !MTCombat::Is_Native_Unit(*occ)) return false;
+				if (occ != &tech && !MTCombat::Is_Native_Ground_Occupier(*occ)) return false;
 			}
 		}
 	}
@@ -391,8 +517,7 @@ bool Can_Techno_Shared_Sleep(TechnoClass const & tech, TechnoTypeClass const * t
 		Clamp_Active_Timer(wake_frame, tech.TargetingTimer);
 	}
 
-	Coord const radar_center = (kind == RTTI_UNIT) ? tech.Position : tech.Center_Coord();
-	if (!tech.IsDiscoveredByPlayer && Session.Type == GAME_NORMAL && !Map.Is_Shrouded(radar_center)) {
+	if (!tech.IsDiscoveredByPlayer && Session.Type == GAME_NORMAL && !Map.Is_Shrouded(center_coord)) {
 		return false;
 	}
 	Point2D const expected_radar_pos = (kind == RTTI_BUILDING)
@@ -408,10 +533,12 @@ bool Can_Techno_Shared_Sleep(TechnoClass const & tech, TechnoTypeClass const * t
 	return true;
 }
 
-bool Can_Building_Idle_Sleep(BuildingClass const & bldg, int & wake_frame)
+bool Can_Building_Idle_Sleep(BuildingClass const & bldg, int & wake_frame, bool allow_parallel,
+	TechnoClass const *& out_wait_tar, long long & out_wait_max_r)
 {
 	BuildingTypeClass const * const type = bldg.Class;
-	if (!Can_Techno_Shared_Sleep(bldg, type, RTTI_BUILDING, wake_frame)) return false;
+	if (!Can_Techno_Shared_Sleep(bldg, type, RTTI_BUILDING, wake_frame, false, allow_parallel,
+		out_wait_tar, out_wait_max_r)) return false;
 
 	if (bldg.IsPowerOnline() != bldg.WasOnline) return false;
 	if (bldg.CloakGeneratorState != 0) return false;
@@ -515,14 +642,13 @@ bool Can_Building_Idle_Sleep(BuildingClass const & bldg, int & wake_frame)
 
 bool Can_Foot_Shared_Sleep(FootClass const & foot, TechnoTypeClass const * tclass, int & wake_frame)
 {
-	if (foot.IsIdle || foot.In_Air() || foot.Get_Height_AGL() != 0) return false;
-	if (foot.NavCom != nullptr || foot.Path[0] != FACING_NONE || foot.Speed != 0.0) return false;
+	if (foot.HeightAGL != 0) return false;
 	if (foot.IonBlastYDrawOffset != 0 || tclass->IdleRate != 0) return false;
 	if (tclass->BalloonHover && !foot.IsInPlayfield) return false;
 
 	CellClass const * const pos_cell = foot.Get_Cell_Ptr();
 	if (!pos_cell) return false;
-	if (!tclass->ImmuneToRadiation && Map[foot.Center_Coord().As_Cell()].GetRadLevel() > 0) {
+	if (!tclass->ImmuneToRadiation && Map[foot.Position.As_Cell()].GetRadLevel() > 0) {
 		return false;
 	}
 	if (!foot.IsOnBridge && pos_cell->Ramp == 0) {
@@ -545,11 +671,40 @@ bool Can_Foot_Shared_Sleep(FootClass const & foot, TechnoTypeClass const * tclas
 	return true;
 }
 
-bool Can_Unit_Idle_Sleep(UnitClass const & unit, int & wake_frame)
+CellClass const * Native_Occupied_Path_Cell(FootClass const & foot)
 {
+	Cell const nb_cell_id = Adjacent_Cell(foot.Position, foot.Path[0]).As_Cell();
+	if (unsigned(nb_cell_id.X) >= MAP_CELL_W || unsigned(nb_cell_id.Y) >= MAP_CELL_H) return nullptr;
+	int const nb_idx = nb_cell_id.Y * MAP_CELL_W + nb_cell_id.X;
+	if (nb_idx >= Map.Array.Length()) return nullptr;
+	CellClass const * const nb_cell = Map.Array[nb_idx];
+	if (!nb_cell || nb_cell->CellID != nb_cell_id || nb_cell->IsUnderBridge || !nb_cell->OccupierPtr) {
+		return nullptr;
+	}
+	for (ObjectClass const * occ = nb_cell->OccupierPtr; occ; occ = occ->Next) {
+		if (!MTCombat::Is_Native_Ground_Occupier(*occ)) return nullptr;
+	}
+	return nb_cell;
+}
+
+bool Can_Unit_Idle_Sleep(UnitClass const & unit, int & wake_frame,
+	bool & out_fast_defer, Cell & out_defer_dest, bool allow_parallel,
+	TechnoClass const *& out_wait_tar, long long & out_wait_max_r,
+	CellClass const *& out_watch_cell, ObjectClass const *& out_watch_blocker,
+	unsigned char & out_watch_flags, int & out_defer_avoidance)
+{
+	if (unit.MissionQueue != MISSION_NONE) return false;
+	bool const hunt = unit.CurrentMission == MISSION_HUNT;
+	bool const jammed = unit.Path[0] != FACING_NONE;
+	if (jammed && (!hunt || unit.Path[0] < FACING_FIRST || unit.Path[0] >= FACING_COUNT ||
+		!unit.IsToPathAroundBlockage || unit.IsOnBridge)) return false;
+	if (!hunt && !Has_Idle_Mission(unit)) return false;
+	if (unit.Mission_Timer_Value() < 1) return false;
 	UnitTypeClass const * const type = unit.Class;
-	if (!Can_Techno_Shared_Sleep(unit, type, RTTI_UNIT, wake_frame)) return false;
-	if (!Can_Foot_Shared_Sleep(unit, type, wake_frame)) return false;
+	if (!type) return false;
+	if (unit.Strength != type->MaxStrength || unit.EstimatedHealth != unit.Strength) return false;
+	if (unit.NavCom != nullptr && (!hunt || !MTCombat::Is_Native_Cell(*unit.NavCom) ||
+		unit.PositionCell == static_cast<CellClass const *>(unit.NavCom)->CellID)) return false;
 
 	ILocomotion const * const iloco = static_cast<ILocomotion const *>(unit.Locomotion);
 	if (!MTCombat::Has_Drive_Locomotor(iloco)) return false;
@@ -559,16 +714,75 @@ bool Can_Unit_Idle_Sleep(UnitClass const & unit, int & wake_frame)
 	if (const_cast<DriveLocomotionClass *>(drive)->DriveLocomotionClass::Is_Piggybacking()) return false;
 	if (drive->*Access_Field(DriveTrackNumberTag{}) != -1) return false;
 	if (drive->*Access_Field(DriveIsDrivingTag{}) || drive->*Access_Field(DriveIsRotatingTag{})) return false;
-	if (drive->*Access_Field(DriveDestTag{}) != COORD_NONE || drive->*Access_Field(DriveHeadToTag{}) != COORD_NONE) {
+	if (drive->*Access_Field(DriveHeadToTag{}) != COORD_NONE) return false;
+	Coord const & dest = drive->*Access_Field(DriveDestTag{});
+	// A blocked hunt unit can retain nonzero speed while waiting for a path.
+	if ((!hunt || dest == COORD_NONE) && unit.Speed != 0.0) return false;
+	bool fast_defer = false;
+	if (dest != COORD_NONE) {
+		if (!hunt) return false;
+		int const delay = unit.PathDelay.Value();
+		if (jammed || delay >= 1) {
+			if (drive->*Access_Field(DriveSpeedAccumTag{}) != 0 || !unit.IsInPlayfield) return false;
+		}
+		if (jammed) {
+			if (type->IsTrain || !unit.Is_Ready_To_Move() || !unit.Is_In_Same_Zone(dest)) return false;
+			if (DirType(DIR_MIN) < (unit.PrimaryFacing.Current() - DirType(unit.Path[0]))) return false;
+			CellClass const * const cell = unit.Get_Cell_Ptr();
+			if (!cell || drive->Current_Ramp() != cell->Ramp) return false;
+			CellClass const * const nb_cell = Native_Occupied_Path_Cell(unit);
+			if (!nb_cell || unit.Can_Enter_Cell(nb_cell, unit.Path[0], cell->Height, 0, true) != MOVE_MOVING_BLOCK) {
+				return false;
+			}
+			out_watch_cell = nb_cell;
+			out_watch_blocker = nb_cell->OccupierPtr;
+			out_watch_flags = nb_cell->Flag.Composite;
+		}
+		if (delay >= 1) {
+			if (jammed) {
+				if (unit.IsNewNavCom) return false;
+				Clamp_Wake_Frame(wake_frame, static_cast<long long>(Frame) + delay);
+			} else {
+				Clamp_Active_Timer(wake_frame, unit.PathDelay);
+			}
+		} else {
+			if (delay != 0 || (!jammed && drive->*Access_Field(DriveTurretLockedDownTag{}))) return false;
+			if (!MTPathfinder::Can_Fast_Defer_Waiting_Foot(&unit, dest.As_Cell(), allow_parallel)) return false;
+			fast_defer = true;
+			if (jammed) out_defer_avoidance = unit.BlockagePathDelay.Value() == 0 ? 2 : 1;
+		}
+	} else if (jammed || unit.NavCom != nullptr) {
 		return false;
 	}
-	if (drive->Current_Ramp() != unit.Get_Cell_Ptr()->Ramp) return false;
 
 	if (unit.IsDeactivated() || unit.DeathCounter != -1 || unit.CurrentTube >= 0) return false;
 	if (unit.FiringSyncDelay != -1 || unit.IsHarvesting) return false;
 	if (type->TurretSpins || unit.IsRotating) return false;
 	if (unit.PrimaryFacing.Is_Rotating() || unit.SecondaryFacing.Is_Rotating()) return false;
-	if (type->IsTurretEquipped && unit.SecondaryFacing.Current() != unit.PrimaryFacing.Current()) return false;
+	if (!Can_Techno_Shared_Sleep(unit, type, RTTI_UNIT, wake_frame, hunt, allow_parallel,
+		out_wait_tar, out_wait_max_r)) return false;
+	if (!Can_Foot_Shared_Sleep(unit, type, wake_frame)) return false;
+	if (!jammed) {
+		if (drive->Current_Ramp() != unit.Get_Cell_Ptr()->Ramp) return false;
+		if (dest != COORD_NONE && !fast_defer && !unit.Is_In_Same_Zone(dest)) return false;
+	}
+	if (unit.TarCom != nullptr) {
+		if (!type->IsTurretEquipped || type->HasMultipleTurrets() ||
+			unit.PrimaryFacing.Desired() != unit.PrimaryFacing.Current()) return false;
+		auto const * const wdata = unit.Veterancy.Is_Elite() && type->EliteWeapons[0].Weapon
+			? &type->EliteWeapons[0] : &type->Weapons[0];
+		if (wdata->Weapon && !wdata->Weapon->OmniFire) {
+			if (reinterpret_cast<YRWeaponDataStruct const *>(wdata)->TurretLocked) {
+				if (unit.SecondaryFacing.Current() != unit.PrimaryFacing.Current() ||
+					unit.SecondaryFacing.Desired() != unit.PrimaryFacing.Current()) return false;
+			} else if (unit.SecondaryFacing.Current() != unit.GetTargetDirection(unit.TarCom) ||
+				unit.SecondaryFacing.Desired() != unit.SecondaryFacing.Current()) {
+				return false;
+			}
+		}
+	} else if (type->IsTurretEquipped && unit.SecondaryFacing.Current() != unit.PrimaryFacing.Current()) {
+		return false;
+	}
 
 	if ((type->CanDisguise && !type->PermaDisguise) || type->SmallVisceroid || type->LargeVisceroid) return false;
 	if (type->MaxPassengers > 0 && !unit.Door.Is_Door_Closed()) return false;
@@ -594,39 +808,35 @@ bool Can_Unit_Idle_Sleep(UnitClass const & unit, int & wake_frame)
 		return false;
 	}
 
+	if (fast_defer) {
+		out_fast_defer = true;
+		out_defer_dest = dest.As_Cell();
+		Clamp_Wake_Frame(wake_frame, static_cast<long long>(Frame) + 1);
+	}
 	return true;
 }
 
-bool Can_Infantry_Idle_Sleep(InfantryClass const & inf, int & wake_frame)
+bool Can_Infantry_Idle_Sleep(InfantryClass const & inf, int & wake_frame,
+	bool & out_fast_defer, Cell & out_defer_dest, bool allow_parallel,
+	TechnoClass const *& out_wait_tar, long long & out_wait_max_r,
+	CellClass const *& out_watch_cell, ObjectClass const *& out_watch_blocker,
+	unsigned char & out_watch_flags, int & out_defer_avoidance)
 {
+	if (inf.MissionQueue != MISSION_NONE) return false;
+	bool const hunt = inf.CurrentMission == MISSION_HUNT;
+	bool const jammed = inf.Path[0] != FACING_NONE;
+	if (jammed && (!hunt || inf.Path[0] < FACING_FIRST || inf.Path[0] >= FACING_COUNT ||
+		!inf.IsToPathAroundBlockage || inf.IsOnBridge)) return false;
+	if (!hunt && !Has_Idle_Mission(inf)) return false;
+	if (!hunt && inf.NavCom != nullptr) return false;
+	if (!hunt && inf.Speed != 0.0) return false;
+	if (inf.Mission_Timer_Value() < 1) return false;
 	InfantryTypeClass const * const type = inf.Class;
 	if (!type || !type->DoControls) return false;
-	if (!Can_Techno_Shared_Sleep(inf, type, RTTI_INFANTRY, wake_frame)) return false;
-	if (!Can_Foot_Shared_Sleep(inf, type, wake_frame)) return false;
-
-	ILocomotion const * const iloco = static_cast<ILocomotion const *>(inf.Locomotion);
-	if (!Has_Walk_Locomotor(iloco)) return false;
-	auto const * const loco_base = static_cast<LocomotionClass const *>(iloco);
-	if (LocoProtectedAccess::Linked_Foot(loco_base) != &inf) return false;
-	auto const * const walk = static_cast<WalkLocomotionClass const *>(loco_base);
-	if (const_cast<WalkLocomotionClass *>(walk)->WalkLocomotionClass::Is_Piggybacking()) return false;
-	if (walk->*Access_Field(WalkIsMovingTag{}) ||
-		walk->*Access_Field(WalkIsProcTag{}) ||
-		walk->*Access_Field(WalkIsReallyTag{})) {
-		return false;
-	}
-	if (walk->*Access_Field(WalkHeadToTag{}) != COORD_NONE || walk->*Access_Field(WalkDestTag{}) != COORD_NONE) {
-		return false;
-	}
-
-	if (inf.CurrentTube >= 0 || inf.IsFiring || inf.IsNewNavCom || inf.Fear != 0) return false;
-	if (inf.In_Which_Layer() != LAYER_GROUND) return false;
-	if (inf.IsStoked && !inf.IsProne) {
-		int const comment_rem = inf.Comment.Value();
-		if (comment_rem < 1) return false;
-		Clamp_Active_Timer(wake_frame, inf.Comment);
-	}
-
+	if (inf.Strength != type->MaxStrength || inf.EstimatedHealth != inf.Strength) return false;
+	if (hunt && type->IsThief) return false;
+	if (inf.CurrentTube >= 0) return false;
+	if (inf.IsFiring || inf.Fear != 0) return false;
 	if (inf.Doing != DO_STAND_READY &&
 		inf.Doing != DO_STAND_GUARD &&
 		inf.Doing != DO_PRONE &&
@@ -637,6 +847,55 @@ bool Can_Infantry_Idle_Sleep(InfantryClass const & inf, int & wake_frame)
 	int const stage = inf.Fetch_Stage();
 	if (stage < 0 || stage >= type->DoControls->Sequences[inf.Doing].Count) return false;
 
+	ILocomotion const * const iloco = static_cast<ILocomotion const *>(inf.Locomotion);
+	if (!Has_Walk_Locomotor(iloco)) return false;
+	auto const * const loco_base = static_cast<LocomotionClass const *>(iloco);
+	if (LocoProtectedAccess::Linked_Foot(loco_base) != &inf) return false;
+	auto const * const walk = static_cast<WalkLocomotionClass const *>(loco_base);
+	if (const_cast<WalkLocomotionClass *>(walk)->WalkLocomotionClass::Is_Piggybacking()) return false;
+	if (walk->*Access_Field(WalkIsProcTag{}) || walk->*Access_Field(WalkIsReallyTag{})) return false;
+	if (walk->*Access_Field(WalkHeadToTag{}) != COORD_NONE) return false;
+	bool const is_moving = walk->*Access_Field(WalkIsMovingTag{});
+	Coord const & dest = walk->*Access_Field(WalkDestTag{});
+	bool fast_defer = false;
+	if (dest != COORD_NONE) {
+		if (!hunt || !is_moving) return false;
+		if (jammed) {
+			CellClass const * const nb_cell = Native_Occupied_Path_Cell(inf);
+			if (!nb_cell || inf.Can_Enter_Cell(nb_cell, inf.Path[0], inf.Get_Cell_Height(), NULL, true) != MOVE_MOVING_BLOCK) {
+				return false;
+			}
+			out_watch_cell = nb_cell;
+			out_watch_blocker = nb_cell->OccupierPtr;
+			out_watch_flags = nb_cell->Flag.Composite;
+		}
+		int const delay = inf.PathDelay.Value();
+		if (delay >= 1) {
+			if (jammed) {
+				Clamp_Wake_Frame(wake_frame, static_cast<long long>(Frame) + delay);
+			} else {
+				Clamp_Active_Timer(wake_frame, inf.PathDelay);
+			}
+		} else {
+			if (delay != 0) return false;
+			if (!MTPathfinder::Can_Fast_Defer_Waiting_Foot(&inf, dest.As_Cell(), allow_parallel)) return false;
+			fast_defer = true;
+			if (jammed) out_defer_avoidance = inf.BlockagePathDelay.Value() == 0 ? 2 : 1;
+		}
+	} else {
+		if (jammed || is_moving || inf.NavCom != nullptr || inf.Speed != 0.0 || inf.IsNewNavCom) return false;
+	}
+
+	if (!Can_Techno_Shared_Sleep(inf, type, RTTI_INFANTRY, wake_frame, hunt, allow_parallel,
+		out_wait_tar, out_wait_max_r)) return false;
+	if (!Can_Foot_Shared_Sleep(inf, type, wake_frame)) return false;
+	if (inf.In_Which_Layer() != LAYER_GROUND) return false;
+	if (inf.IsStoked && !inf.IsProne) {
+		int const comment_rem = inf.Comment.Value();
+		if (comment_rem < 1) return false;
+		Clamp_Active_Timer(wake_frame, inf.Comment);
+	}
+
 	if (inf.CurrentMission == MISSION_GUARD) {
 		if (Map[inf.Position.As_Cell()].Cell_Building() != nullptr || !Map.In_Radar(inf.Position)) {
 			return false;
@@ -644,6 +903,11 @@ bool Can_Infantry_Idle_Sleep(InfantryClass const & inf, int & wake_frame)
 	}
 	if (inf.Team != nullptr && inf.IsInPlayfield && !inf.Team->IsLeaveMap) return false;
 
+	if (fast_defer) {
+		out_fast_defer = true;
+		out_defer_dest = dest.As_Cell();
+		Clamp_Wake_Frame(wake_frame, static_cast<long long>(Frame) + 1);
+	}
 	return true;
 }
 
@@ -671,7 +935,7 @@ struct BuildingAnimShadow {
 
 // Snapshots exact native object bytes, scenario RNG, and per-object Turn RNG stream across real AI().
 template<class T>
-void Verify_Object_AI(T * object)
+void Verify_Object_AI(T * object, bool fast_defer = false)
 {
 	if (!Scen) {
 		object->AI();
@@ -686,6 +950,20 @@ void Verify_Object_AI(T * object)
 			reinterpret_cast<unsigned char const *>(object);
 		int const expected_accum = object->MissionAccumulateTime + 1;
 		std::memcpy(expected_obj.data() + accum_offset, &expected_accum, sizeof(expected_accum));
+	}
+	if constexpr (std::is_base_of_v<FootClass, T>) {
+		std::size_t const idle_offset =
+			reinterpret_cast<unsigned char const *>(&object->IsIdle) -
+			reinterpret_cast<unsigned char const *>(object);
+		bool const expected_idle = false;
+		std::memcpy(expected_obj.data() + idle_offset, &expected_idle, sizeof(expected_idle));
+		if (fast_defer) {
+			std::size_t const delay_offset =
+				reinterpret_cast<unsigned char const *>(&object->PathDelay) -
+				reinterpret_cast<unsigned char const *>(object);
+			CDTimerClass<FrameTimerClass> const expected_delay(1);
+			std::memcpy(expected_obj.data() + delay_offset, &expected_delay, sizeof(expected_delay));
+		}
 	}
 	std::memcpy(expected_rng.data(), &Scen->RandomNumber, expected_rng.size());
 	MTWorldOpt::TurnStreamState const expected_turn_rng = tl_turn_rng;
@@ -1071,31 +1349,88 @@ MTWorldOpt::Stats MTWorldOpt::Get_Stats(void)
 	return stats;
 }
 
-bool MTWorldOpt::Can_Idle_Sleep(ObjectClass const * obj, int & out_wake_frame)
+MTWorldOpt::TickRunConfig MTWorldOpt::Begin_Tick_Config(void) noexcept
+{
+	EffectiveSmoothConfig const cfg = Resolve_Smooth_Config();
+	bool const session_ok = Session_Allows_Smooth_Scale(cfg.AllowMultiplayer);
+	bool const turn_rng = Scen != nullptr && cfg.SmoothScale && cfg.TurnRNG && session_ok;
+	return {cfg.IdleSleep, cfg.IdleSleep && turn_rng && cfg.DeepIdleSleep,
+		Is_Verify_Idle_Sleep(), turn_rng, Terrains.Count() > 0};
+}
+
+namespace {
+
+struct SleepPlanEntry {
+	enum : std::uint8_t { MustRunAI, PureSleep, FastDeferSleep };
+
+	ObjectClass const * Obj;
+	TechnoClass const * WaitTarCom;
+	long long WaitMaxR;
+	CellClass const * WatchBlockCell;
+	ObjectClass const * WatchBlocker;
+	AbstractClass const * WatchBlockerNavCom;
+	AbstractClass const * SavedNavCom;
+	Coord WaitTarPos = COORD_NONE;
+	Coord WatchBlockerPos = COORD_NONE;
+	Coord SavedPos = COORD_NONE;
+	Cell DeferDest = CELL_NONE;
+	int SavedStrength;
+	int SavedPathDelay;
+	std::uint8_t SavedPath0;
+	std::uint8_t Kind;
+	std::uint8_t DeferAvoidance;
+	std::uint8_t WatchBlockFlags;
+	bool SavedIsToPathAroundBlockage;
+};
+
+struct TickSleepPlan {
+	std::vector<SleepPlanEntry> Plans;
+	bool Active = false;
+	int Shift = 0;
+	int PreparedFrame = 0;
+	std::uint64_t PreparedGraphStamp = 0;
+};
+
+TickSleepPlan plan_state;
+
+bool Can_Idle_Sleep_Internal(ObjectClass const * obj, bool deep_idle_sleep_active, int & out_wake_frame,
+	bool allow_parallel, SleepPlanEntry & p)
 {
 	out_wake_frame = Frame;
+	p = {};
+	p.Obj = obj;
 	if (!obj || Frame == INT_MAX) return false;
 
 	if (obj->Is_Techno()) {
-		if (!Is_Deep_Idle_Sleep_Active()) return false;
+		if (!deep_idle_sleep_active) return false;
 		auto const & tech = *static_cast<TechnoClass const *>(obj);
 		RTTIType const kind = MTCombat::Native_Kind(tech);
 		int wake_frame = INT_MAX;
 		bool can_sleep = false;
+		bool fast_defer = false;
+		int defer_avoidance = 0;
 		switch (kind) {
 			case RTTI_BUILDING:
-				can_sleep = Can_Building_Idle_Sleep(static_cast<BuildingClass const &>(tech), wake_frame);
+				can_sleep = Can_Building_Idle_Sleep(static_cast<BuildingClass const &>(tech), wake_frame,
+					allow_parallel, p.WaitTarCom, p.WaitMaxR);
 				break;
 			case RTTI_UNIT:
-				can_sleep = Can_Unit_Idle_Sleep(static_cast<UnitClass const &>(tech), wake_frame);
+				can_sleep = Can_Unit_Idle_Sleep(static_cast<UnitClass const &>(tech), wake_frame,
+					fast_defer, p.DeferDest, allow_parallel, p.WaitTarCom, p.WaitMaxR,
+					p.WatchBlockCell, p.WatchBlocker, p.WatchBlockFlags, defer_avoidance);
 				break;
 			case RTTI_INFANTRY:
-				can_sleep = Can_Infantry_Idle_Sleep(static_cast<InfantryClass const &>(tech), wake_frame);
+				can_sleep = Can_Infantry_Idle_Sleep(static_cast<InfantryClass const &>(tech), wake_frame,
+					fast_defer, p.DeferDest, allow_parallel, p.WaitTarCom, p.WaitMaxR,
+					p.WatchBlockCell, p.WatchBlocker, p.WatchBlockFlags, defer_avoidance);
 				break;
 			default:
 				return false;
 		}
 		if (!can_sleep) return false;
+		if (kind == RTTI_UNIT && p.WaitTarCom) p.WaitTarPos = p.WaitTarCom->Position;
+		p.Kind = fast_defer ? SleepPlanEntry::FastDeferSleep : SleepPlanEntry::PureSleep;
+		p.DeferAvoidance = static_cast<std::uint8_t>(defer_avoidance);
 		out_wake_frame = wake_frame;
 		return true;
 	}
@@ -1110,50 +1445,210 @@ bool MTWorldOpt::Can_Idle_Sleep(ObjectClass const * obj, int & out_wake_frame)
 	if (terrain.Fetch_Rate() == 0) {
 		if (terrain.Is_Animating() || terrain.Fetch_Stage() != 0) return false;
 		out_wake_frame = INT_MAX;
-		return true;
+	} else {
+		// An animated terrain draws RNG at rate zero and can spread tiberium or crumble on expiry.
+		if (!type->IsAnimated || terrain.Fetch_Rate() < 0) return false;
+		int const remaining = terrain.Timer.Value();
+		if (remaining <= 1) return false;
+		long long const wake = static_cast<long long>(Frame) + remaining - 1;
+		out_wake_frame = terrain.Timer.Is_Active() && wake < INT_MAX ? static_cast<int>(wake) : INT_MAX;
 	}
-
-	// An animated terrain draws RNG at rate zero and can spread tiberium or crumble on expiry.
-	if (!type->IsAnimated || terrain.Fetch_Rate() < 0) return false;
-	int const remaining = terrain.Timer.Value();
-	if (remaining <= 1) return false;
-	long long const wake = static_cast<long long>(Frame) + remaining - 1;
-	out_wake_frame = terrain.Timer.Is_Active() && wake < INT_MAX ? static_cast<int>(wake) : INT_MAX;
+	p.Kind = SleepPlanEntry::PureSleep;
 	return true;
 }
 
-void MTWorldOpt::Run_Object_AI(ObjectClass * obj)
+inline void Commit_Idle_Sleep(ObjectClass * obj, SleepPlanEntry const & p)
 {
-	int wake_frame;
-	if (!Is_Idle_Sleep_Enabled() || !Can_Idle_Sleep(obj, wake_frame)) {
-		obj->AI();
-		return;
+	if (obj->Is_Techno()) {
+		++static_cast<TechnoClass *>(obj)->MissionAccumulateTime;
 	}
-	if (!Is_Verify_Idle_Sleep()) {
-		if (obj->Is_Techno()) {
-			++static_cast<TechnoClass *>(obj)->MissionAccumulateTime;
-		}
-		++stats.Skipped;
+	if (obj->Is_Foot()) {
+		static_cast<FootClass *>(obj)->IsIdle = false;
+	}
+	if (p.Kind == SleepPlanEntry::FastDeferSleep) {
+		MTPathfinder::Commit_Fast_Defer_Waiting_Foot(static_cast<FootClass *>(obj), p.DeferDest, p.DeferAvoidance);
+	}
+	++stats.Skipped;
+	MTStageProf::Add_Counter(MTProfCounter::WorldOptSkipped);
+}
+
+void Skip_Or_Verify_Object_AI(ObjectClass * obj, bool verify, SleepPlanEntry const & p)
+{
+	if (!verify) {
+		Commit_Idle_Sleep(obj, p);
 		return;
 	}
 	if (!obj->Is_Techno()) {
 		Verify_Object_AI(static_cast<TerrainClass *>(obj));
 		return;
 	}
+	bool const fast_defer = p.Kind == SleepPlanEntry::FastDeferSleep;
 	switch (MTCombat::Native_Kind(*static_cast<TechnoClass const *>(obj))) {
 		case RTTI_BUILDING:
 			Verify_Object_AI(static_cast<BuildingClass *>(obj));
 			break;
 		case RTTI_UNIT:
-			Verify_Object_AI(static_cast<UnitClass *>(obj));
+			Verify_Object_AI(static_cast<UnitClass *>(obj), fast_defer);
 			break;
 		case RTTI_INFANTRY:
-			Verify_Object_AI(static_cast<InfantryClass *>(obj));
+			Verify_Object_AI(static_cast<InfantryClass *>(obj), fast_defer);
 			break;
 		default:
 			obj->AI();
 			break;
 	}
+}
+
+} // namespace
+
+void MTWorldOpt::Prepare_Tick_Sleep(LogicClass & logic, TickRunConfig const & cfg)
+{
+	plan_state.Active = false;
+	plan_state.Shift = 0;
+	if (!cfg.IdleSleepEnabled || cfg.VerifyIdleSleep || !cfg.DeepIdleSleepActive ||
+		logic.Count() < 512 || MTRuntime::In_Parallel_Region() || MTRuntime::Worker_Count() <= 1) return;
+
+	plan_state.Plans.resize(logic.Count());
+	plan_state.PreparedFrame = Frame;
+	plan_state.PreparedGraphStamp = MTPathfinder::Graph_Version_Stamp();
+	plan_state.Active = true;
+	MTRuntime::Parallel_For(logic.Count(), 256, [&](int begin, int end, int) {
+		for (int i = begin; i < end; ++i) {
+			ObjectClass const * const obj = logic[i];
+			SleepPlanEntry & p = plan_state.Plans[i];
+			int wake_frame;
+			if (!Can_Idle_Sleep_Internal(obj, cfg.DeepIdleSleepActive, wake_frame, true, p)) continue;
+
+			p.SavedStrength = obj->Strength;
+			p.SavedPos = obj->Position;
+			if (obj->Is_Foot()) {
+				auto const & foot = *static_cast<FootClass const *>(obj);
+				p.SavedNavCom = foot.NavCom;
+				p.SavedPath0 = static_cast<std::uint8_t>(foot.Path[0]);
+				p.SavedPathDelay = foot.PathDelay.Value();
+				p.SavedIsToPathAroundBlockage = foot.IsToPathAroundBlockage;
+			}
+			if (p.WatchBlocker) {
+				p.WatchBlockerPos = p.WatchBlocker->Position;
+				if (p.WatchBlocker->Is_Foot()) {
+					p.WatchBlockerNavCom = static_cast<FootClass const *>(p.WatchBlocker)->NavCom;
+				}
+			}
+		}
+	});
+}
+
+bool MTWorldOpt::Try_Fast_Skip_Prepared(ObjectClass * obj, int index, TickRunConfig const & cfg)
+{
+	if (!plan_state.Active || cfg.VerifyIdleSleep || !obj || unsigned(index) >= plan_state.Plans.size()) return false;
+	int pos = index + plan_state.Shift;
+	if (unsigned(pos) >= plan_state.Plans.size()) return false;
+	if (plan_state.PreparedFrame != Frame || plan_state.PreparedGraphStamp != MTPathfinder::Graph_Version_Stamp()) {
+		plan_state.Active = false;
+		return false;
+	}
+	if (plan_state.Plans[pos].Obj != obj) {
+		// Removals shift later Logic entries left relative to the prepared plans.
+		int const last = std::min<int>(static_cast<int>(plan_state.Plans.size()) - 1, pos + 32);
+		int probe = pos + 1;
+		while (probe <= last && plan_state.Plans[probe].Obj != obj) ++probe;
+		if (probe > last) return false;
+		plan_state.Shift = probe - index;
+		pos = probe;
+	}
+	SleepPlanEntry const & p = plan_state.Plans[pos];
+	if (p.Kind == SleepPlanEntry::MustRunAI) return false;
+	if (!obj->IsActive || obj->IsInLimbo || obj->Strength != p.SavedStrength || obj->Position != p.SavedPos) return false;
+
+	if (obj->Is_Techno()) {
+		auto const & tech = *static_cast<TechnoClass const *>(obj);
+		if (tech.EstimatedHealth != tech.Strength || tech.MissionQueue != MISSION_NONE || tech.TarCom != p.WaitTarCom ||
+			tech.Cloak != UNCLOAKED || tech.IsFalling || tech.IsSinking || tech.BeingWarpedOut || tech.WarpingOut ||
+			tech.FlashCount != 0 || tech.EMPLockRemaining != 0 || tech.AttachedBomb != nullptr) return false;
+		if (p.WaitTarCom) {
+			if (!p.WaitTarCom->IsActive || p.WaitTarCom->IsInLimbo ||
+				p.WaitTarCom->Cloak != UNCLOAKED || p.WaitTarCom->Disguised) return false;
+			// A turret tracks changes in target direction even outside firing range.
+			if (obj->Fetch_RTTI() == RTTI_UNIT && p.WaitTarCom->Position != p.WaitTarPos) return false;
+			long long const dx = static_cast<long long>(tech.Position.X) - static_cast<long long>(p.WaitTarCom->Position.X);
+			long long const dy = static_cast<long long>(tech.Position.Y) - static_cast<long long>(p.WaitTarCom->Position.Y);
+			if ((dx < 0 ? -dx : dx) <= p.WaitMaxR && (dy < 0 ? -dy : dy) <= p.WaitMaxR) return false;
+		}
+		if (obj->Is_Foot()) {
+			auto const & foot = *static_cast<FootClass const *>(obj);
+			if (foot.NavCom != p.SavedNavCom || static_cast<std::uint8_t>(foot.Path[0]) != p.SavedPath0 ||
+				foot.PathDelay.Value() != p.SavedPathDelay ||
+				foot.IsToPathAroundBlockage != p.SavedIsToPathAroundBlockage) return false;
+			if (p.WatchBlockCell && p.SavedPathDelay >= 1 && foot.IsNewNavCom && obj->Fetch_RTTI() == RTTI_UNIT) return false;
+		}
+		if (p.WatchBlockCell) {
+			if (p.WatchBlockCell->OccupierPtr != p.WatchBlocker || p.WatchBlockCell->Flag.Composite != p.WatchBlockFlags ||
+				!p.WatchBlocker->IsActive || p.WatchBlocker->IsInLimbo ||
+				p.WatchBlocker->Position != p.WatchBlockerPos) return false;
+			if (p.WatchBlocker->Is_Foot() &&
+				static_cast<FootClass const *>(p.WatchBlocker)->NavCom != p.WatchBlockerNavCom) return false;
+		}
+	}
+	Commit_Idle_Sleep(obj, p);
+	return true;
+}
+
+void MTWorldOpt::End_Tick_Sleep(void) noexcept
+{
+	plan_state.Active = false;
+	plan_state.Shift = 0;
+}
+
+bool MTWorldOpt::Can_Idle_Sleep(ObjectClass const * obj, int & out_wake_frame)
+{
+	bool const deep = obj && Frame != INT_MAX && obj->Is_Techno() && Is_Deep_Idle_Sleep_Active();
+	SleepPlanEntry p;
+	return Can_Idle_Sleep_Internal(obj, deep, out_wake_frame, false, p);
+}
+
+void MTWorldOpt::Run_Object_AI(ObjectClass * obj)
+{
+	if (!Is_Idle_Sleep_Enabled()) {
+		obj->AI();
+		return;
+	}
+	bool const deep = obj && Frame != INT_MAX && obj->Is_Techno() && Is_Deep_Idle_Sleep_Active();
+	int wake_frame;
+	SleepPlanEntry p;
+	if (!Can_Idle_Sleep_Internal(obj, deep, wake_frame, false, p)) {
+		obj->AI();
+		return;
+	}
+	Skip_Or_Verify_Object_AI(obj, Is_Verify_Idle_Sleep(), p);
+}
+
+void MTWorldOpt::Run_Object_AI_In_Tick(ObjectClass * obj, TickRunConfig const & cfg)
+{
+	if (plan_state.Active || !cfg.IdleSleepEnabled || !obj) {
+		if (obj) obj->AI();
+		return;
+	}
+	if (obj->Is_Techno()) {
+		if (!cfg.DeepIdleSleepActive) {
+			obj->AI();
+			return;
+		}
+		auto const & tech = *static_cast<TechnoClass const *>(obj);
+		if (!Has_Idle_Mission(tech) && (tech.CurrentMission != MISSION_HUNT || tech.MissionQueue != MISSION_NONE)) {
+			obj->AI();
+			return;
+		}
+	} else if (!cfg.HasTerrains) {
+		obj->AI();
+		return;
+	}
+	int wake_frame;
+	SleepPlanEntry p;
+	if (!Can_Idle_Sleep_Internal(obj, cfg.DeepIdleSleepActive, wake_frame, false, p)) {
+		obj->AI();
+		return;
+	}
+	Skip_Or_Verify_Object_AI(obj, cfg.VerifyIdleSleep, p);
 }
 
 std::span<MTWorldOpt::SightOffset const> MTWorldOpt::Sight_Offsets(int sight, bool outer_only)

@@ -6,6 +6,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <objbase.h>
 #include <ddraw.h>
 #include <cmath>
 #include "always.h"
@@ -47,7 +48,31 @@ extern "C" {
         {voxel_reset_hook, 5, "MTVoxelCacheReset"},
         {layer_sort_hook, 7, "MTLayerSort"},
         {reveal_area1_hook, 5, "MTRevealArea1"},
-        {reveal_area3_hook, 6, "MTRevealArea3"}
+        {reveal_area3_hook, 6, "MTRevealArea3"},
+        {bullet_create_hook, 6, "MTBulletCreateFast"},
+        {bullet_voxel_hook, 6, "MTBulletDrawVoxel"},
+        {bullet_voxel_store_hook, 6, "MTBulletDrawVoxelStore"},
+        {detach_bullet_hook, 5, "MTDetachBulletFast"},
+        {ionblast_draw_hook, 5, "MTIonBlastDrawAll"},
+        {infantry_draw_hook, 6, "MTInfantryDrawFast"},
+        {outlist_mission4_hook, 10, "MTOutListMission4"},
+        {outlist_mission6_hook, 10, "MTOutListMission6"},
+        {outlist_techno_hook, 10, "MTOutListTechno"},
+        {queue_ai_normal_hook, 7, "MTQueueAINormal"},
+        {queue_ai_multi_hook, 5, "MTQueueAIMulti"},
+        {add_selectable_hook, 6, "MTAddSelectable"},
+        {detach_selectable_hook, 5, "MTDetachSelectable"},
+        {rubber_band_extra_hook, 6, "MTRubberBandExtra"},
+        {select_at_extra_hook, 5, "MTSelectAtExtra"},
+        {select_these_extra_hook, 10, "MTSelectTheseExtra"},
+        {selectable_count_hook, 6, "MTSelectableCount"},
+        {selectable_object_hook, 7, "MTSelectableObject"},
+        {calc_pitch_hook, 7, "MTCalcProjectilePitch"},
+        {arcing_fire_hook, 6, "MTArcingFireFix"},
+        {walk_arrive_hook, 9, "MTWalkArrive"},
+        {walk_clamp_hook, 7, "MTWalkStepClamp"},
+        {mech_arrive_hook, 9, "MTMechArrive"},
+        {mech_clamp_hook, 7, "MTMechStepClamp"}
     };
     extern __declspec(allocate(".syexe00")) const SyringeHost MTRetailHost = {0x098465B3, "gamemd"};
 }
@@ -75,17 +100,19 @@ Function Method(Address object, unsigned slot) {
 
 PluginSettings ReadSettings() {
     constexpr auto section = L"MultiThreading";
-    constexpr auto md = L".\\RA2MD.INI", mo = L".\\RA2MO.INI";
+    constexpr auto md = L".\\RA2MD.INI", mo = L".\\RA2MO.INI", mt = L".\\RA2ModernMT.ini";
     auto flag = [&](const wchar_t *name, bool fallback) {
-        wchar_t inherited[32]{}, value[32]{};
-        GetPrivateProfileStringW(section, name, L"", inherited, 32, mo);
-        GetPrivateProfileStringW(section, name, inherited, value, 32, md);
+        wchar_t mo_value[32]{}, md_value[32]{}, value[32]{};
+        GetPrivateProfileStringW(section, name, L"", mo_value, 32, mo);
+        GetPrivateProfileStringW(section, name, mo_value, md_value, 32, md);
+        GetPrivateProfileStringW(section, name, md_value, value, 32, mt);
         if (!_wcsicmp(value, L"true") || !_wcsicmp(value, L"yes") || !wcscmp(value, L"1")) return true;
         if (!_wcsicmp(value, L"false") || !_wcsicmp(value, L"no") || !wcscmp(value, L"0")) return false;
         return fallback;
     };
     PluginSettings s;
     s.allow_unknown = flag(L"AllowUnknownHost", false);
+    s.auto_multicore = flag(L"EnableAutoMultiCore", true);
     s.enable_combat = flag(L"EnableMultithreadedCombat", true);
     s.enable_render = flag(L"EnableMultithreadedRender", true);
     s.enable_parallel_sight = flag(L"EnableParallelSight", true);
@@ -99,8 +126,18 @@ PluginSettings ReadSettings() {
     s.voxel_cache = flag(L"EnableSyringeVoxelCache", true);
     s.layer_sort = flag(L"EnableSyringeLayerSort", true);
     s.reveal = flag(L"EnableSyringeReveal", true);
-    s.workers = static_cast<int>(GetPrivateProfileIntW(section, L"WorkerThreads",
-        GetPrivateProfileIntW(section, L"WorkerThreads", 0, mo), md));
+    s.bullet_voxel_cache = flag(L"EnableSyringeBulletVoxelCache", true);
+    s.detach_bullet_fast = flag(L"EnableSyringeDetachBulletFast", true);
+    s.ionblast_draw = flag(L"EnableSyringeIonBlastDraw", true);
+    s.bullet_create_fast = flag(L"EnableSyringeBulletCreateFast", true);
+    s.infantry_draw_fast = flag(L"EnableInfantryDrawFast", true);
+    s.unlimited_control = flag(L"EnableUnlimitedControl", true);
+    s.unlimited_select = flag(L"EnableUnlimitedSelect", true);
+    s.arcing_fix = flag(L"EnableArcingFix", true);
+    s.fast_walk_fix = flag(L"EnableFastWalkFix", true);
+    for (auto file : {mo, md, mt}) {
+        s.workers = static_cast<int>(GetPrivateProfileIntW(section, L"WorkerThreads", s.workers, file));
+    }
     return s;
 }
 
@@ -151,9 +188,25 @@ RetailPaths InspectMappedModule(Address mapped_base, std::uint64_t disk_size, co
         });
 }
 
+static std::atomic<bool> g_AutoMultiCore{true};
+
+void EnsureMultiCoreAffinity(bool enabled, bool final_pass) {
+    static std::atomic<bool> unlocked{false};
+    if (!enabled || unlocked.load(std::memory_order_acquire)) return;
+
+    DWORD_PTR proc_mask = 0, sys_mask = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && sys_mask != 0
+        && (proc_mask & (proc_mask - 1)) == 0 && (sys_mask & (sys_mask - 1)) != 0) {
+        SetProcessAffinityMask(GetCurrentProcess(), sys_mask);
+    }
+    // Recheck on the first frame because cnc-ddraw can select a single CPU during DirectDrawCreate.
+    if (final_pass) unlocked.store(true, std::memory_order_release);
+}
+
 const RetailPaths &Features() {
     static const RetailPaths features = [] {
         auto settings = ReadSettings();
+        g_AutoMultiCore.store(settings.auto_multicore, std::memory_order_relaxed);
         Address const image = reinterpret_cast<Address>(GetModuleHandleW(nullptr));
         if (image != retail_image_base) return RetailPaths{};
         wchar_t path[MAX_PATH];
@@ -164,13 +217,17 @@ const RetailPaths &Features() {
         }
         std::uint64_t const disk_size = (static_cast<std::uint64_t>(file.nFileSizeHigh) << 32) | file.nFileSizeLow;
         auto paths = InspectMappedModule(image, disk_size, settings);
-        if (paths.targeting || paths.AnyParallel() || paths.voxel_cache || paths.reveal_area1 || paths.reveal_area3) {
+        if (paths.targeting || paths.AnyParallel() || paths.voxel_cache || paths.reveal_area1 || paths.reveal_area3
+            || paths.bullet_voxel_cache || paths.detach_bullet_fast || paths.ionblast_draw
+            || paths.bullet_create_fast || paths.infantry_draw_fast
+            || paths.unlimited_control || paths.unlimited_select || paths.arcing_fix || paths.fast_walk_fix) {
             HMODULE pinned{};
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                     reinterpret_cast<LPCWSTR>(&MTSyringeHooks), &pinned)) {
                 return RetailPaths{};
             }
             if (paths.AnyParallel()) {
+                EnsureMultiCoreAffinity(settings.auto_multicore, false);
                 MTRuntime::Configure(settings.workers, settings.enable_render, false, settings.enable_combat);
             }
         }
@@ -297,17 +354,70 @@ struct GroundScan {
     int method, mask, zone;
     Address coord;
     bool controlled, enemy_only;
+    bool check_rtti, require_discovered, check_zone;
+    int attacker_mzone;
     BestTarget<Address> best;
 
     explicit GroundScan(const SyringeRegisters &r)
         : attacker(r.ESI), stack(r.ESP), method(Read<int>(stack, 0x70)), mask(Read<int>(stack, 0x14)),
           zone(Read<int>(stack, 0x3C)), coord(r.EBP),
           controlled(Read<unsigned char>(stack, 0x13) != 0), enemy_only(Read<unsigned char>(stack, 0x78) != 0),
-          best{Read<Address>(stack, 0x20), Read<int>(stack, 0x1C)} {}
+          best{Read<Address>(stack, 0x20), Read<int>(stack, 0x1C)} {
+        check_rtti = (mask & 2) == 0;
+        Address const attacker_house = Read<Address>(attacker, 0x21C);
+        require_discovered = Read<int>(0x00A8B238) == 0 && attacker_house
+            && reinterpret_cast<HumanPlayer>(0x0050B6F0)(attacker_house);
+        check_zone = Features().zone_filter && zone >= 0;
+        attacker_mzone = check_zone ? Read<int>(Method<QueryType>(attacker, 0x84)(attacker), 0x5B4) : -1;
+        if (static_cast<unsigned>(attacker_mzone) >= 12u) check_zone = false;
+    }
 
     static int Count() { return Read<int>(technos, 0x10); }
     static Address ObjectAt(int i) { return Read<const Address *>(technos, 4)[i]; }
-    static GroundCandidate Describe(Address object) { return ReadCandidate(object); }
+
+    GroundCandidate Describe(Address object) const {
+        GroundCandidate c = ReadCandidate(object);
+        if (c.owner < 0 || !c.ground) return c;
+        if (object == attacker || Read<unsigned char>(object, 0x3D5) == 0) {
+            c.skip = true;
+            return c;
+        }
+
+        Address const vt = Read<Address>(object);
+        int rtti = 0;
+        switch (vt) {
+        case 0x7F5C70: rtti = 1; break;
+        case 0x7E22A4: rtti = 2; break;
+        case 0x7E3EBC: rtti = 6; break;
+        case 0x7EB058: rtti = 15; break;
+        }
+        if (check_rtti && rtti != 0 && ((1u << rtti) & static_cast<unsigned>(mask)) == 0) {
+            c.skip = true;
+            return c;
+        }
+        if (require_discovered && rtti != 2 && !Read<unsigned char>(object, 0x41A)
+            && !Read<unsigned char>(object, 0x41B)) {
+            c.skip = true;
+            return c;
+        }
+        if (rtti == 6) {
+            Address const btype = Read<Address>(object, 0x520);
+            if (btype && Read<unsigned char>(btype, 0x1701)) {
+                c.skip = true;
+                return c;
+            }
+        }
+        if (check_zone && (rtti == 1 || rtti == 15) && Read<unsigned char>(object, 0x8C) == 0) {
+            short cell[2] = {static_cast<short>(c.x >> 8), static_cast<short>(c.y >> 8)};
+            using QueryZone = int (__thiscall *)(Address, const short *, int, bool);
+            int const obj_zone = reinterpret_cast<QueryZone>(0x0056D230)(0x0087F7E8, cell, attacker_mzone, false);
+            if (obj_zone != zone) {
+                c.skip = true;
+                return c;
+            }
+        }
+        return c;
+    }
 
     bool AllowsFriendly() const {
         if (controlled || Read<unsigned char>(attacker, 0x298)) return true;
@@ -358,6 +468,29 @@ unsigned CheckOwner(SyringeRegisters &r) {
 }
 
 std::atomic<std::uint64_t> g_VoxelEpoch{1};
+
+struct PendingBulletVoxel {
+    BulletVoxelCache::Key key;
+    Address bullet;
+    std::uint64_t epoch;
+    bool active;
+};
+
+static thread_local PendingBulletVoxel pending{};
+static thread_local EventOverflowQueue g_OutOverflow;
+static thread_local ExtraSelectableList g_ExtraSelect;
+
+unsigned HandleOutListOverflow(Address ev_ptr, unsigned success_ret) {
+    g_OutOverflow.SyncFrame(Read<int>(0x00A8ED84));
+    if (!ev_ptr || (Read<int>(0x00A802C8) < 128 && g_OutOverflow.Empty())) return 0;
+    auto const get_time = Read<DWORD (__stdcall *)()>(0x007E1530);
+    return g_OutOverflow.Push(reinterpret_cast<const void *>(ev_ptr), get_time()) ? success_ret : 0;
+}
+
+BulletVoxelCache &BulletCache() {
+    static thread_local BulletVoxelCache cache;
+    return cache;
+}
 
 // Evaluates pure retail Sort_Y implementations directly without virtual dispatch.
 bool TryInlineSortY(Address obj, int &out_key) {
@@ -479,9 +612,295 @@ extern "C" __declspec(dllexport) std::uint32_t __cdecl MTSyringeInspectModule(co
     return InspectMappedModule(reinterpret_cast<Address>(mapped_base), disk_size, ReadSettings()).Mask();
 }
 
+extern "C" __declspec(dllexport) unsigned __cdecl MTOutListMission4(SyringeRegisters *r) {
+    if (!r || r->origin != outlist_mission4_hook || !Features().unlimited_control) return 0;
+    return HandleOutListOverflow(r->EAX, 0x00646F4Eu);
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTOutListMission6(SyringeRegisters *r) {
+    if (!r || r->origin != outlist_mission6_hook || !Features().unlimited_control) return 0;
+    return HandleOutListOverflow(r->EAX, 0x0064702Bu);
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTOutListTechno(SyringeRegisters *r) {
+    if (!r || r->origin != outlist_techno_hook || !Features().unlimited_control) return 0;
+    return HandleOutListOverflow(r->ESP + 0x10u, 0x006FFEADu);
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTQueueAINormal(SyringeRegisters *r) {
+    if (!r || r->origin != queue_ai_normal_hook || !Features().unlimited_control) return 0;
+    g_OutOverflow.SyncFrame(Read<int>(0x00A8ED84));
+    if (g_OutOverflow.Empty()) return 0;
+
+    using ExecuteDoList = int (__fastcall *)(int, int, Address, Address, Address);
+    using CleanDoList = void (__fastcall *)(Address);
+    auto &count = *reinterpret_cast<int *>(0x008B41F8);
+    auto &tail = *reinterpret_cast<int *>(0x008B4200);
+    constexpr int capacity = 16384;
+    while (!g_OutOverflow.Empty()) {
+        g_OutOverflow.DrainInto(count, tail, capacity, reinterpret_cast<unsigned char *>(0x008B4204),
+                                reinterpret_cast<unsigned long *>(0x00A70204), true);
+        if (g_OutOverflow.Empty() || count != capacity) break;
+
+        Address const player = Read<Address>(0x00A83D4C);
+        int const base_house = player ? Read<int>(Read<Address>(player, 0x34), 0xB8) : 0;
+        int const executed = reinterpret_cast<ExecuteDoList>(0x0064C380)(1, base_house, 0, 0, 0);
+        reinterpret_cast<CleanDoList>(0x0064D990)(0);
+        if (!executed || count >= capacity) break;
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTQueueAIMulti(SyringeRegisters *r) {
+    if (!r || r->origin != queue_ai_multi_hook || !Features().unlimited_control) return 0;
+    g_OutOverflow.SyncFrame(Read<int>(0x00A8ED84));
+    if (!g_OutOverflow.Empty()) {
+        g_OutOverflow.DrainInto(*reinterpret_cast<int *>(0x00A802C8), *reinterpret_cast<int *>(0x00A802D0),
+                                128, reinterpret_cast<unsigned char *>(0x00A802D4),
+                                reinterpret_cast<unsigned long *>(0x00A83A54), false);
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTAddSelectable(SyringeRegisters *r) {
+    if (!r || r->origin != add_selectable_hook || !Features().unlimited_select || !r->ECX || !r->ESP) return 0;
+    int const sel_count = Read<int>(r->ECX, 0xDB0);
+    if (sel_count == 0) {
+        g_ExtraSelect.Clear();
+        return 0;
+    }
+    if (sel_count < 500) return 0;
+
+    Address const obj = Read<Address>(r->ESP, 4);
+    int const px = Read<int>(r->ESP, 8), py = Read<int>(r->ESP, 0x0C);
+    int const w = Read<int>(0x00886FA8), h = Read<int>(0x00886FAC);
+    bool added = false;
+    if (px >= -32 && px <= w + 32 && py >= -32 && py <= h + 32) {
+        added = g_ExtraSelect.Add(obj, px + Read<int>(r->ECX, 0xB0), py + Read<int>(r->ECX, 0xB4));
+    }
+    r->EAX = added ? 1u : 0u;
+    return 0x006D9F71u;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTDetachSelectable(SyringeRegisters *r) {
+    if (r && r->origin == detach_selectable_hook && Features().unlimited_select) {
+        g_ExtraSelect.Detach(r->ECX);
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTRubberBandExtra(SyringeRegisters *r) {
+    if (!r || r->origin != rubber_band_extra_hook || !Features().unlimited_select || !r->ECX) return 0;
+    if (Read<int>(r->ECX, 0xDB0) == 0) {
+        g_ExtraSelect.Clear();
+        return 0;
+    }
+    int const sx = Read<int>(r->ECX, 0xD90), sy = Read<int>(r->ECX, 0xD94);
+    int const ex = Read<int>(r->ECX, 0xD98), ey = Read<int>(r->ECX, 0xD9C);
+    int const x0 = std::min(sx, ex), x1 = std::max(sx, ex);
+    int const y0 = std::min(sy, ey), y1 = std::max(sy, ey);
+    int const tx = Read<int>(r->ECX, 0xB0), ty = Read<int>(r->ECX, 0xB4);
+    for (auto const &e : g_ExtraSelect.Entries()) {
+        if (!e.object || !Read<unsigned char>(e.object, 0x90)) continue;
+        int const px = e.x - tx, py = e.y - ty;
+        if (px >= x0 && px <= x1 && py >= y0 && py <= y1) return 0x006DA13Eu;
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTSelectAtExtra(SyringeRegisters *r) {
+    if (!r || r->origin != select_at_extra_hook || !Features().unlimited_select || !r->EBP || !r->ESP) return 0;
+    if (Read<int>(r->EBP, 0xDB0) == 0) {
+        g_ExtraSelect.Clear();
+        return 0;
+    }
+    if (g_ExtraSelect.Count() == 0) return 0;
+
+    unsigned bestdist = Read<unsigned>(r->ESP, 0x10);
+    Address best = Read<Address>(r->ESP, 0x18);
+    int const pixelx = Read<int>(r->ESP, 0x1C), pixely = Read<int>(r->ESP, 0x20);
+    using DynCastTechno = Address (__fastcall *)(Address);
+    for (auto const &e : g_ExtraSelect.Entries()) {
+        if (!e.object) continue;
+        Address const tech = reinterpret_cast<DynCastTechno>(0x0040DD20)(e.object);
+        bool const pass = tech && Read<unsigned char>(e.object, 0x90) != 0
+            && Read<unsigned char>(tech, 0x81) == 0
+            && (Read<unsigned char>(tech, 0x41A) != 0 || Read<int>(tech, 0x220) != 2);
+        if (!pass) continue;
+        int const dx = e.x - pixelx, dy = e.y - pixely;
+        unsigned const dist = static_cast<unsigned>(static_cast<int>(double(dx * dx) + double(dy * dy) * 0.5));
+        if (dist < bestdist && dist < 200u) {
+            bestdist = dist;
+            best = e.object;
+            Write<unsigned>(r->ESP, bestdist, 0x10);
+            Write<Address>(r->ESP, best, 0x18);
+        }
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTSelectTheseExtra(SyringeRegisters *r) {
+    if (!r || r->origin != select_these_extra_hook || !Features().unlimited_select || !r->EBP || !r->ESP) return 0;
+    if (Read<int>(r->EBP, 0xDB0) == 0) {
+        g_ExtraSelect.Clear();
+        return 0;
+    }
+    if (g_ExtraSelect.Count() == 0) return 0;
+    Address const rect_ptr = Read<Address>(r->ESP, 0x18);
+    Address const callback = Read<Address>(r->ESP, 0x1C);
+    if (!rect_ptr) return 0;
+    BoxRect const rect = Read<BoxRect>(rect_ptr);
+    if (!rect.Valid()) return 0;
+    int const tx = Read<int>(r->EBP, 0xB0), ty = Read<int>(r->EBP, 0xB4);
+
+    using IsTypeSelFn = bool (__cdecl *)();
+    using TypeSelFn = void (__fastcall *)(Address);
+    using IsVehFn = bool (__thiscall *)(Address);
+    using QueryBool = bool (__thiscall *)(Address);
+    using CallbackFn = void (__cdecl *)(Address);
+    for (std::size_t i = 0; i < g_ExtraSelect.Count(); ++i) {
+        auto const e = g_ExtraSelect.Entries()[i];
+        Address const obj = e.object;
+        if (!obj || Read<unsigned char>(obj, 0x90) == 0) continue;
+        int const px = e.x - tx, py = e.y - ty;
+        if (px < rect.x || px >= rect.x + rect.width || py < rect.y || py >= rect.y + rect.height) continue;
+        if (reinterpret_cast<IsTypeSelFn>(0x00732D00)()) {
+            Address const cls = Method<QueryType>(obj, 0x88)(obj);
+            if (cls) reinterpret_cast<TypeSelFn>(0x007327D0)(cls + 0x24u);
+            continue;
+        }
+        if (callback) {
+            reinterpret_cast<CallbackFn>(callback)(obj);
+            continue;
+        }
+        int const rtti = Method<QueryInt>(obj, 0x2C)(obj);
+        bool force = false;
+        if (rtti == 6) {
+            Address const btype = Read<Address>(obj, 0x520);
+            if (btype && Read<Address>(btype, 0x408) && reinterpret_cast<IsVehFn>(0x00465D40)(btype)) {
+                force = true;
+            }
+        }
+        Address const owner = Method<QueryType>(obj, 0x3C)(obj);
+        if (owner && reinterpret_cast<HumanPlayer>(0x0050B6F0)(owner) && Method<QueryBool>(obj, 0x138)(obj)
+            && (rtti != 6 || force)) {
+            if (Method<QueryBool>(obj, 0x14C)(obj)) Write<unsigned char>(0x00822CF2, 0);
+        }
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTSelectableCount(SyringeRegisters *r) {
+    if (!r || r->origin != selectable_count_hook || !Features().unlimited_select || !r->ECX) return 0;
+    int const base_cnt = Read<int>(r->ECX, 0xDB0);
+    if (base_cnt == 0) g_ExtraSelect.Clear();
+    r->EAX = static_cast<unsigned>(base_cnt + static_cast<int>(g_ExtraSelect.Count()));
+    return 0x006DC426u;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTSelectableObject(SyringeRegisters *r) {
+    if (!r || r->origin != selectable_object_hook || !Features().unlimited_select || !r->ESP) return 0;
+    int const idx = Read<int>(r->ESP, 4);
+    if (idx < 500) return 0;
+    r->EAX = g_ExtraSelect.ObjectAt(static_cast<std::size_t>(idx - 500));
+    return 0x006DC43Eu;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTCalcProjectilePitch(SyringeRegisters *r) {
+    if (!r || r->origin != calc_pitch_hook || !Features().arcing_fix || !r->ESP) return 0;
+
+    bool const high_arc = (r->ECX & 0xFFu) != 0;
+    int const speed = static_cast<int>(r->EDX);
+    int const distance = Read<int>(r->ESP, 0x04);
+    int const height = Read<int>(r->ESP, 0x08);
+    double const gravity = Read<double>(r->ESP, 0x0C);
+    Address const pitch_ptr = Read<Address>(r->ESP, 0x14);
+    if (!pitch_ptr) return 0;
+
+    double angle = 0.0;
+    bool const ok = SolveProjectilePitchRad(high_arc, speed, distance, height, gravity, angle);
+    if (ok) Write<short>(pitch_ptr, RadianToRetailDir(angle));
+    r->EAX = ok ? 1u : 0u;
+    return 0x0048A9CAu;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTArcingFireFix(SyringeRegisters *r) {
+    if (!r || r->origin != arcing_fire_hook || !Features().arcing_fix
+        || !r->ESI || !r->EBX || !r->EAX || !r->EBP || !r->ESP) return 0;
+    // Radial fans keep their spread and use MTCalcProjectilePitch.
+    if (Read<int>(r->ESP, 0x68) > 0) return 0;
+    // Turning, vertical and dropping projectiles also use MTCalcProjectilePitch.
+    if (Read<int>(r->EAX, 0x2DC) > 0 || Read<unsigned char>(r->EAX, 0x2C0) != 0
+        || Read<unsigned char>(r->EAX, 0x29C) != 0) return 0;
+
+    Address const rules = Read<Address>(0x008871E0);
+    if (!rules) return 0;
+    double gravity = static_cast<double>(Read<int>(rules, 0x16B8));
+    if (Read<unsigned char>(r->EAX, 0x295) != 0) gravity *= 0.5;
+
+    int const dx = Read<int>(r->ESP, 0x94), dy = Read<int>(r->ESP, 0x98), dz = static_cast<int>(r->EDI);
+    int const max_speed = Read<int>(r->ESP, 0x28);
+    int const which = Read<int>(r->EBP, 0x0C);
+    using ShouldHighArcFn = bool (__thiscall *)(Address, int);
+    bool const high_arc = reinterpret_cast<ShouldHighArcFn>(0x0070D590)(r->ESI, which);
+    double vx = 0.0, vy = 0.0, vz = 0.0;
+    if (!SolveArcingVelocity(dx, dy, dz, max_speed, gravity, high_arc, vx, vy, vz)) return 0;
+
+    Write(r->ESP, vx, 0x50);
+    Write(r->ESP, vy, 0x58);
+    Write(r->ESP, vz, 0x60);
+    Write<unsigned char>(r->ESP, 1, 0x27);
+    return 0x006FF006u;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTWalkArrive(SyringeRegisters *r) {
+    if (!r || r->origin != walk_arrive_hook || !Features().fast_walk_fix || !r->ECX) return 0;
+    using QueryBool = bool (__thiscall *)(Address);
+    bool const emp = Method<QueryBool>(r->ECX, 0x37C)(r->ECX);
+    int const speed = emp ? 0 : Method<QueryInt>(r->ECX, 0x538)(r->ECX);
+    int const dist = static_cast<int>(r->EAX);
+    return dist <= WalkArrivalDistance(16, speed, emp) ? 0x0075BD79u : 0x0075BF85u;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTWalkStepClamp(SyringeRegisters *r) {
+    if (!r || r->origin != walk_clamp_hook || !Features().fast_walk_fix || !r->EBP || !r->EBX) return 0;
+    Address const linked = Read<Address>(r->EBP, 0x0C);
+    if (!linked) return 0;
+    int const speed = static_cast<int>(r->EAX);
+    if (speed <= 16) return 0;
+    int const dx = Read<int>(r->EBX, 0) - Read<int>(linked, 0x9C);
+    int const dy = Read<int>(r->EBX, 4) - Read<int>(linked, 0xA0);
+    int const dist = static_cast<int>(std::hypot(double(dx), double(dy)));
+    r->EAX = static_cast<unsigned>(ClampWalkStep(speed, dist));
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTMechArrive(SyringeRegisters *r) {
+    if (!r || r->origin != mech_arrive_hook || !Features().fast_walk_fix || !r->ECX) return 0;
+    using QueryBool = bool (__thiscall *)(Address);
+    bool const emp = Method<QueryBool>(r->ECX, 0x37C)(r->ECX);
+    int const speed = emp ? 0 : Method<QueryInt>(r->ECX, 0x538)(r->ECX);
+    int const dist = static_cast<int>(r->EAX);
+    return dist <= WalkArrivalDistance(15, speed, emp) ? 0x005B11E6u : 0x005B14AAu;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTMechStepClamp(SyringeRegisters *r) {
+    if (!r || r->origin != mech_clamp_hook || !Features().fast_walk_fix || !r->EBX) return 0;
+    Address const linked = Read<Address>(r->EBX, 0x0C);
+    if (!linked) return 0;
+    int const speed = static_cast<int>(r->EAX);
+    if (speed <= 15) return 0;
+    int const dx = Read<int>(r->EBX, 0x24) - Read<int>(linked, 0x9C);
+    int const dy = Read<int>(r->EBX, 0x28) - Read<int>(linked, 0xA0);
+    int const dist = static_cast<int>(std::hypot(double(dx), double(dy)));
+    r->EAX = static_cast<unsigned>(ClampWalkStep(speed, dist));
+    return 0;
+}
+
 extern "C" __declspec(dllexport) unsigned __cdecl MTGroundScan(SyringeRegisters *r) {
     const auto &features = Features();
     if (!r || r->origin != ground_hook || !features.targeting) return 0;
+    EnsureMultiCoreAffinity(g_AutoMultiCore.load(std::memory_order_relaxed), true);
     if (!features.whole_loop || r->EBX != 0 || !RetailTechnoTable(r->ESI)) {
         return features.owner_check ? CheckOwner(*r) : 0;
     }
@@ -508,6 +927,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTGroundScan(SyringeRegisters 
 extern "C" __declspec(dllexport) unsigned __cdecl MTSidebarPresent(SyringeRegisters *r) {
     const auto &features = Features();
     if (!r || r->origin != sidebar_hook || !features.sidebar) return 0;
+    EnsureMultiCoreAffinity(g_AutoMultiCore.load(std::memory_order_relaxed), true);
     HMODULE const wrapper = CncDDrawWrapper();
     if (!wrapper || Read<int>(r->ESP, 0x10) || Read<int>(r->ESP, 0x14)) return 0;
     DDSURFACEDESC src{}, dst{};
@@ -651,7 +1071,8 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTXSurfaceFillRect(SyringeRegi
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTVoxelCacheReset(SyringeRegisters *r) {
-    if (r && r->origin == voxel_reset_hook) {
+    const auto &features = Features();
+    if (r && r->origin == voxel_reset_hook && (features.voxel_cache || features.bullet_voxel_cache)) {
         g_VoxelEpoch.fetch_add(1, std::memory_order_relaxed);
     }
     return 0;
@@ -708,6 +1129,267 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTVoxelCacheBlit(SyringeRegist
         Write(0x00B1CFC0, WestwoodRectUnion(Read<BoxRect>(0x00B1CFC0), dest_rect));
     }
     return 0x0070774B;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTBulletCreateFast(SyringeRegisters *r) {
+    if (!r || r->origin != bullet_create_hook || !Features().bullet_create_fast || !r->ESP) return 0;
+
+    static thread_local IClassFactory *factory = nullptr;
+    static thread_local bool probed = false;
+    if (!probed) {
+        probed = true;
+        HMODULE const ole32 = GetModuleHandleW(L"ole32.dll");
+        if (!ole32) return 0;
+        auto const co_get_class_object = reinterpret_cast<decltype(&CoGetClassObject)>(
+            GetProcAddress(ole32, "CoGetClassObject"));
+        if (!co_get_class_object) return 0;
+        HRESULT const hr = co_get_class_object(*reinterpret_cast<const CLSID *>(0x007E96E0), 7u,
+            nullptr, IID_IClassFactory, reinterpret_cast<void **>(&factory));
+        if (FAILED(hr)) factory = nullptr;
+    }
+    if (!factory) return 0;
+
+    void *unk = nullptr;
+    HRESULT const hr = factory->CreateInstance(nullptr, *reinterpret_cast<const IID *>(0x007F7C90), &unk);
+    if (FAILED(hr) || !unk) return 0;
+
+    using ConstructFn = void (__thiscall *)(void *, Address type, Address target, Address payback,
+                                           int strength, Address warhead, int max_speed, int bright);
+    reinterpret_cast<ConstructFn>(0x004664C0)(unk, r->ECX, r->EDX, Read<Address>(r->ESP, 0x04),
+        Read<int>(r->ESP, 0x08), Read<Address>(r->ESP, 0x0C), Read<int>(r->ESP, 0x10), Read<int>(r->ESP, 0x14));
+    r->EAX = reinterpret_cast<Address>(unk);
+    return 0x0046B0B1u;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTBulletDrawVoxel(SyringeRegisters *r) {
+    if (!r || r->origin != bullet_voxel_hook || !Features().bullet_voxel_cache) return 0;
+    pending.active = false;
+    if (!r->ECX || !r->ESP) return 0;
+    Address const voxeldata = Read<Address>(r->ESP, 4);
+    Address const transform = Read<Address>(r->ESP, 8);
+    Address const drawpoint = Read<Address>(r->ESP, 0x0C);
+    Address const cliprect = Read<Address>(r->ESP, 0x10);
+    if (!voxeldata || !transform || !drawpoint || !cliprect) return 0;
+    BulletVoxelCache::Key key{};
+    key.voxlib = Read<Address>(voxeldata);
+    if (!key.voxlib) return 0;
+    key.motlib = Read<Address>(voxeldata, 4);
+    key.frame = Read<int>(r->ESP, 0x14);
+    std::memcpy(key.matrix_words, reinterpret_cast<const void *>(transform), sizeof(key.matrix_words));
+    std::memcpy(key.light_words, reinterpret_cast<const void *>(0x00887470), sizeof(key.light_words));
+    key.cam_hash = 2166136261u;
+    for (unsigned i = 0; i < sizeof(key.matrix_words); ++i) {
+        key.cam_hash = (key.cam_hash ^ Read<unsigned char>(0x00887430, i)) * 16777619u;
+    }
+    auto &cache = BulletCache();
+    auto const epoch = g_VoxelEpoch.load(std::memory_order_relaxed);
+    cache.SyncEpoch(epoch);
+    const auto *hit = cache.Find(key);
+    if (!hit) {
+        pending = {key, r->ECX, epoch, true};
+        return 0;
+    }
+
+    Address const btype = Read<Address>(r->ECX, 0xAC);
+    Address const schemes = Read<Address>(0x00B054D4);
+    Address const logical = Read<Address>(0x00887314);
+    if (!btype || !schemes || !logical) return 0;
+    int const color_idx = Read<int>(btype, 0x2D4);
+    if (color_idx < 0 || static_cast<unsigned>(color_idx) > (UINTPTR_MAX - schemes) / 4u) return 0;
+    Address const scheme = Read<Address>(schemes, static_cast<unsigned>(color_idx) * 4u);
+    Address const converter = scheme ? Read<Address>(scheme, 0x30C) : 0;
+    if (!converter) return 0;
+    int const flags = Read<int>(r->ESP, 0x18);
+    int const brightness = Read<int>(r->ESP, 0x1C);
+    bool const flat = Read<unsigned char>(btype, 0x2F7) != 0;
+    int const extra = flat ? Read<int>(0x0081AF00) : 0;
+    int const f = (flags & ~0x10) | (flat ? 0x2000 : 0);
+    int const zgrad = flat ? 0 : 2;
+    using BlitterFromFlagsFn = Address (__thiscall *)(Address, int);
+    Address const blitter = reinterpret_cast<BlitterFromFlagsFn>(0x00490B90)(converter, f);
+    if (!blitter) return 0;
+    struct RetailBSurface {
+        Address vtable;
+        int width, height, lock_count, bpp;
+        void *buf;
+        int buf_size;
+        unsigned char allocated, pad[3];
+    } cached_surf{0x007E2070, hit->width, hit->height, 0, 1,
+                  const_cast<unsigned char *>(hit->pixels.data()), hit->width * hit->height, 0, {}};
+    BoxRect const src_rect{0, 0, hit->width, hit->height};
+    struct Point2I { int x, y; } pt{hit->point_x + Read<int>(drawpoint), hit->point_y + Read<int>(drawpoint, 4)};
+    using BlitBlockFn = void (__fastcall *)(Address, Address, Address, const BoxRect *, const Point2I *,
+                                           Address, Address, Address, int, int, int, unsigned short, int);
+    reinterpret_cast<BlitBlockFn>(0x004AF2A0)(logical, converter, reinterpret_cast<Address>(&cached_surf),
+        &src_rect, &pt, cliprect, 0, blitter, extra, zgrad, brightness, 0, 0);
+    return 0x0046B257u;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTBulletDrawVoxelStore(SyringeRegisters *r) {
+    if (!r || r->origin != bullet_voxel_store_hook || !Features().bullet_voxel_cache || !pending.active) return 0;
+    pending.active = false;
+    if (!r->ESP || !r->EAX || Read<Address>(r->ESP, 0x10) != pending.bullet
+        || pending.epoch != g_VoxelEpoch.load(std::memory_order_relaxed)) return 0;
+    struct SurfaceRegion { int px, py, bx, by, bw, bh; };
+    auto const region = Read<SurfaceRegion>(r->EAX);
+    using GetSurfaceFn = Address (__cdecl *)();
+    Address const surf = reinterpret_cast<GetSurfaceFn>(0x00753C70)();
+    if (!surf || Read<Address>(surf) != 0x007E2070 || Read<int>(surf, 0x10) != 1) return 0;
+    int const w = Read<int>(surf, 4), h = Read<int>(surf, 8);
+    int const size = Read<int>(surf, 0x18);
+    if (size > 0 && std::int64_t(w) * h > size) return 0;
+    BulletCache().Store(pending.key, region.px, region.py, Read<const unsigned char *>(surf, 0x14),
+                        w, h, region.bx, region.by, region.bw, region.bh);
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTDetachBulletFast(SyringeRegisters *r) {
+    if (!r || r->origin != detach_bullet_hook || !Features().detach_bullet_fast || !r->ESI) return 0;
+    unsigned const rtti = r->EBX;
+    if (rtti != 8 && rtti != 20 && rtti != 22 && rtti != 29 && rtti != 41) return 0;
+    static thread_local bool busy = false;
+    if (busy) return 0;
+    busy = true;
+    struct Reset { bool &flag; ~Reset() { flag = false; } } reset{busy};
+    Address const target = r->ESI;
+    bool const all = (r->EDI & 0xFFu) != 0;
+    using DetachFn = void (__thiscall *)(Address, Address, bool);
+    auto detach = [&](Address list, unsigned first, unsigned second) {
+        int remaining = Read<int>(list, 0x10);
+        while (remaining > 0) {
+            remaining = std::min(remaining, Read<int>(list, 0x10));
+            auto const *vec = Read<const Address *>(list, 4);
+            if (remaining <= 0 || !vec) break;
+            Address const obj = vec[--remaining];
+            if (obj && (!first || Read<Address>(obj, first) == target || Read<Address>(obj, second) == target)) {
+                Method<DetachFn>(obj, 0x28)(obj, target, all);
+            }
+        }
+    };
+    auto detach_anim_attached = [&] {
+        if (Read<unsigned char>(target, 0x84) != 0) detach(0x00A8E9A8, 0, 0);
+    };
+    auto detach_common = [&] {
+        detach(0x0088A0F0, 0, 0);
+        detach(0x008B40E8, 0, 0);
+    };
+    if (rtti == 8) {
+        detach(0x00A8E9A8, 0x17C, 0xCC);
+        detach(0x00A8ED40, 0xB0, 0x10C);
+        detach(0x00A80208, 0, 0);
+    } else {
+        if (rtti == 22 || rtti == 41) detach(0x00A80208, 0, 0);
+        detach_anim_attached();
+    }
+    detach_common();
+    return 0x00725961u;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTInfantryDrawFast(SyringeRegisters *r) {
+    if (!r || r->origin != infantry_draw_hook || !Features().infantry_draw_fast || !r->EBP) return 0;
+    int const height = Method<QueryInt>(r->EBP, 0x1C8)(r->EBP);
+    if (height <= 0) {
+        Write<Address>(r->ESP, 0, 0x18);
+        return 0x00519291u;
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTIonBlastDrawAll(SyringeRegisters *r) {
+    if (!r || r->origin != ionblast_draw_hook || !Features().ionblast_draw) return 0;
+    constexpr unsigned done = 0x0053D8D3u;
+    if (Read<int>(0x00A8EB78) != 2) return done;
+    int const count = Read<int>(0x00AA0128);
+    auto const *items = Read<const Address *>(0x00AA011C);
+    if (count <= 0 || !items) return done;
+    Address const logical = Read<Address>(0x00887314);
+    Address const tactical = Read<Address>(0x00887324);
+    Address const zbuf = Read<Address>(0x00887644);
+    if (!logical || !tactical || !zbuf || Method<QueryInt>(logical, 0x70)(logical) != 2) return 0;
+    int const surf_w = Method<QueryInt>(logical, 0x7C)(logical);
+    int const surf_h = Method<QueryInt>(logical, 0x80)(logical);
+    int const stride = Method<QueryInt>(logical, 0x74)(logical);
+    if (surf_w <= 0 || surf_h <= 0 || stride / 2 < surf_w || std::int64_t(stride) * surf_h > PTRDIFF_MAX) return 0;
+    using LockFn = void *(__thiscall *)(Address, int, int);
+    using UnlockFn = bool (__thiscall *)(Address);
+    auto *base_ptr = static_cast<unsigned char *>(Method<LockFn>(logical, 0x5C)(logical, 0, 0));
+    if (!base_ptr) return 0;
+    struct UnlockGuard {
+        Address surface;
+        ~UnlockGuard() { Method<UnlockFn>(surface, 0x60)(surface); }
+    } guard{logical};
+
+    BoxRect const dclip = ra2mt::IntersectRect({0, 0, surf_w, surf_h},
+        {Read<int>(0x00886FA0), Read<int>(0x00886FA4), Read<int>(0x00886FA8), Read<int>(0x00886FAC) - 7});
+    if (!dclip.Valid()) return done;
+    auto * const base_u16 = reinterpret_cast<std::uint16_t *>(base_ptr);
+    std::ptrdiff_t const total_u16 = (static_cast<std::ptrdiff_t>(stride) * surf_h) / 2;
+    auto const *lut = reinterpret_cast<const int *>(0x00A9FAE8);
+    auto const z_scroll = Read<std::uint16_t>(zbuf, 0x24);
+    int const z_bw = Read<int>(zbuf, 0x28);
+    Address const z_end = Read<Address>(zbuf, 0x1C);
+    if (z_bw <= 0 || !z_end) return 0;
+    using CoordToPixelFn = bool (__thiscall *)(Address, Address, int *);
+    using ZLeptonToPixelFn = int (__fastcall *)(int);
+    using ZBufOffsetFn = Address (__thiscall *)(Address, int, int);
+    auto const offset = reinterpret_cast<ZBufOffsetFn>(0x007BD130);
+    static thread_local IonBlastSpanCache span_cache;
+    static thread_local IonBlastDedupSet dedup;
+    dedup.BeginFrame();
+    for (int i = count - 1; i >= 0; --i) {
+        Address const blast = items[i];
+        if (!blast) continue;
+        int const life = Read<int>(blast, 0x0C);
+        if (static_cast<unsigned>(life) >= 80u) continue;
+        int pt[2]{};
+        if (!reinterpret_cast<CoordToPixelFn>(0x006D2140)(tactical, blast, pt)) continue;
+        if (count > 12 && dedup.SeenOrInsert(life, pt[0], pt[1])) continue;
+        Address const bsurf = Read<Address>(0x00A9FFC8, static_cast<unsigned>(life) * 4u);
+        if (!bsurf || Read<Address>(bsurf) != 0x007E2070 || Read<int>(bsurf, 4) != 512
+            || Read<int>(bsurf, 8) != 256 || Read<int>(bsurf, 0x10) != 1) continue;
+        auto const *src_buf = Read<const signed char *>(bsurf, 0x14);
+        if (!src_buf) continue;
+        BoxRect drect{pt[0] - 256, pt[1] - 128, 512, 256}, srect{0, 0, 512, 256};
+        if (!BlitClip(drect, dclip, srect, {0, 0, 512, 256})) continue;
+        int const depth_z = reinterpret_cast<ZLeptonToPixelFn>(0x006D20E0)(Read<int>(blast, 8));
+        auto const draw_z0 = static_cast<std::uint16_t>(z_scroll - static_cast<std::uint16_t>(depth_z)
+                                                       - static_cast<std::uint16_t>(drect.y) - 3u);
+        Address const z_base_addr = offset(zbuf, 0, drect.y);
+        bool const fast_z = z_base_addr && z_base_addr
+            + (surf_w + std::uint64_t(srect.height + 1) * z_bw) * 2u < z_end;
+        const std::vector<IonSpan> *spans;
+        try {
+            spans = &span_cache.SpansFor(life, src_buf);
+        } catch (...) {
+            continue;
+        }
+        for (auto const &span : *spans) {
+            if (span.y < srect.y) continue;
+            if (span.y >= srect.y + srect.height) break;
+            int const sx0 = std::max<int>(span.x0, srect.x);
+            int const sx1 = std::min<int>(span.x1, srect.x + srect.width);
+            if (sx0 >= sx1) continue;
+            int const ry = span.y - srect.y;
+            auto const draw_z = static_cast<std::uint16_t>(draw_z0 - ry);
+            auto *drow = reinterpret_cast<std::uint16_t *>(base_ptr
+                + static_cast<std::ptrdiff_t>(dclip.y + drect.y + ry) * stride) + dclip.x + drect.x;
+            auto const *srow = src_buf + static_cast<std::size_t>(span.y) * 512u;
+            auto const *zrow = fast_z ? reinterpret_cast<const std::uint16_t *>(z_base_addr)
+                + static_cast<std::ptrdiff_t>(ry) * z_bw + drect.x : nullptr;
+            for (int sx = sx0; sx < sx1; ++sx) {
+                int const rx = sx - srect.x;
+                int const idx = srow[sx];
+                if (idx <= 0) continue;
+                auto const *zp = zrow ? zrow + rx : reinterpret_cast<const std::uint16_t *>(
+                    offset(zbuf, drect.x + rx, drect.y + ry));
+                if (zp && *zp > draw_z) {
+                    std::ptrdiff_t const src_off = (drow + rx - base_u16) + lut[idx];
+                    if (src_off >= 0 && src_off < total_u16) drow[rx] = base_u16[src_off];
+                }
+            }
+        }
+    }
+    return done;
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTLayerSort(SyringeRegisters *r) {

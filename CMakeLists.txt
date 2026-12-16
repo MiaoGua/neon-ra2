@@ -16,6 +16,8 @@ endif()
 set(RA2_CXX_STANDARD 20 CACHE STRING "C++ standard version for modern build")
 option(RA2_LARGE_ADDRESS_AWARE "Enable /LARGEADDRESSAWARE (up to 4 GB VA on 64-bit Windows)" ON)
 option(RA2_DETERMINISTIC_BASE "Link with fixed/non-ASLR 0x400000 base for easier debugging" ON)
+option(RA2_ENABLE_LTCG "Enable MSVC /GL and /LTCG whole-program optimization in Release builds" ON)
+option(RA2_ENABLE_AVX2 "Enable /arch:AVX2 with /fp:precise in x64 Release builds" ON)
 option(RA2_BUILD_MT_TESTS "Build pure-C++ runtime and multithreaded test suites" ON)
 if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "X86")
     option(RA2_BUILD_SYRINGE_PLUGIN "Build the retail Syringe companion DLL" ON)
@@ -148,6 +150,13 @@ target_compile_options(ra2_common_opts INTERFACE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release,RelWithDebInfo>>:/O2>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release,RelWithDebInfo>>:/Ob2>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release,RelWithDebInfo>>:/Oi>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/Gw>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>,$<BOOL:${RA2_ENABLE_LTCG}>>:/GL>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>,$<EQUAL:${CMAKE_SIZEOF_VOID_P},8>,$<BOOL:${RA2_ENABLE_AVX2}>>:/arch:AVX2>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>,$<EQUAL:${CMAKE_SIZEOF_VOID_P},8>,$<BOOL:${RA2_ENABLE_AVX2}>>:/fp:precise>
+)
+target_link_options(ra2_common_opts INTERFACE
+    $<$<AND:$<CONFIG:Release>,$<BOOL:${RA2_ENABLE_LTCG}>>:/LTCG>
 )
 
 # Shared link options and Win32 system libraries for engine and console test executables.
@@ -243,7 +252,7 @@ target_link_options(gamemd PRIVATE /SUBSYSTEM:WINDOWS)
 if(CMAKE_SIZEOF_VOID_P EQUAL 4 AND RA2_DETERMINISTIC_BASE)
     target_link_options(gamemd PRIVATE /DYNAMICBASE:NO /BASE:0x400000)
 endif()
-target_link_libraries(gamemd PRIVATE ra2_common_link)
+target_link_libraries(gamemd PRIVATE ra2_common_opts ra2_common_link)
 
 function(ra2_add_console_test target_name source_file)
     add_executable(${target_name}

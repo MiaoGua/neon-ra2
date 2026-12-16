@@ -23,6 +23,8 @@ namespace MTCombat {
 	void Invalidate_Wave();
 	void Before_Logic_Object(ObjectClass * object);
 	void After_Logic_Object(ObjectClass * object);
+	void Notify_Target_Mutated(TechnoClass const * target);
+	void Notify_Target_Mutated_Damage(TechnoClass const * target, AbstractClass const * prev_tarcom);
 	bool Is_Wave_Clean_For_Test();
 	unsigned long long Validation_Passes_For_Test();
 	unsigned long long Pruned_Buckets_For_Test();
@@ -43,7 +45,9 @@ namespace MTCombat {
 	RTTIType Native_Kind(TechnoClass const & object);
 	bool Is_Native_Unit(AbstractClass const & object);
 	bool Is_Native_Cell(AbstractClass const & object);
+	bool Is_Native_Ground_Occupier(ObjectClass const & object);
 	bool Has_Drive_Locomotor(ILocomotion const * locomotor);
+	bool Has_Walk_Locomotor(ILocomotion const * locomotor);
 	bool Scan_Ground(TechnoClass const & source, ThreatType method, int mask, int zone, Coord const & coord,
 		bool onlyenemy, bool controlled, ObjectClass const *& bestobject, int & bestval);
 }

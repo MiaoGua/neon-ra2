@@ -74,6 +74,10 @@
 #include "weapon.h"
 #include "bench.hh"
 #include "cast.h"
+#ifdef RA2_MODERN_BUILD
+#include "bullettype.h"
+#include "mt_combat.h"
+#endif
 
 struct DoStruct {
 	bool Interrupt;
@@ -558,11 +562,23 @@ void InfantryClass::Draw_It(Point2D const & xpoint, Rect const & cliprect) const
 	if (Map[Center_Coord().As_Cell()].Is_Shrouded()) tint = 0;
 
 	if (CurrentTube == -1) {
+#ifdef RA2_MODERN_BUILD
+		bool is_ballistic_air = false;
+		if (HeightAGL > 0) {
+			IPersistPtr persist = Locomotion;
+			CLSID clsid;
+			persist->GetClassID(&clsid);
+			is_ballistic_air = (clsid == CLSID_BallisticLocomotion);
+		}
+
+		if (is_ballistic_air) {
+#else
 		IPersistPtr persist = Locomotion;
 		CLSID clsid;
 		persist->GetClassID(&clsid);
 
 		if (HeightAGL > 0 && clsid == CLSID_BallisticLocomotion) {
+#endif
 			ShapeSet const * shapefile = (ShapeSet const *)FileSystem::LoadFile("POD.SHP", false);
 			Point2D spoint = xpoint + Point2D(Locomotion->Shadow_Point());
 			Draw_Shape(
@@ -3061,6 +3077,80 @@ bool InfantryClass::Theft_AI(void)
 // FUNCTION: GAMEMD 0x005206B0
 void InfantryClass::Firing_AI(void)
 {
+#ifdef RA2_MODERN_BUILD
+	// Skip firing checks only when the target is beyond the active weapon's maximum range.
+	if (TarCom != NULL && !IsFiring && Class != NULL
+		&& MTCombat::Is_Native_Ground_Occupier(*this) && MTCombat::Has_Walk_Locomotor(Locomotion)
+		&& !Class->IsGattling && !Class->HasMultipleTurrets() && !Class->IsEngineer
+		&& !Class->IsVehicleThief && !Class->IsBomber && !Class->IsThief && !Class->IsAgent
+		&& (Class->DeployFire ? unsigned(Class->DeployFireWeapon) < 2
+			: (Class->Weapons[1].Weapon == NULL && Class->EliteWeapons[1].Weapon == NULL))) {
+		int const wslot = Class->DeployFire && (Doing == 0x1b || Doing == 0x1c || Doing == 0x1d || Doing == 0x1e)
+			? Class->DeployFireWeapon : 0;
+		WeaponTypeClass const * const w0 = (Veterancy.Is_Elite() && Class->EliteWeapons[wslot].Weapon != NULL)
+			? Class->EliteWeapons[wslot].Weapon : Class->Weapons[wslot].Weapon;
+		if (w0 != NULL && DirectRockerLinkedUnit == NULL && SpawnManager == NULL
+			&& Cloak == UNCLOAKED && Arm.Value() == 0 && !BeingWarpedOut && !WarpingOut
+			&& LocomotorTarget == NULL && TemporalImUsing == NULL && Transporter == NULL
+			&& !InOpenToppedTransport && BunkerLinkedItem == NULL && !IsOnBridge && !IsParalyzed()
+			&& w0->Bullet != NULL && w0->Range > 0 && w0->Range <= 262144 && Class->AirRangeBonus <= 262144
+			&& static_cast<long long>(w0->Attack) + w0->AmbientDamage >= 0
+			&& !w0->CellRangefinding && !w0->Spawner && !w0->IsMagBeam && !w0->UseFireParticles
+			&& !w0->IsRailgun && !w0->UseSparkParticles && !w0->IsSonic) {
+			FootClass const * target_foot = NULL;
+			if (TarCom->RTTI == RTTI_UNIT) {
+				UnitClass const * const unit = static_cast<UnitClass const *>(TarCom);
+				if (MTCombat::Is_Native_Ground_Occupier(*unit) && MTCombat::Has_Drive_Locomotor(unit->Locomotion)) {
+					target_foot = unit;
+				}
+			} else if (TarCom->RTTI == RTTI_INFANTRY) {
+				InfantryClass const * const infantry = static_cast<InfantryClass const *>(TarCom);
+				if (MTCombat::Is_Native_Ground_Occupier(*infantry) && MTCombat::Has_Walk_Locomotor(infantry->Locomotion)) {
+					target_foot = infantry;
+				}
+			}
+			if (target_foot != NULL && !target_foot->IsOnBridge && target_foot->Cloak == UNCLOAKED && !target_foot->Disguised) {
+				Cell const src_cell_id = PositionCoord.As_Cell();
+				Cell const tgt_cell_id = target_foot->PositionCoord.As_Cell();
+				if (unsigned(src_cell_id.X) < MAP_CELL_W && unsigned(src_cell_id.Y) < MAP_CELL_H
+					&& unsigned(tgt_cell_id.X) < MAP_CELL_W && unsigned(tgt_cell_id.Y) < MAP_CELL_H) {
+					int const src_idx = src_cell_id.Y * MAP_CELL_W + src_cell_id.X;
+					int const tgt_idx = tgt_cell_id.Y * MAP_CELL_W + tgt_cell_id.X;
+					int const map_len = Map.Array.Length();
+					if (src_idx < map_len && tgt_idx < map_len) {
+						CellClass const * const src_cell = Map.Array[src_idx];
+						CellClass const * const tgt_cell = Map.Array[tgt_idx];
+						if (src_cell != NULL && tgt_cell != NULL
+							&& src_cell->CellID == src_cell_id && tgt_cell->CellID == tgt_cell_id
+							&& (!w0->Bullet->SubjectToElevation
+								|| (Rule->ElevationIncrement > 0
+									&& Rule->ElevationIncrementBonus >= 0.0
+									&& Rule->ElevationBonusCap >= 0.0
+									&& Rule->ElevationBonusCap <= 256.0))) {
+							long long max_r = static_cast<long long>(w0->Range)
+								+ (Class->AirRangeBonus > 0 ? static_cast<long long>(Class->AirRangeBonus) : 0LL);
+							if (w0->Bullet->SubjectToElevation) {
+								long long const dh = src_cell->Height > tgt_cell->Height
+									? (static_cast<long long>(src_cell->Height) - static_cast<long long>(tgt_cell->Height) + 4LL)
+									: 4LL;
+								max_r += ((static_cast<long long>(Rule->ElevationBonusCap) + 1LL) << 8)
+									+ dh * LEVEL_LEPTON_H;
+							}
+							max_r += (max_r >> 11) + 4LL;
+							long long const dx = static_cast<long long>(PositionCoord.X)
+								- static_cast<long long>(target_foot->PositionCoord.X);
+							long long const dy = static_cast<long long>(PositionCoord.Y)
+								- static_cast<long long>(target_foot->PositionCoord.Y);
+							if ((dx < 0 ? -dx : dx) > max_r || (dy < 0 ? -dy : dy) > max_r) {
+								return;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+#endif
 	if (TarCom != NULL) {
 		int primary = What_Weapon_Should_I_Use(TarCom);
 

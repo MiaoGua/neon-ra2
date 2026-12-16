@@ -206,7 +206,11 @@ class Tactical : public AbstractClass
 
 	public:
 		enum {
+#ifdef RA2_MODERN_BUILD
+			MAX_SELECTABLE_OBJECTS = 32768
+#else
 			MAX_SELECTABLE_OBJECTS = 500
+#endif
 		};
 
 		wchar_t ScreenText[64];

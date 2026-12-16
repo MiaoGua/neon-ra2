@@ -2816,12 +2816,24 @@ static void Queue_AI_Normal(void)
 		Queue_Record();
 	}
 
+#ifdef RA2_MODERN_BUILD
+	// Clean_DoList can refill the ring from DoList.Overflow.
+	do {
+		if (!Execute_DoList(1, static_cast<HousesType>(PlayerPtr->Class->House), NULL, NULL, NULL)) {
+			GameActive = 0;
+			return;
+		}
+
+		Clean_DoList(NULL);
+	} while (DoList.Count && GameActive);
+#else
 	if (!Execute_DoList(1, static_cast<HousesType>(PlayerPtr->Class->House), NULL, NULL, NULL)) {
 		GameActive = 0;
 		return;
 	}
 
 	Clean_DoList(NULL);
+#endif
 }
 
 static void Queue_Playback(void)

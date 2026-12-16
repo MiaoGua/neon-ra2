@@ -32,6 +32,7 @@
 #include "infantry.h"
 #ifdef RA2_MODERN_BUILD
 #include "mt_pathfind.h"
+#include <algorithm>
 #endif
 
 // SYNTHETIC: GAMEMD 0x0075A880 SYMBOL
@@ -422,7 +423,13 @@ void WalkLocomotionClass::Movement_AI(bool first_pass)
 
 		IsReallyMoving = true;
 
+#ifdef RA2_MODERN_BUILD
+		int const dist = Distance(Point2D(LinkedTo->Center_Coord()), Point2D(HeadToCoord));
+		int const arrive = LinkedTo->IsUnderEMP() ? 16 : (std::min)((std::max)(16, LinkedTo->Current_Speed()), 127);
+		if (dist <= arrive) {
+#else
 		if (Distance(Point2D(LinkedTo->Center_Coord()), Point2D(HeadToCoord)) < 17) {
+#endif
 			LinkedTo->Mark(MARK_UP);
 
 			if (LinkedTo->Path[0] == FACING_NONE) {
@@ -471,7 +478,12 @@ void WalkLocomotionClass::Movement_AI(bool first_pass)
 				Do_Turn((DirStruct &)face);
 
 				Cell old_cell = LinkedTo->Get_Cell();
+#ifdef RA2_MODERN_BUILD
+				int const step = (speed > dist && dist > 0) ? dist : speed;
+				Coord new_coord = Move_Coord(LinkedTo->Get_Coord(), face, step);
+#else
 				Coord new_coord = Move_Coord(LinkedTo->Get_Coord(), face, speed);
+#endif
 				Cell new_cell = new_coord;
 
 				bool moved = (old_cell != new_cell);

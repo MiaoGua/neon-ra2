@@ -6,6 +6,10 @@
 
 #include "assert.h"
 #include "bsearch.h"
+#ifdef RA2_MODERN_BUILD
+#include <cstring>
+#include <type_traits>
+#endif
 
 #ifndef _USERENTRY
 #define _USERENTRY __cdecl
@@ -35,11 +39,7 @@ class IndexClass
 #ifdef RA2_MODERN_BUILD
 		void Ensure_Sorted(void) const
 		{
-			if (IndexCount > 0 && !IsSorted) {
-				qsort(&IndexTable[0], IndexCount, sizeof(IndexTable[0]), search_compfunc);
-				Invalidate_Archive();
-				IsSorted = true;
-			}
+			if (!IsSorted) Sort_All();
 		}
 
 		bool Is_Sorted(void) const { return(IndexCount == 0 || IsSorted); }
@@ -88,6 +88,24 @@ class IndexClass
 		int IndexSize;
 
 		mutable bool IsSorted;
+#ifdef RA2_MODERN_BUILD
+		mutable unsigned char UnsortedTail;
+
+		static bool Is_Less(NodeElement const & a, NodeElement const & b)
+		{
+			return(a < b);
+		}
+
+		void Sort_All(void) const
+		{
+			if (IndexCount > 1) {
+				qsort(&IndexTable[0], IndexCount, sizeof(IndexTable[0]), search_compfunc);
+			}
+			UnsortedTail = 0;
+			IsSorted = true;
+			Invalidate_Archive();
+		}
+#endif
 
 		mutable NodeElement const * Archive;
 
@@ -110,6 +128,9 @@ IndexClass<INDEX, T>::IndexClass(void) :
 	IndexCount(0),
 	IndexSize(0),
 	IsSorted(false),
+#ifdef RA2_MODERN_BUILD
+	UnsortedTail(0),
+#endif
 	Archive(0)
 {
 	Invalidate_Archive();
@@ -129,6 +150,9 @@ void IndexClass<INDEX, T>::Clear(void)
 	IndexCount = 0;
 	IndexSize = 0;
 	IsSorted = false;
+#ifdef RA2_MODERN_BUILD
+	UnsortedTail = 0;
+#endif
 	Invalidate_Archive();
 }
 
@@ -200,11 +224,15 @@ T const & IndexClass<INDEX, T>::Fetch_By_Position(int pos) const
 {
 	assert(pos < IndexCount);
 
+#ifdef RA2_MODERN_BUILD
+	Ensure_Sorted();
+#else
 	if (!IsSorted) {
 		qsort(&IndexTable[0], IndexCount, sizeof(IndexTable[0]), search_compfunc);
 		Invalidate_Archive();
 		IsSorted = true;
 	}
+#endif
 
 	return(IndexTable[pos].Data);
 }
@@ -249,8 +277,24 @@ bool IndexClass<INDEX, T>::Add_Index(INDEX const & id, T const & data)
 
 	IndexTable[IndexCount].ID = id;
 	IndexTable[IndexCount].Data = data;
+#ifdef RA2_MODERN_BUILD
+	int const prev_sorted = IndexCount - static_cast<int>(UnsortedTail);
+	bool const stays_sorted = UnsortedTail == 0 &&
+		(prev_sorted == 0 || Is_Less(IndexTable[prev_sorted - 1], IndexTable[IndexCount]));
+#endif
 	IndexCount++;
+#ifdef RA2_MODERN_BUILD
+	if (!stays_sorted) {
+		if (UnsortedTail < 255) {
+			++UnsortedTail;
+		} else {
+			Sort_All();
+		}
+	}
+	IsSorted = (UnsortedTail == 0);
+#else
 	IsSorted = false;
+#endif
 
 	return(true);
 }
@@ -273,10 +317,30 @@ bool IndexClass<INDEX, T>::Remove_Index(INDEX const & id)
 
 	if (found_index != -1) {
 
+#ifdef RA2_MODERN_BUILD
+		if constexpr (std::is_trivially_copyable_v<NodeElement>) {
+			if (found_index + 1 < IndexCount) {
+				std::memmove(&IndexTable[found_index], &IndexTable[found_index + 1],
+					static_cast<std::size_t>(IndexCount - found_index - 1) * sizeof(NodeElement));
+			}
+		} else {
+			for (int index = found_index + 1; index < IndexCount; index++) {
+				IndexTable[index - 1] = IndexTable[index];
+			}
+		}
+		int const sorted_count = IndexCount - static_cast<int>(UnsortedTail);
+		if (found_index >= sorted_count && UnsortedTail > 0) {
+			--UnsortedTail;
+		}
+#else
 		for (int index = found_index+1; index < IndexCount; index++) {
 			IndexTable[index-1] = IndexTable[index];
 		}
+#endif
 		IndexCount--;
+#ifdef RA2_MODERN_BUILD
+		IsSorted = (UnsortedTail == 0);
+#endif
 
 		NodeElement fake;
 		fake.ID = 0;
@@ -311,9 +375,23 @@ typename IndexClass<INDEX, T>::NodeElement const * IndexClass<INDEX, T>::Search_
 	}
 
 	if (!IsSorted) {
+#ifdef RA2_MODERN_BUILD
+		if (UnsortedTail <= 128) {
+			int const sorted_count = IndexCount - static_cast<int>(UnsortedTail);
+			for (int i = sorted_count; i < IndexCount; ++i) {
+				if (IndexTable[i].ID == id) return(&IndexTable[i]);
+			}
+			if (sorted_count == 0) return(0);
+			NodeElement node;
+			node.ID = id;
+			return(Binary_Search(IndexTable, sorted_count, node));
+		}
+		Sort_All();
+#else
 		qsort(&IndexTable[0], IndexCount, sizeof(IndexTable[0]), search_compfunc);
 		Invalidate_Archive();
 		IsSorted = true;
+#endif
 	}
 
 	NodeElement node;

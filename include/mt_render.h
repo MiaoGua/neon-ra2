@@ -41,7 +41,8 @@ enum class GroundUnitPrepState : std::uint8_t {
 	SkipInvisible,
 	DeferredSerialFoot,
 	FallbackFoot,
-	ReadyVoxel
+	ReadyVoxel,
+	ReadyInfantryShape
 };
 
 struct PreparedGroundUnitDraw {
@@ -55,6 +56,13 @@ struct PreparedGroundUnitDraw {
 	ConvertClass const * TargetConvert;
 	Blitter const * CompositeBlitter;
 	RLEBlitter const * ShadowBlitter;
+	void const * InfBodyPixels;
+	Rect InfBodyDest;
+	Rect InfBodyFull;
+	void const * InfShadPixels;
+	Rect InfShadDest;
+	Rect InfShadFull;
+	int InfShadZAdjust;
 	int ZAdjust;
 	int Brightness;
 	std::uint16_t Tint;
@@ -62,6 +70,8 @@ struct PreparedGroundUnitDraw {
 	GroundUnitPrepState State;
 	bool BridgeFudge;
 	bool NeedsPostRender;
+	bool InfBodyCompressed;
+	bool InfShadCompressed;
 };
 
 // Read-only parallel preparation of a LAYER_GROUND object for Tactical::Draw_Objects.
@@ -79,6 +89,11 @@ bool MT_Commit_Prepared_Ground_Unit(
 	Surface & target_surface,
 	Rect const & cliprect,
 	std::uint64_t expected_epoch);
+
+bool MT_Commit_Prepared_Ground_Infantry(
+	PreparedGroundUnitDraw const & prep,
+	Surface & target_surface,
+	Rect const & cliprect);
 
 struct MTRenderCheckpoint {
 	std::size_t CommandCount;
@@ -204,6 +219,16 @@ public:
 		ZGradientType zgrad,
 		int intensity,
 		unsigned short tint);
+
+	static bool Try_Enqueue_Spot_Light(
+		Surface & dest,
+		Rect const & dcliprect,
+		Rect const & ddrect,
+		Surface const & source,
+		Rect const & scliprect,
+		Rect const & ssrect,
+		int colormode,
+		unsigned char disable_flags);
 
 	static bool Try_Enqueue_Bit_Blit(
 		Surface & dest,

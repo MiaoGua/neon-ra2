@@ -24,12 +24,31 @@
 #include <cstdlib>
 #include <cstring>
 
+#ifdef RA2_MODERN_BUILD
+static thread_local struct {
+	INIClass const * Ini;
+	INIClass::INISection const * Section;
+	INIClass::INIEntry * Node;
+	int Index;
+} g_IniEntryCache{NULL, NULL, NULL, -1};
+
+static void Invalidate_Entry_Cache(INIClass const * ini)
+{
+	if (g_IniEntryCache.Ini == ini) {
+		g_IniEntryCache = {NULL, NULL, NULL, -1};
+	}
+}
+#endif
+
 // SYNTHETIC: GAMEMD 0x005256D0 SYMBOL
 // _$E7
 
 // FUNCTION: GAMEMD 0x005256F0
 INIClass::~INIClass(void)
 {
+#ifdef RA2_MODERN_BUILD
+	Invalidate_Entry_Cache(this);
+#endif
 	Clear();
 }
 
@@ -471,6 +490,9 @@ void INIClass::Reset(void)
 {
 	CurrentSectionName = NULL;
 	CurrentSection = NULL;
+#ifdef RA2_MODERN_BUILD
+	Invalidate_Entry_Cache(this);
+#endif
 }
 
 // FUNCTION: GAMEMD 0x00526B10
@@ -500,6 +522,28 @@ char const * INIClass::Get_Entry(char const * section, int index) const
 {
 	INISection * secptr = Find_Section(section);
 
+#ifdef RA2_MODERN_BUILD
+	if (secptr != NULL && index >= 0 && index < secptr->EntryIndex.Count()) {
+		INIEntry * entryptr;
+		int position = 0;
+		if (g_IniEntryCache.Ini == this && g_IniEntryCache.Section == secptr &&
+			g_IniEntryCache.Node != NULL && g_IniEntryCache.Index >= 0 && index >= g_IniEntryCache.Index) {
+			entryptr = g_IniEntryCache.Node;
+			position = g_IniEntryCache.Index;
+		} else {
+			entryptr = secptr->EntryList.First();
+		}
+
+		while (entryptr != NULL && entryptr->Is_Valid()) {
+			if (position == index) {
+				g_IniEntryCache = {this, secptr, entryptr, index};
+				return(entryptr->Entry);
+			}
+			++position;
+			entryptr = entryptr->Next();
+		}
+	}
+#else
 	if (secptr != NULL && index < secptr->EntryIndex.Count()) {
 		INIEntry * entryptr = secptr->EntryList.First();
 
@@ -509,6 +553,7 @@ char const * INIClass::Get_Entry(char const * section, int index) const
 			entryptr = entryptr->Next();
 		}
 	}
+#endif
 	return(NULL);
 }
 
@@ -855,6 +900,9 @@ bool INIClass::Put_Float(Wstring const & section, Wstring const & entry, double 
 // FUNCTION: GAMEMD 0x00528660
 bool INIClass::Put_String(char const * section, char const * entry, char const * string)
 {
+#ifdef RA2_MODERN_BUILD
+	Invalidate_Entry_Cache(this);
+#endif
 	if (section == NULL || entry == NULL) return(false);
 
 	INISection * secptr = Find_Section(section);

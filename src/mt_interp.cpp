@@ -13,6 +13,8 @@
 #include "infantry.h"
 #include "ini.h"
 #include "mouse.h"
+#include "mt_combat.h"
+#include "mt_runtime.h"
 #include "scenario.h"
 #include "tactical.h"
 #include "unit.h"
@@ -47,18 +49,48 @@ struct FacingBinding {
 };
 
 std::vector<FacingBinding> facing_bindings;
+bool facing_bindings_ready = false;
+
+struct CaptureChunk {
+	std::vector<Entry> Entries;
+	int Next{}, End{};
+};
 
 struct History {
 	std::vector<Pose> Previous;
-	std::vector<std::pair<int, int>> PreviousByID;
+	mutable std::vector<std::pair<int, int>> PreviousByID;
+	mutable bool PreviousByIDReady{false};
 	std::vector<Entry> Entries;
+	std::array<CaptureChunk, 16> Chunks;
 
-	int Find_Previous(int slot, int id) const
+	void Ensure_Previous_Index() const
+	{
+		if (PreviousByIDReady) return;
+		PreviousByID.clear();
+		PreviousByID.reserve(Previous.size());
+		for (size_t i = 0; i < Previous.size(); ++i) {
+			if (Previous[i].UniqueID <= 0) continue;
+			PreviousByID.emplace_back(Previous[i].UniqueID, static_cast<int>(i));
+		}
+		std::sort(PreviousByID.begin(), PreviousByID.end());
+		PreviousByIDReady = true;
+	}
+
+	int Find_Previous_ReadOnly(int slot, int id) const
 	{
 		if (static_cast<size_t>(slot) < Previous.size() && Previous[slot].UniqueID == id) return slot;
+		if (!PreviousByIDReady) return -1;
 		const auto match = std::lower_bound(PreviousByID.begin(), PreviousByID.end(), id,
 			[](auto const & indexed, int key) { return indexed.first < key; });
 		return match != PreviousByID.end() && match->first == id ? match->second : -1;
+	}
+
+	int Find_Previous(int slot, int id) const
+	{
+		int const match = Find_Previous_ReadOnly(slot, id);
+		if (match >= 0 || PreviousByIDReady) return match;
+		Ensure_Previous_Index();
+		return Find_Previous_ReadOnly(slot, id);
 	}
 };
 
@@ -120,6 +152,11 @@ bool Trackable(ObjectClass const * object)
 	return object && object->IsActive && !object->IsInLimbo && object->ID > 0;
 }
 
+bool Can_Parallel_Capture(int n)
+{
+	return n >= 512 && !MTRuntime::In_Parallel_Region() && MTRuntime::Worker_Count() > 1;
+}
+
 template<typename T>
 bool Still_Registered(Entry & entry, DynamicVectorClass<T *> const & objects)
 {
@@ -130,6 +167,23 @@ bool Still_Registered(Entry & entry, DynamicVectorClass<T *> const & objects)
 		entry.CurrentSlot = slot;
 	}
 	return objects[slot]->ID == entry.Current.UniqueID;
+}
+
+void Ensure_Facing_Bindings_Ready()
+{
+	if (facing_bindings_ready) return;
+	facing_bindings.clear();
+	Visit_Registries([](History & history, RTTIType type, auto const & objects) {
+		if (type == RTTI_BULLET) return;
+		for (Entry & entry : history.Entries) {
+			if (!Still_Registered(entry, objects)) continue;
+			auto const & techno = static_cast<TechnoClass const &>(*entry.Object);
+			facing_bindings.push_back({&techno.PrimaryFacing, &entry, &entry.PaintedPrimary});
+			facing_bindings.push_back({&techno.SecondaryFacing, &entry, &entry.PaintedSecondary});
+		}
+	});
+	std::ranges::sort(facing_bindings, {}, &FacingBinding::Facing);
+	facing_bindings_ready = true;
 }
 
 void Apply(Entry & entry, Pose const & previous, RTTIType type)
@@ -196,9 +250,11 @@ void MTInterp::Reset()
 {
 	while (render_depth) End_Subframe_Render();
 	facing_bindings.clear();
+	facing_bindings_ready = false;
 	for (History & history : histories) {
 		history.Previous.clear();
 		history.PreviousByID.clear();
+		history.PreviousByIDReady = false;
 		history.Entries.clear();
 	}
 	offsets_valid = false;
@@ -208,55 +264,88 @@ void MTInterp::Reset()
 void MTInterp::Capture_Previous()
 {
 	facing_bindings.clear();
+	facing_bindings_ready = false;
 	captured_scene = Scen;
 	offsets_valid = false;
 	Visit_Registries([](History & history, RTTIType type, auto const & objects) {
+		int const n = objects.Count();
 		history.Entries.clear();
-		history.Previous.resize(objects.Count());
-		history.PreviousByID.clear();
-		history.PreviousByID.reserve(objects.Count());
-		for (int i = 0; i < objects.Count(); ++i) {
-			auto * object = objects[i];
-			if (Trackable(object)) {
-				history.Previous[i] = Read_Pose(*object, type);
-				history.PreviousByID.emplace_back(object->ID, i);
-			} else {
-				history.Previous[i] = Pose{};
+		history.Previous.resize(n);
+		history.PreviousByIDReady = false;
+		auto capture = [&](int begin, int end, int) {
+			for (int i = begin; i < end; ++i) {
+				auto * object = objects[i];
+				history.Previous[i] = Trackable(object) ? Read_Pose(*object, type) : Pose{};
 			}
-		}
-		std::sort(history.PreviousByID.begin(), history.PreviousByID.end());
+		};
+		if (Can_Parallel_Capture(n)) MTRuntime::Parallel_For(n, 256, capture);
+		else capture(0, n, 0);
 	});
 }
 
 void MTInterp::Capture_Current()
 {
 	facing_bindings.clear();
+	facing_bindings_ready = false;
 	Visit_Registries([](History & history, RTTIType type, auto const & objects) {
 		history.Entries.clear();
 		if (captured_scene != Scen) return;
-		history.Entries.reserve(objects.Count());
-		for (int i = 0; i < objects.Count(); ++i) {
-			ObjectClass * object = objects[i];
-			if (!Trackable(object)) continue;
-			const int previous_slot = history.Find_Previous(i, object->ID);
-			if (previous_slot < 0) continue;
-			Pose current = Read_Pose(*object, type);
-			if (current == history.Previous[previous_slot]) {
-				if (type == RTTI_BULLET) continue;
-				auto const * techno = static_cast<TechnoClass const *>(object);
-				if (!techno->PrimaryFacing.Is_Rotating() && !techno->SecondaryFacing.Is_Rotating()) continue;
+		int const n = objects.Count();
+		history.Entries.reserve(n);
+		bool const parallel = Can_Parallel_Capture(n);
+		auto capture = [&](int begin, int end, std::vector<Entry> & entries) {
+			for (int i = begin; i < end; ++i) {
+				ObjectClass * object = objects[i];
+				if (!Trackable(object)) continue;
+				int const previous_slot = parallel ? history.Find_Previous_ReadOnly(i, object->ID)
+				                                   : history.Find_Previous(i, object->ID);
+				if (previous_slot < 0) {
+					if (!history.PreviousByIDReady) return i;
+					continue;
+				}
+				Pose current = Read_Pose(*object, type);
+				if (current == history.Previous[previous_slot]) {
+					if (type == RTTI_BULLET) continue;
+					auto const * techno = static_cast<TechnoClass const *>(object);
+					if (!techno->PrimaryFacing.Is_Rotating() && !techno->SecondaryFacing.Is_Rotating()) continue;
+				}
+				entries.push_back(Entry{object, current, i, previous_slot});
 			}
-			history.Entries.push_back(Entry{object, current, i, previous_slot});
+			return end;
+		};
+		if (!parallel) {
+			capture(0, n, history.Entries);
+			return;
 		}
-		if (type != RTTI_BULLET) {
-			for (Entry & entry : history.Entries) {
-				auto const & techno = static_cast<TechnoClass const &>(*entry.Object);
-				facing_bindings.push_back({&techno.PrimaryFacing, &entry, &entry.PaintedPrimary});
-				facing_bindings.push_back({&techno.SecondaryFacing, &entry, &entry.PaintedSecondary});
+
+		int const num_chunks = std::clamp(n / 256, 1, static_cast<int>(history.Chunks.size()));
+		int const chunk_size = n / num_chunks;
+		for (int c = 0; c < num_chunks; ++c) {
+			auto & chunk = history.Chunks[c];
+			chunk.Next = c * chunk_size;
+			chunk.End = c + 1 == num_chunks ? n : chunk.Next + chunk_size;
+			chunk.Entries.clear();
+			chunk.Entries.reserve(chunk.End - chunk.Next);
+		}
+		auto capture_chunks = [&](int begin, int end, int) {
+			for (int c = begin; c < end; ++c) {
+				auto & chunk = history.Chunks[c];
+				if (chunk.Next == chunk.End) continue;
+				chunk.Next = capture(chunk.Next, chunk.End, chunk.Entries);
 			}
+		};
+		MTRuntime::Parallel_For(num_chunks, 1, capture_chunks);
+		// Chunks resume at the first unmatched slot after the caller builds the ID index.
+		if (std::any_of(history.Chunks.begin(), history.Chunks.begin() + num_chunks,
+			[](CaptureChunk const & chunk) { return chunk.Next < chunk.End; })) {
+			history.Ensure_Previous_Index();
+			MTRuntime::Parallel_For(num_chunks, 1, capture_chunks);
+		}
+		for (int c = 0; c < num_chunks; ++c) {
+			auto const & entries = history.Chunks[c].Entries;
+			history.Entries.insert(history.Entries.end(), entries.begin(), entries.end());
 		}
 	});
-	std::ranges::sort(facing_bindings, {}, &FacingBinding::Facing);
 }
 
 void MTInterp::Begin_Subframe_Render(float alpha)
@@ -299,6 +388,7 @@ void MTInterp::Apply_Subframe_Poses()
 		return;
 	}
 	if (pose_depth++ != 0) return;
+	Ensure_Facing_Bindings_Ready();
 	offsets_valid = true;
 	Visit_Registries([](History & history, RTTIType type, auto const & objects) {
 		for (Entry & entry : history.Entries) {

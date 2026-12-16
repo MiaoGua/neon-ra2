@@ -715,6 +715,22 @@ void Wide_Area_Damage(Coord const & coord, LEPTON radius, int rawdamage, TechnoC
 // FUNCTION: GAMEMD 0x0048A8D0
 bool Calculate_Projectile_Pitch(bool high_arc, int speed, int distance, int height, double gravity, DirType & pitch)
 {
+#ifdef RA2_MODERN_BUILD
+	if (gravity <= 0.0 || speed <= 0) return false;
+	if (distance <= 0) {
+		pitch = DirType(height >= 0 ? M_PI / 2.0 : -M_PI / 2.0);
+		return true;
+	}
+
+	double const v = double(speed), d = double(distance), h = double(height), vsq = v * v;
+	double const disc = vsq * vsq - gravity * (gravity * d * d + 2.0 * h * vsq);
+	if (disc < 0.0) return false;
+
+	double const root = fastmath::sqrt(disc);
+	double const angle = fastmath::atan2(high_arc ? (vsq + root) : (vsq - root), gravity * d);
+	pitch = DirType(angle);
+	return true;
+#else
 	double angle;
 	if (Calculate_Projectile_Angle(high_arc, speed, distance, height, gravity, angle)) {
 		if (high_arc) {
@@ -732,11 +748,27 @@ bool Calculate_Projectile_Pitch(bool high_arc, int speed, int distance, int heig
 		return(true);
 	}
 	return(false);
+#endif
 }
 
 // FUNCTION: GAMEMD 0x0048A9D0
 bool Calculate_Projectile_Angle(bool high_arc, int speed, int distance, int height, double gravity, double & angle)
 {
+#ifdef RA2_MODERN_BUILD
+	if (gravity <= 0.0 || speed <= 0) return false;
+	if (distance <= 0) {
+		angle = height >= 0 ? M_PI / 2.0 : -M_PI / 2.0;
+		return true;
+	}
+
+	double const v = double(speed), d = double(distance), h = double(height), vsq = v * v;
+	double const disc = vsq * vsq - gravity * (gravity * d * d + 2.0 * h * vsq);
+	if (disc < 0.0) return false;
+
+	double const root = fastmath::sqrt(disc);
+	angle = fastmath::atan2(high_arc ? (vsq + root) : (vsq - root), gravity * d);
+	return true;
+#else
 	if (height > 0) {
 		angle = 0.7853822499999998;
 		return(true);
@@ -776,6 +808,7 @@ bool Calculate_Projectile_Angle(bool high_arc, int speed, int distance, int heig
 		return(true);
 	}
 	return(false);
+#endif
 }
 
 // FUNCTION: GAMEMD 0x0048AB20

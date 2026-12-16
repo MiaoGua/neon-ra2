@@ -10,6 +10,7 @@ class AbstractClass;
 class AnimClass;
 class BulletClass;
 class INIClass;
+class LogicClass;
 class ObjectClass;
 class HouseClass;
 class Random2Class;
@@ -17,6 +18,14 @@ class Random2Class;
 class MTWorldOpt
 {
 public:
+	struct TickRunConfig {
+		bool IdleSleepEnabled;
+		bool DeepIdleSleepActive;
+		bool VerifyIdleSleep;
+		bool TurnRngActive;
+		bool HasTerrains;
+	};
+
 	struct Stats {
 		std::uint64_t Skipped;
 		std::uint64_t VerifiedSkips;
@@ -88,6 +97,11 @@ public:
 	static void Reset_Stats(void);
 	static Stats Get_Stats(void);
 
+	static TickRunConfig Begin_Tick_Config(void) noexcept;
+	static void Prepare_Tick_Sleep(LogicClass & logic, TickRunConfig const & cfg);
+	static bool Try_Fast_Skip_Prepared(ObjectClass * obj, int index, TickRunConfig const & cfg);
+	static void End_Tick_Sleep(void) noexcept;
+	static void Run_Object_AI_In_Tick(ObjectClass * obj, TickRunConfig const & cfg);
 	static bool Can_Idle_Sleep(ObjectClass const * obj, int & out_wake_frame);
 	static void Run_Object_AI(ObjectClass * obj);
 	static std::span<SightOffset const> Sight_Offsets(int sight, bool outer_only);

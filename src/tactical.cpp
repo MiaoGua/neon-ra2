@@ -48,6 +48,7 @@
 #include "mt_interp.h"
 #include "mt_render.h"
 #include "mt_runtime.h"
+#include "mt_stage_prof.h"
 #include "unit.h"
 #include "unittype.h"
 #include <typeinfo>
@@ -1021,6 +1022,9 @@ void Tactical::Render(Surface * surface, bool fullredraw, int drawpass)
 						TileSurface = oldcomp;
 						surface = CompositeSurface;
 						LogicalSurface = surface;
+						if (drawpass == DRAW_PASS_PAN) {
+							MTSimHost::Notify_Tactical_Background_Pass(true, true);
+						}
 					}
 				}
 #else
@@ -1151,6 +1155,11 @@ void Tactical::Render(Surface * surface, bool fullredraw, int drawpass)
 #endif
 			}
 		}
+#ifdef RA2_MODERN_BUILD
+		if (drawpass == DRAW_PASS_BACKGROUND || drawpass == DRAW_PASS_FULL) {
+			MTSimHost::Notify_Tactical_Background_Pass(render, xoffset != 0 || yoffset != 0);
+		}
+#endif
 	}
 
 #ifdef RA2_MODERN_BUILD
@@ -1260,11 +1269,12 @@ void Tactical::Render(Surface * surface, bool fullredraw, int drawpass)
 			surface->Unlock();
 
 			{
+				MTStageProf::ScopedStage hud_stage(MTProfStage::Render_Hud1);
 				Surface * ov_saved_comp = nullptr;
 				Surface * ov_saved_log = nullptr;
 				Surface * redirect = MTSimHost::Begin_Hud_Overlay_Redirect(ov_saved_comp, ov_saved_log);
 				Surface * target_ov = (redirect != nullptr) ? redirect : surface;
-				target_ov->Lock();
+				if (redirect == nullptr) target_ov->Lock();
 				Surface * prev_log = LogicalSurface;
 				LogicalSurface = target_ov;
 
@@ -1280,13 +1290,15 @@ void Tactical::Render(Surface * surface, bool fullredraw, int drawpass)
 				Draw_Sparkles(TacticalRect, TacticalRect);
 
 				LogicalSurface = prev_log;
-				target_ov->Unlock();
 				if (redirect != nullptr) {
 					MTSimHost::End_Hud_Overlay_Redirect(ov_saved_comp, ov_saved_log, true);
+				} else {
+					target_ov->Unlock();
 				}
 			}
 
 			{
+				MTStageProf::ScopedStage hud_stage(MTProfStage::Render_Hud2);
 				Surface * txt_saved_comp = nullptr;
 				Surface * txt_saved_log = nullptr;
 				bool const txt_redirect = (MTSimHost::Begin_Hud_Overlay_Redirect(txt_saved_comp, txt_saved_log) != nullptr);
@@ -2258,8 +2270,14 @@ void Tactical::Draw_Sparkles(Rect const & area, Rect const & cliprect)
 #endif
 
 	if (FPSCounter::CurrentFrameRate >= Detail::GetMinFrameRate() && LogicalSurface->Bytes_Per_Pixel() == 2 && Options.DetailLevel != 0) {
+#ifdef RA2_MODERN_BUILD
+		unsigned short * buffer = NULL;
+		int pitch = 0;
+		{
+#else
 		unsigned short * buffer = (unsigned short *)LogicalSurface->Lock();
 		if (buffer != NULL) {
+#endif
 			unsigned now = timeGetTime();
 			unsigned elapsed = now - _lasttime;
 #ifdef RA2_MODERN_BUILD
@@ -2269,7 +2287,9 @@ void Tactical::Draw_Sparkles(Rect const & area, Rect const & cliprect)
 			if (elapsed > 1000) {
 				elapsed = 1000;
 			}
+#ifndef RA2_MODERN_BUILD
 			int pitch = LogicalSurface->Stride();
+#endif
 
 			Point2D lepton = Pixel_To_Lepton(area.Top_Left() + Point2D(TacPixelX, TacPixelY) - TacticalRect.Top_Left());
 			Cell base = Cell(lepton.X / CELL_LEPTON_W, lepton.Y / CELL_LEPTON_H);
@@ -2326,6 +2346,11 @@ void Tactical::Draw_Sparkles(Rect const & area, Rect const & cliprect)
 								local_clip = Intersect(local_clip, LogicalSurface->Get_Rect());
 								Point2D const draw_px(pixel.X - surf_bias_x, pixel.Y);
 								if (local_clip.Is_Point_Within(draw_px)) {
+									if (buffer == NULL) {
+										buffer = (unsigned short *)LogicalSurface->Lock();
+										if (buffer == NULL) return;
+										pitch = LogicalSurface->Stride();
+									}
 									if (!subframe) {
 										fx->Update(elapsed);
 									}
@@ -2344,7 +2369,13 @@ void Tactical::Draw_Sparkles(Rect const & area, Rect const & cliprect)
 					--cell.Y;
 				}
 			}
+#ifdef RA2_MODERN_BUILD
+			if (buffer != NULL) {
+				LogicalSurface->Unlock();
+			}
+#else
 			LogicalSurface->Unlock();
+#endif
 		}
 	}
 }
@@ -2982,6 +3013,17 @@ void Tactical::Draw_Objects(bool forced)
 					}
 					break;
 				}
+				case GroundUnitPrepState::ReadyInfantryShape: {
+					MTRenderQueue::ScopedCommandMeta meta_scope(Make_Object_Render_Meta(obj));
+					obj->IsVisible = true;
+					if (prep.NeedsPostRender) {
+						post_render_lists[LAYER_GROUND].push_back({static_cast<TechnoClass *>(obj), prep.Pixel});
+					}
+					if (!MT_Commit_Prepared_Ground_Infantry(prep, *LogicalSurface, TacticalRect)) {
+						Render_Foot_With_Pixel(obj, prep.Pixel, forced);
+					}
+					break;
+				}
 				case GroundUnitPrepState::FallbackFoot: {
 					MTRenderQueue::ScopedCommandMeta meta_scope(Make_Object_Render_Meta(obj));
 					obj->IsVisible = true;
@@ -3448,7 +3490,11 @@ ObjectClass * Tactical::Get_Selectable_Object(Point2D const & point)
 // FUNCTION: GAMEMD 0x006DA560
 void Tactical::Detach(AbstractClass const * target, bool all)
 {
+#ifdef RA2_MODERN_BUILD
+	for (int index = 0; index < SelectableCount; index++) {
+#else
 	for (int index = 0; index < MAX_SELECTABLE_OBJECTS; index++) {
+#endif
 		Selectable & sel = SelectableObjects[index];
 		if (sel.Object == (ObjectClass *)target) {
 			sel.Object = NULL;

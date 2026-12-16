@@ -6,9 +6,11 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <optional>
 #include <vector>
 
@@ -69,6 +71,30 @@ inline constexpr std::uint32_t voxel_reset_hook = 0x005F99E0;
 inline constexpr std::uint32_t layer_sort_hook = 0x00551A41;
 inline constexpr std::uint32_t reveal_area1_hook = 0x00567602;
 inline constexpr std::uint32_t reveal_area3_hook = 0x00567E9A;
+inline constexpr std::uint32_t bullet_create_hook = 0x0046B050;
+inline constexpr std::uint32_t bullet_voxel_hook = 0x0046B0C0;
+inline constexpr std::uint32_t bullet_voxel_store_hook = 0x0046B18C;
+inline constexpr std::uint32_t detach_bullet_hook = 0x0072593E;
+inline constexpr std::uint32_t ionblast_draw_hook = 0x0053D8B6;
+inline constexpr unsigned infantry_draw_hook = 0x5190EB;
+inline constexpr std::uint32_t outlist_mission4_hook = 0x646EF5u;
+inline constexpr std::uint32_t outlist_mission6_hook = 0x646FD2u;
+inline constexpr std::uint32_t outlist_techno_hook = 0x6FFE55u;
+inline constexpr std::uint32_t queue_ai_normal_hook = 0x647586u;
+inline constexpr std::uint32_t queue_ai_multi_hook = 0x6475C8u;
+inline constexpr std::uint32_t add_selectable_hook = 0x6D9EF0u;
+inline constexpr std::uint32_t detach_selectable_hook = 0x6DA564u;
+inline constexpr std::uint32_t rubber_band_extra_hook = 0x6DA14Bu;
+inline constexpr std::uint32_t select_at_extra_hook = 0x6DA4ABu;
+inline constexpr std::uint32_t select_these_extra_hook = 0x6DA71Au;
+inline constexpr std::uint32_t selectable_count_hook = 0x6DC420u;
+inline constexpr std::uint32_t selectable_object_hook = 0x6DC430u;
+inline constexpr std::uint32_t calc_pitch_hook = 0x48A8D0u;
+inline constexpr std::uint32_t arcing_fire_hook = 0x6FECB2u;
+inline constexpr std::uint32_t walk_arrive_hook = 0x75BD70u;
+inline constexpr std::uint32_t walk_clamp_hook = 0x75BFC6u;
+inline constexpr std::uint32_t mech_arrive_hook = 0x5B11DDu;
+inline constexpr std::uint32_t mech_clamp_hook = 0x5B14C4u;
 
 inline constexpr std::uint32_t retail_image_base = 0x00400000;
 inline constexpr std::uint32_t retail_min_image_size = 0x00793000;
@@ -112,6 +138,7 @@ inline void OwnerResult(SyringeRegisters &r, std::uint32_t items, std::uint32_t 
 
 struct PluginSettings {
     bool allow_unknown = false;
+    bool auto_multicore = true;
     bool enable_combat = true;
     bool enable_render = true;
     bool enable_parallel_sight = true;
@@ -125,6 +152,15 @@ struct PluginSettings {
     bool voxel_cache = true;
     bool layer_sort = true;
     bool reveal = true;
+    bool bullet_voxel_cache = true;
+    bool detach_bullet_fast = true;
+    bool ionblast_draw = true;
+    bool bullet_create_fast = true;
+    bool infantry_draw_fast = true;
+    bool unlimited_control = true;
+    bool unlimited_select = true;
+    bool arcing_fix = true;
+    bool fast_walk_fix = true;
     int workers = 0;
 
     bool EffectiveTargeting() const { return enable_combat && targeting; }
@@ -136,6 +172,15 @@ struct PluginSettings {
     bool EffectiveVoxelCache() const { return enable_render && voxel_cache; }
     bool EffectiveLayerSort() const { return enable_render && layer_sort; }
     bool EffectiveReveal() const { return reveal; }
+    bool EffectiveBulletVoxelCache() const { return enable_render && bullet_voxel_cache; }
+    bool EffectiveDetachBulletFast() const { return enable_combat && detach_bullet_fast; }
+    bool EffectiveIonBlastDraw() const { return enable_render && ionblast_draw; }
+    bool EffectiveBulletCreateFast() const { return enable_combat && bullet_create_fast; }
+    bool EffectiveInfantryDrawFast() const { return enable_render && infantry_draw_fast; }
+    bool EffectiveUnlimitedControl() const { return unlimited_control; }
+    bool EffectiveUnlimitedSelect() const { return unlimited_select; }
+    bool EffectiveArcingFix() const { return arcing_fix; }
+    bool EffectiveFastWalkFix() const { return fast_walk_fix; }
 };
 
 struct RetailPaths {
@@ -143,6 +188,13 @@ struct RetailPaths {
     bool sidebar = false, dsurface_blit = false, xsurface_blit = false, xsurface_fill = false;
     bool voxel_cache = false, layer_sort = false, fast_sort_y = false;
     bool reveal_area1 = false, reveal_area3 = false, parallel_sight = false;
+    bool bullet_voxel_cache = false, detach_bullet_fast = false, ionblast_draw = false;
+    bool bullet_create_fast = false;
+    bool infantry_draw_fast = false, zone_filter = false;
+    bool unlimited_control = false;
+    bool unlimited_select = false;
+    bool arcing_fix = false;
+    bool fast_walk_fix = false;
 
     bool AnyParallel() const {
         return whole_loop || sidebar || dsurface_blit || xsurface_blit || xsurface_fill
@@ -156,7 +208,12 @@ struct RetailPaths {
             | (std::uint32_t(xsurface_blit) << 6) | (std::uint32_t(xsurface_fill) << 7)
             | (std::uint32_t(voxel_cache) << 8) | (std::uint32_t(layer_sort) << 9)
             | (std::uint32_t(fast_sort_y) << 10) | (std::uint32_t(reveal_area1) << 11)
-            | (std::uint32_t(reveal_area3) << 12) | (std::uint32_t(parallel_sight) << 13);
+            | (std::uint32_t(reveal_area3) << 12) | (std::uint32_t(parallel_sight) << 13)
+            | (std::uint32_t(bullet_voxel_cache) << 14) | (std::uint32_t(detach_bullet_fast) << 15)
+            | (std::uint32_t(ionblast_draw) << 16) | (std::uint32_t(bullet_create_fast) << 17)
+            | (std::uint32_t(infantry_draw_fast) << 18) | (std::uint32_t(zone_filter) << 19)
+            | (std::uint32_t(unlimited_control) << 20) | (std::uint32_t(unlimited_select) << 21)
+            | (std::uint32_t(arcing_fix) << 22) | (std::uint32_t(fast_walk_fix) << 23);
     }
 };
 
@@ -169,6 +226,7 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(0x4F9A50, 0x4F9AE0) == 0xF4E3BE9C && span(0x6F9DC0, 0x6F9DC7) == 0x45E101CC;
     p.owner_check = p.targeting && s.EffectiveOwnerCheck();
     p.whole_loop = p.targeting && span(ground_hook + 6, 0x6F9DA1) == 0x3964124D;
+    p.zone_filter = p.whole_loop && span(0x56D230u, 0x56D385u) == 0x838A4DD5u;
     p.stable = p.whole_loop && span(0x6F7CA0, 0x6F8960) == 0x7F0B39DD
         && span(0x7E1608, 0x811074) == 0x23795907;
 
@@ -218,6 +276,55 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(reveal_area3_hook + 6, 0x567F64) == 0x18A2F715
         && span(0x6D8700, 0x6D8ADD) == 0x99D52497;
     p.parallel_sight = s.enable_parallel_sight && (p.reveal_area1 || p.reveal_area3);
+    p.bullet_voxel_cache = s.EffectiveBulletVoxelCache() && bsurf_ok
+        && span(bullet_voxel_hook + 6, bullet_voxel_store_hook) == 0x3E47A95Du
+        && span(bullet_voxel_store_hook + 6, 0x46B25Au) == 0x6C602E74u
+        && span(0x4AF2A0u, 0x4AF310u) == 0x65A4817Eu
+        && span(0x753C70u, 0x753C76u) == 0xB9524A37u;
+    p.detach_bullet_fast = s.EffectiveDetachBulletFast()
+        && span(0x725917u, detach_bullet_hook) == 0x5D47727Du
+        && span(detach_bullet_hook + 5, 0x725961u) == 0xA2EE58B1u;
+    p.ionblast_draw = s.EffectiveIonBlastDraw() && bsurf_ok
+        && span(0x53D850u, ionblast_draw_hook) == 0xBD8738C3u
+        && span(ionblast_draw_hook + 5, 0x53D8D8u) == 0x7DBCF62Eu
+        && span(0x53D580u, 0x53D84Au) == 0x1B1470DBu;
+    p.bullet_create_fast = s.EffectiveBulletCreateFast()
+        && span(bullet_create_hook + 6, 0x46B0B4u) == 0x2DC93F7Au;
+    p.infantry_draw_fast = s.EffectiveInfantryDrawFast()
+        && span(0x5190DFu, infantry_draw_hook) == 0xE231477Du
+        && span(infantry_draw_hook + 6, 0x519166u) == 0xA2E9A46Eu
+        && span(0x519291u, 0x5192B5u) == 0x24963C36u;
+    p.unlimited_control = s.EffectiveUnlimitedControl()
+        && span(0x646E90u, outlist_mission4_hook) == 0xA0E08D68u
+        && span(outlist_mission4_hook + 10, 0x646F61u) == 0x4A78C35Fu
+        && span(0x646F70u, outlist_mission6_hook) == 0x5BC5BDF3u
+        && span(outlist_mission6_hook + 10, 0x64703Eu) == 0x1DCC37BFu
+        && span(outlist_techno_hook + 10, 0x6FFEB6u) == 0x9EED31E4u
+        && span(0x6474DCu, queue_ai_normal_hook) == 0x41C7977Cu
+        && span(queue_ai_normal_hook + 7, queue_ai_multi_hook) == 0x17F393CEu
+        && span(queue_ai_multi_hook + 5, 0x6475D6u) == 0x0C8AF98Du;
+    p.unlimited_select = s.EffectiveUnlimitedSelect()
+        && span(add_selectable_hook + 6, 0x6D9F7Bu) == 0x1BC1DEEEu
+        && span(0x6DA560u, detach_selectable_hook) == 0x2D77A712u
+        && span(detach_selectable_hook + 5, 0x6DA5B0u) == 0xE8F5D1C3u
+        && span(0x6DA080u, rubber_band_extra_hook) == 0x6C9AB73Cu
+        && span(0x6DA380u, select_at_extra_hook) == 0x513E6723u
+        && span(select_at_extra_hook + 5, 0x6DA510u) == 0x088A0847u
+        && span(0x6DA5C0u, select_these_extra_hook) == 0x54B0AB1Du
+        && span(selectable_count_hook + 6, 0x6DC427u) == 0x460B3072u
+        && span(selectable_object_hook + 7, 0x6DC441u) == 0x2A6194B7u;
+    p.arcing_fix = s.EffectiveArcingFix()
+        && span(calc_pitch_hook + 7, 0x48A9CDu) == 0x2DEE1F3Du
+        && span(0x6FEC90u, arcing_fire_hook) == 0x9D47D3E9u
+        && span(arcing_fire_hook + 6, 0x6FED2Eu) == 0x4A713884u
+        && span(0x70D590u, 0x70D650u) == 0xEC5DFD0Eu;
+    p.fast_walk_fix = s.EffectiveFastWalkFix()
+        && span(0x75BD30u, walk_arrive_hook) == 0xC90456DDu
+        && span(walk_arrive_hook + 9, walk_clamp_hook) == 0xF50C39A7u
+        && span(walk_clamp_hook + 7, 0x75C050u) == 0xD28CD264u
+        && span(0x5B11A0u, mech_arrive_hook) == 0x7AC60864u
+        && span(mech_arrive_hook + 9, mech_clamp_hook) == 0x24660C5Bu
+        && span(mech_clamp_hook + 7, 0x5B1550u) == 0x9DC9CD5Cu;
     return p;
 }
 
@@ -229,6 +336,176 @@ RetailPaths InspectRetail(bool target, bool present, Hash hash, Word word) {
     return InspectRetail(s, hash, word);
 }
 
+inline int WalkArrivalDistance(int base_dist, int speed, bool under_emp) {
+    return under_emp ? base_dist : std::min(std::max(base_dist, speed), 127);
+}
+
+inline int ClampWalkStep(int speed, int dist) {
+    return (speed > dist && dist > 0) ? dist : speed;
+}
+
+inline bool SolveProjectilePitchRad(bool high_arc, int speed, int distance, int height,
+                                    double gravity, double &angle_rad) {
+    if (gravity <= 0.0 || speed <= 0) return false;
+    if (distance <= 0) {
+        angle_rad = (height >= 0) ? 1.5707963267948966 : -1.5707963267948966;
+        return true;
+    }
+    double const v = double(speed), d = double(distance), h = double(height);
+    double const vsq = v * v;
+    double const disc = vsq * vsq - gravity * (gravity * d * d + 2.0 * h * vsq);
+    if (disc < 0.0) return false;
+    double const root = std::sqrt(disc);
+    angle_rad = std::atan2(high_arc ? (vsq + root) : (vsq - root), gravity * d);
+    return true;
+}
+
+inline short RadianToRetailDir(double rad) {
+    return static_cast<short>(static_cast<int>((rad - 1.5707963267948966) * -10430.060040584269));
+}
+
+inline bool SolveArcingVelocity(int dx, int dy, int dz, int speed, double gravity, bool high_arc,
+                               double &vx, double &vy, double &vz) {
+    double const d = std::hypot(double(dx), double(dy));
+    if (gravity <= 1e-6) {
+        double const length = std::hypot(d, double(dz));
+        double const v = double(std::max(1, speed));
+        if (length == 0.0) {
+            vx = 0.0;
+            vy = 0.0;
+            vz = v;
+        } else {
+            double const scale = v / length;
+            vx = dx * scale;
+            vy = dy * scale;
+            vz = dz * scale;
+        }
+        return true;
+    }
+    if (d < 1e-3) {
+        vx = 0.0;
+        vy = 0.0;
+        vz = std::max(double(std::max(1, speed)), std::sqrt(std::max(0.0, 2.0 * gravity * std::max(0, dz))) + gravity);
+        return true;
+    }
+
+    double vsq = double(std::max(1, speed));
+    vsq *= vsq;
+    double const min_vsq = gravity * (double(dz) + std::hypot(d, double(dz))) * 1.08;
+    if (vsq < min_vsq) vsq = min_vsq;
+    double const disc = std::max(0.0, vsq * vsq - 2.0 * vsq * double(dz) * gravity - gravity * gravity * d * d);
+    double const base = vsq - gravity * double(dz);
+    double const t2 = 2.0 * (high_arc ? (base + std::sqrt(disc)) : (base - std::sqrt(disc))) / (gravity * gravity);
+    double t_real = std::sqrt(std::max(1.0, t2));
+    if (dz > 0) {
+        // Uphill shots should reach the target on the descending part of the arc.
+        double const n_desc = 0.5 * (1.0 + std::sqrt(1.0 + 8.0 * double(dz) / gravity));
+        double const margin = std::min(3.0, std::max(1.5, 0.25 * n_desc));
+        if (t_real < n_desc + margin) t_real = n_desc + margin;
+    }
+
+    int const n = std::max(1, static_cast<int>(std::llround(t_real)));
+    vx = std::floor(double(dx) / n + 0.5);
+    vy = std::floor(double(dy) / n + 0.5);
+    if (vx == 0.0 && vy == 0.0) {
+        vx = double(dx) / n;
+        vy = double(dy) / n;
+    }
+    // Ballistic_Move applies gravity before each vertical step.
+    vz = double(dz) / n + 0.5 * gravity * (n + 1);
+    return true;
+}
+
+struct RetailEventBytes {
+    unsigned char data[111];
+    unsigned long timing;
+};
+
+class EventOverflowQueue {
+    std::deque<RetailEventBytes> events_;
+    int last_frame_ = -1;
+
+public:
+    bool Push(const RetailEventBytes &event) {
+        try {
+            events_.push_back(event);
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
+    bool Push(const void *data, unsigned long timing) {
+        if (!data) return false;
+        RetailEventBytes event;
+        std::memcpy(event.data, data, sizeof(event.data));
+        event.timing = timing;
+        return Push(event);
+    }
+
+    void Clear() { events_.clear(); }
+    bool Empty() const { return events_.empty(); }
+    std::size_t Size() const { return events_.size(); }
+
+    void SyncFrame(int frame) {
+        if (frame < last_frame_) Clear();
+        last_frame_ = frame;
+    }
+
+    int DrainInto(int &count, int &tail, int capacity, unsigned char *array_base,
+                  unsigned long *timings_base, bool clear_executed) {
+        if (!array_base || !timings_base || count < 0 || count >= capacity || tail < 0 || tail >= capacity) {
+            return 0;
+        }
+        int const initial_count = count;
+        while (count < capacity && !Empty()) {
+            auto const &event = events_.front();
+            auto *slot = array_base + static_cast<std::size_t>(tail) * sizeof(event.data);
+            std::memcpy(slot, event.data, sizeof(event.data));
+            if (clear_executed) slot[1] = 0;
+            timings_base[tail] = event.timing;
+            if (++tail == capacity) tail = 0;
+            ++count;
+            events_.pop_front();
+        }
+        return count - initial_count;
+    }
+};
+
+struct SelectableEntry {
+    std::uintptr_t object;
+    int x, y;
+};
+
+class ExtraSelectableList {
+    std::vector<SelectableEntry> entries_;
+
+public:
+    static constexpr std::size_t MaxExtra = 32268;
+
+    void Clear() { entries_.clear(); }
+
+    bool Add(std::uintptr_t object, int x, int y) {
+        if (!object || entries_.size() >= MaxExtra) return false;
+        try {
+            entries_.push_back({object, x, y});
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
+
+    void Detach(std::uintptr_t target) {
+        std::erase_if(entries_, [target](const SelectableEntry &e) { return e.object == target; });
+    }
+
+    std::size_t Count() const { return entries_.size(); }
+    std::uintptr_t ObjectAt(std::size_t idx) const {
+        return idx < entries_.size() ? entries_[idx].object : 0;
+    }
+    const std::vector<SelectableEntry> &Entries() const { return entries_; }
+};
+
 inline int GroundGrain(int count, int workers) {
     int denom = (workers > 1 ? workers : 1) * 4;
     int aligned = ((count / denom) + 63) & ~63;
@@ -239,6 +516,11 @@ struct GroundCandidate {
     int owner;
     int x, y;
     bool ground, limbo, zero_strength;
+    bool skip = false;
+
+    bool Eligible(bool early_health) const {
+        return ground && !skip && (!early_health || (!limbo && !zero_strength));
+    }
 };
 
 struct GroundRelations {
@@ -290,7 +572,7 @@ public:
                         invalid.store(true, std::memory_order_relaxed);
                         return;
                     }
-                    if (c.ground && (!early_health || (!c.limbo && !c.zero_strength))) {
+                    if (c.Eligible(early_health)) {
                         std::uint32_t const hbit = 1u << c.owner;
                         std::uint64_t const ubit = UINT64_C(1) << (i - base);
                         houses[c.owner] |= ubit;
@@ -376,7 +658,7 @@ int ScanGround(GroundIndex &index, Scan &scan, bool early_health, bool stable, P
             auto object = scan.ObjectAt(i);
             auto c = scan.Describe(object);
             if (static_cast<unsigned>(c.owner) >= 32) return -1;
-            if (c.ground && (!early_health || (!c.limbo && !c.zero_strength)) && (owners & (1u << c.owner))) {
+            if (c.Eligible(early_health) && (owners & (1u << c.owner))) {
                 scan.Score(object);
                 next = i + 1;
                 break;
@@ -403,7 +685,7 @@ int ScanGround(GroundIndex &index, Scan &scan, bool early_health, bool stable, P
             auto object = scan.ObjectAt(next);
             auto candidate = scan.Describe(object);
             if (static_cast<unsigned>(candidate.owner) >= 32) break;
-            if (!candidate.ground || (early_health && (candidate.limbo || candidate.zero_strength))) continue;
+            if (!candidate.Eligible(early_health)) continue;
             if (!relations) relations = scan.Relations();
             if (!relations) break;
             auto bit = 1u << candidate.owner;
@@ -598,7 +880,141 @@ bool ParallelFillRows(unsigned char *dst, int pitch, int width, int height, int 
     return true;
 }
 
-// 256-slot decoded 8-bit RLE voxel pose cache invalidated by epoch or arena rollback.
+class BulletVoxelCache {
+public:
+    struct Key {
+        std::uintptr_t voxlib, motlib;
+        int frame;
+        std::uint32_t matrix_words[12], light_words[3], cam_hash;
+        bool operator==(const Key &) const = default;
+    };
+    struct Entry {
+        int point_x, point_y, width, height;
+        std::vector<unsigned char> pixels;
+    };
+
+private:
+    struct Slot {
+        Key key;
+        std::uint64_t epoch;
+        Entry entry;
+    };
+    static constexpr unsigned Slots = 2048;
+    std::array<Slot, Slots> slots_{};
+    std::uint64_t epoch_ = 1, external_ = 0;
+
+    static unsigned Index(const Key &key) {
+        auto hash = static_cast<unsigned>(key.voxlib) ^ std::rotl(static_cast<unsigned>(key.motlib), 13);
+        auto mix = [&](std::uint32_t word) { hash = std::rotl(hash ^ word, 7) * 16777619u; };
+        mix(static_cast<unsigned>(key.frame));
+        for (auto word : key.matrix_words) mix(word);
+        for (auto word : key.light_words) mix(word);
+        mix(key.cam_hash);
+        return (hash ^ (hash >> 16)) & (Slots - 1u);
+    }
+
+public:
+    void SyncEpoch(std::uint64_t external_epoch) {
+        if (external_epoch != external_) {
+            external_ = external_epoch;
+            ++epoch_;
+        }
+    }
+
+    const Entry *Find(const Key &key) const {
+        const auto &slot = slots_[Index(key)];
+        return slot.epoch == epoch_ && slot.key == key ? &slot.entry : nullptr;
+    }
+
+    bool Store(const Key &key, int point_x, int point_y, const unsigned char *surf_buf,
+               int surf_w, int surf_h, int bx, int by, int bw, int bh) {
+        if (!surf_buf || surf_w <= 0 || surf_h <= 0 || bx < 0 || by < 0 || bw <= 0 || bh <= 0
+            || bw > surf_w - bx || bh > surf_h - by || std::uint64_t(bw) * bh > 65536u
+            || std::uint64_t(surf_w) * surf_h > UINTPTR_MAX - reinterpret_cast<std::uintptr_t>(surf_buf)) {
+            return false;
+        }
+        auto &slot = slots_[Index(key)];
+        auto &entry = slot.entry;
+        try {
+            entry.pixels.resize(static_cast<std::size_t>(bw) * bh);
+        } catch (...) {
+            return false;
+        }
+        for (int y = 0; y < bh; ++y) {
+            std::memcpy(entry.pixels.data() + y * bw,
+                        surf_buf + static_cast<std::size_t>(by + y) * surf_w + bx, bw);
+        }
+        entry.point_x = point_x;
+        entry.point_y = point_y;
+        entry.width = bw;
+        entry.height = bh;
+        slot.key = key;
+        slot.epoch = epoch_;
+        return true;
+    }
+};
+
+struct IonSpan { std::uint16_t y, x0, x1; };
+
+class IonBlastSpanCache {
+    struct Frame {
+        const signed char *source;
+        std::vector<IonSpan> spans;
+    };
+    std::array<Frame, 80> frames_{};
+
+public:
+    const std::vector<IonSpan> &SpansFor(int lifetime, const signed char *src) {
+        static const std::vector<IonSpan> empty;
+        if (!src || static_cast<unsigned>(lifetime) >= frames_.size()) return empty;
+        auto &frame = frames_[lifetime];
+        if (frame.source == src) return frame.spans;
+        frame.source = nullptr;
+        frame.spans.clear();
+        for (std::uint16_t y = 0; y < 256; ++y) {
+            const auto *row = src + y * 512;
+            std::uint16_t x = 0;
+            while (x < 512) {
+                while (x < 512 && row[x] <= 0) ++x;
+                auto const start = x;
+                while (x < 512 && row[x] > 0) ++x;
+                if (start < x) frame.spans.push_back({y, start, x});
+            }
+        }
+        frame.source = src;
+        return frame.spans;
+    }
+};
+
+class IonBlastDedupSet {
+    struct Slot { unsigned stamp; int life, x, y; };
+    std::array<Slot, 256> slots_{};
+    unsigned stamp_ = 1;
+
+public:
+    void BeginFrame() {
+        if (++stamp_ == 0) {
+            slots_.fill({});
+            stamp_ = 1;
+        }
+    }
+
+    bool SeenOrInsert(int lifetime, int px, int py) {
+        int const x = px >> 4, y = py >> 4;
+        unsigned const h = unsigned(x) * 73u ^ unsigned(y) * 151u ^ unsigned(lifetime) * 37u;
+        for (unsigned i = 0; i < slots_.size(); ++i) {
+            auto &slot = slots_[(h + i) & 255u];
+            if (slot.stamp != stamp_) {
+                slot = {stamp_, lifetime, x, y};
+                return false;
+            }
+            if (slot.life == lifetime && slot.x == x && slot.y == y) return true;
+        }
+        return false;
+    }
+};
+
+// Decoded 8-bit RLE voxel poses are invalidated by epoch changes or arena rollback.
 class VoxelPoseCache {
     struct Pose {
         const unsigned char *packed = nullptr;
@@ -606,7 +1022,8 @@ class VoxelPoseCache {
         std::uint64_t epoch = 0;
         std::vector<unsigned char> decoded;
     };
-    std::array<Pose, 256> poses_{};
+    static constexpr unsigned Slots = 2048;
+    std::array<Pose, Slots> poses_{};
     std::uint64_t generation_ = 1;
     std::uint64_t last_external_epoch_ = 0;
     bool has_external_epoch_ = false;
@@ -649,7 +1066,7 @@ public:
         if (!packed || width <= 0 || height <= 0 || std::uint64_t(width) * height > 65536u) return nullptr;
         if (arena_end && packed >= arena_end) return nullptr;
         auto const key = reinterpret_cast<std::uintptr_t>(packed);
-        Pose &pose = poses_[(key ^ (key >> 8)) % poses_.size()];
+        Pose &pose = poses_[((key >> 4) ^ (key >> 14)) % poses_.size()];
         if (pose.epoch != generation_ || pose.packed != packed || pose.width != width || pose.height != height) {
             pose.packed = packed;
             pose.width = width;
@@ -727,7 +1144,19 @@ public:
             + static_cast<std::size_t>(clip.y + draw.y) * static_cast<std::size_t>(dest_stride)
             + static_cast<std::size_t>(clip.x + draw.x);
         for (int y = 0; y < source.height; ++y) {
-            for (int x = 0; x < source.width; ++x) {
+            int x = 0;
+            while (x + 8 <= source.width) {
+                std::uint64_t chunk;
+                std::memcpy(&chunk, pixels + x, sizeof(chunk));
+                if (chunk == 0) {
+                    x += 8;
+                    continue;
+                }
+                for (int end = x + 8; x < end; ++x) {
+                    if (pixels[x]) out[x] = translator[pixels[x]];
+                }
+            }
+            for (; x < source.width; ++x) {
                 if (pixels[x]) out[x] = translator[pixels[x]];
             }
             out += dest_stride;

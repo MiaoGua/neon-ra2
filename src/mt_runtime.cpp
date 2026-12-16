@@ -28,7 +28,7 @@ enum {
 	MT_MAX_WORKERS = 16,
 	MT_DEFAULT_MAX_WORKERS = 8,
 	MT_MAX_RENDER_WORKERS = 8,
-	MT_SPIN_ITERATIONS = 256
+	MT_SPIN_ITERATIONS = 512
 };
 
 enum class ParallelLane : std::uint8_t {

@@ -19,6 +19,9 @@
 #include "scenario.h"
 #include "surface.h"
 #include "tactical.h"
+#ifdef RA2_MODERN_BUILD
+#include "mt_render.h"
+#endif
 
 // SYNTHETIC: GAMEMD 0x005FEFC0 SYMBOL
 // _$E2
@@ -337,6 +340,12 @@ void SpotLightClass::Draw_It(void)
 			Rect scliprect(0, 0, 255, 127);
 			void * dbuffer;
 			void * sbuffer;
+#ifdef RA2_MODERN_BUILD
+			if (MTRenderQueue::Try_Enqueue_Spot_Light(
+					*dsurf, dcliprect, drect, *ssurf, scliprect, srect, SpotLightColorMode, static_cast<unsigned char>(DisableFlags))) {
+				return;
+			}
+#endif
 			if (XSurface::Prep_For_Blit(*dsurf, dcliprect, drect, *ssurf, scliprect, srect, overlapped, dbuffer, sbuffer)) {
 
 				unsigned short *dptr_row = (unsigned short *)dbuffer;

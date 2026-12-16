@@ -252,6 +252,15 @@ class DynamicVectorClass : public VectorClass<T>
 		int ActiveCount;
 
 		int GrowthStep;
+#ifdef RA2_MODERN_BUILD
+	private:
+		bool Grow(void)
+		{
+			int grow = GrowthStep;
+			if (Length() >= 64 && Length() > grow) grow = Length();
+			return(Resize(Length() + grow));
+		}
+#endif
 };
 
 template<class T>
@@ -295,10 +304,14 @@ bool DynamicVectorClass<T>::Add(T const & object)
 {
 	if (ActiveCount >= Length()) {
 		if ((IsAllocated || !VectorMax) && GrowthStep > 0) {
+#ifdef RA2_MODERN_BUILD
+			if (!Grow()) return(false);
+#else
 			if (!Resize(Length() + GrowthStep)) {
 
 				return(false);
 			}
+#endif
 		} else {
 
 			return(false);
@@ -314,10 +327,14 @@ bool DynamicVectorClass<T>::Add_Head(T const & object)
 {
 	if (ActiveCount >= Length()) {
 		if ((IsAllocated || !VectorMax) && GrowthStep > 0) {
+#ifdef RA2_MODERN_BUILD
+			if (!Grow()) return(false);
+#else
 			if (!Resize(Length() + GrowthStep)) {
 
 				return(false);
 			}
+#endif
 		} else {
 
 			return(false);
@@ -341,10 +358,14 @@ bool DynamicVectorClass<T>::Insert(int index, T const & object)
 
 	if (ActiveCount >= Length()) {
 		if ((IsAllocated || !VectorMax) && GrowthStep > 0) {
+#ifdef RA2_MODERN_BUILD
+			if (!Grow()) return(false);
+#else
 			if (!Resize(Length() + GrowthStep)) {
 
 				return(false);
 			}
+#endif
 		} else {
 
 			return(false);
@@ -364,10 +385,14 @@ bool DynamicVectorClass<T>::Insert_After(int index, T const & object)
 {
 	if (ActiveCount >= Length()) {
 		if ((IsAllocated || !VectorMax) && GrowthStep > 0) {
+#ifdef RA2_MODERN_BUILD
+			if (!Grow()) return(false);
+#else
 			if (!Resize(Length() + GrowthStep)) {
 
 				return(false);
 			}
+#endif
 		} else {
 
 			return(false);
@@ -387,10 +412,14 @@ bool DynamicVectorClass<T>::Insert_After(T const & object, int index)
 {
 	if (ActiveCount >= Length()) {
 		if ((IsAllocated || !VectorMax) && GrowthStep > 0) {
+#ifdef RA2_MODERN_BUILD
+			if (!Grow()) return(false);
+#else
 			if (!Resize(Length() + GrowthStep)) {
 
 				return(false);
 			}
+#endif
 		} else {
 
 			return(false);
@@ -427,11 +456,12 @@ bool DynamicVectorClass<T>::Delete_Index(int index)
 #ifdef RA2_MODERN_BUILD
 		if constexpr (std::is_trivially_copyable_v<T>) {
 			if (index < ActiveCount) {
-				std::memmove(&(*this)[index], &(*this)[index + 1], static_cast<std::size_t>(ActiveCount - index) * sizeof(T));
+				std::memmove(&(*this)[index], &(*this)[index + 1],
+					static_cast<std::size_t>(ActiveCount - index) * sizeof(T));
 			}
 		} else {
 			for (int i = index; i < ActiveCount; i++) {
-				(*this)[i] = (*this)[i+1];
+				(*this)[i] = (*this)[i + 1];
 			}
 		}
 #else
@@ -458,10 +488,14 @@ T * DynamicVectorClass<T>::Uninitialized_Add(void)
 	if (ActiveCount >= Length()) {
 
 		if (GrowthStep > 0) {
+#ifdef RA2_MODERN_BUILD
+			if (!Grow()) return(NULL);
+#else
 			if (!Resize(Length() + GrowthStep)) {
 
 				return(NULL);
 			}
+#endif
 		} else {
 
 			return(NULL);

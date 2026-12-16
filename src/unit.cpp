@@ -58,6 +58,9 @@
 #include "session.h"
 #include "ebolt.h"
 #include "shapeset.h"
+#ifdef RA2_MODERN_BUILD
+#include "msanim.h"
+#endif
 #include "slavemgr.h"
 #include "spawnmgr.h"
 #include "stringtable.h"
@@ -825,12 +828,16 @@ void UnitClass::Firing_AI(void)
 			&& (long long)w0->Attack + w0->AmbientDamage >= 0
 			&& !w0->CellRangefinding && !w0->Spawner && !w0->IsMagBeam && !w0->UseFireParticles
 			&& !w0->IsRailgun && !w0->UseSparkParticles && !w0->IsSonic
-			&& MTCombat::Has_Drive_Locomotor(Locomotion) && MTCombat::Is_Native_Unit(*TarCom)) {
-			UnitClass const * const target_unit = static_cast<UnitClass const *>(TarCom);
-			if (!target_unit->IsOnBridge && target_unit->Cloak == UNCLOAKED && !target_unit->Disguised
-				&& MTCombat::Has_Drive_Locomotor(target_unit->Locomotion)) {
+			&& MTCombat::Has_Drive_Locomotor(Locomotion)) {
+			bool const tgt_unit = MTCombat::Is_Native_Unit(*TarCom);
+			bool const tgt_inf = !tgt_unit && (TarCom->AbstractFlags & 2)
+				&& MTCombat::Is_Native_Ground_Occupier(*static_cast<ObjectClass const *>(TarCom));
+			FootClass const * const target_foot = (tgt_unit || tgt_inf) ? static_cast<FootClass const *>(TarCom) : NULL;
+			if (target_foot != NULL && !target_foot->IsOnBridge && target_foot->Cloak == UNCLOAKED && !target_foot->Disguised
+				&& (tgt_unit ? MTCombat::Has_Drive_Locomotor(target_foot->Locomotion)
+					: MTCombat::Has_Walk_Locomotor(target_foot->Locomotion))) {
 				Cell const src_cell_id = PositionCoord.As_Cell();
-				Cell const tgt_cell_id = target_unit->PositionCoord.As_Cell();
+				Cell const tgt_cell_id = target_foot->PositionCoord.As_Cell();
 				if (unsigned(src_cell_id.X) < MAP_CELL_W && unsigned(src_cell_id.Y) < MAP_CELL_H
 					&& unsigned(tgt_cell_id.X) < MAP_CELL_W && unsigned(tgt_cell_id.Y) < MAP_CELL_H) {
 					int const src_idx = src_cell_id.Y * MAP_CELL_W + src_cell_id.X;
@@ -857,9 +864,9 @@ void UnitClass::Firing_AI(void)
 							}
 							max_r += (max_r >> 11) + 4LL;
 							long long const dx = static_cast<long long>(PositionCoord.X)
-								- static_cast<long long>(target_unit->PositionCoord.X);
+								- static_cast<long long>(target_foot->PositionCoord.X);
 							long long const dy = static_cast<long long>(PositionCoord.Y)
-								- static_cast<long long>(target_unit->PositionCoord.Y);
+								- static_cast<long long>(target_foot->PositionCoord.Y);
 							if ((dx < 0 ? -dx : dx) > max_r || (dy < 0 ? -dy : dy) > max_r) {
 								return;
 							}
@@ -893,8 +900,17 @@ void UnitClass::Firing_AI(void)
 				}
 				break;
 
-			case FIRE_OK:
-				MTCombat::Invalidate_Wave();
+			case FIRE_OK: {
+				WeaponTypeClass const * const fw = Get_Class_Weapon_Data(primary)->Weapon;
+				bool const plain_shot = native_self && !Class->LargeVisceroid && !Class->SmallVisceroid
+					&& !Class->IsFireAnim && !IsSinking && fw != NULL && fw->Bullet != NULL
+					&& !fw->Spawner && !fw->DrainWeapon && !fw->IsIonSensitive && !fw->IsMagBeam
+					&& !fw->IsRailgun && !fw->IsSonic && fw->WarheadPtr != NULL
+					&& !fw->WarheadPtr->Parasite && !fw->WarheadPtr->MindControl
+					&& !fw->WarheadPtr->IsLocomotor && !fw->WarheadPtr->Temporal;
+				if (!plain_shot) {
+					MTCombat::Invalidate_Wave();
+				}
 				if (!Class->IsFireAnim) {
 					IsFiring = false;
 				}
@@ -904,8 +920,13 @@ void UnitClass::Firing_AI(void)
 					Set_Rate(5);
 				}
 
+				int const pre_technos = plain_shot ? Technos.Count() : 0;
 				Fire_At(TarCom, primary);
+				if (plain_shot && (Technos.Count() != pre_technos || !IsActive || IsInLimbo)) {
+					MTCombat::Invalidate_Wave();
+				}
 				break;
+			}
 
 			case FIRE_FACING:
 				if (!Class->HasTurret && Class->IsTurretEquipped) {
@@ -3451,6 +3472,8 @@ void MT_Prepare_Ground_Layer_Object(
 	out.ShadowBlitter = nullptr;
 	out.BridgeFudge = false;
 	out.NeedsPostRender = false;
+	out.InfBodyPixels = nullptr;
+	out.InfShadPixels = nullptr;
 
 	if (obj == NULL || ((obj->AbstractFlags >> 2) & 1) == 0) {
 		out.State = GroundUnitPrepState::NonFoot;
@@ -3466,7 +3489,8 @@ void MT_Prepare_Ground_Layer_Object(
 		out.State = GroundUnitPrepState::SkipInvisible;
 		return;
 	}
-	if (obj->RTTI != RTTI_UNIT || typeid(*obj) != typeid(UnitClass)) {
+	bool const native_infantry = obj->RTTI == RTTI_INFANTRY && MTCombat::Is_Native_Ground_Occupier(*obj);
+	if (!native_infantry && !MTCombat::Is_Native_Unit(*obj)) {
 		out.State = GroundUnitPrepState::DeferredSerialFoot;
 		return;
 	}
@@ -3479,6 +3503,100 @@ void MT_Prepare_Ground_Layer_Object(
 
 	out.Pixel = pixel;
 	out.NeedsPostRender = Unit_Needs_Post_Render(static_cast<TechnoClass const *>(obj));
+
+	if (native_infantry) {
+		InfantryClass * const inf = static_cast<InfantryClass *>(obj);
+		out.State = GroundUnitPrepState::FallbackFoot;
+		if (inf->IsTethered || inf->IsInLimbo || inf->Cloak != UNCLOAKED
+			|| inf->Class == nullptr || inf->Class->DoControls == nullptr) {
+			return;
+		}
+		bool const should_render = ::Debug_Map || !MainWindow || ((forced || inf->IsToDisplay) && !inf->IsInLimbo);
+		if (!should_render || (inf->Class->IsInvisible && !inf->IsOwnedByPlayer && !::Debug_Map)) {
+			return;
+		}
+		if (inf->HeightAGL != 0 || inf->IsOnBridge || inf->CurrentTube != -1
+			|| inf->IsDisguised() || inf->IsBeingWarpedOut() || inf->IsWarpingIn()
+			|| inf->IsIronCurtained() || inf->TechnoClass::Berzerk || inf->IsInTransport
+			|| inf->Transporter != nullptr || inf->House == nullptr || inf->Class->JumpJet
+			|| !MTCombat::Has_Walk_Locomotor(inf->Locomotion)) {
+			return;
+		}
+
+		SHPStruct const * shp = static_cast<SHPStruct const *>(inf->Class->ImageData);
+		if (shp == nullptr) {
+			return;
+		}
+		if (shp->Flags == -1) {
+			SHPReference const * const ref = reinterpret_cast<SHPReference const *>(shp);
+			if (!ref->Loaded || ref->Data == NULL) {
+				return;
+			}
+			shp = ref->Data;
+		}
+		ConvertClass * const converter = inf->GetRemapColour();
+		if (converter == nullptr || !converter->Has_Blitters() || cliprect.Width <= 0 || cliprect.Height <= 0) {
+			return;
+		}
+
+		Cell const cell = position.As_Cell();
+		CellClass const & c = Map[cell];
+		DoType doit = inf->Doing;
+		if (doit == DO_NOTHING) {
+			doit = (c.Land_Type() == LAND_WATER && !inf->IsOnBridge) ? static_cast<DoType>(0x10) : DO_STAND_READY;
+		}
+		auto const & seq = inf->Class->DoControls->Sequences[doit];
+		int shapenum = inf->Fetch_Stage() % MAX(seq.Count, 1);
+		if (seq.Jump > 0) {
+			shapenum += InfantryClass::HumanShape[inf->PrimaryFacing.Current().As_Dir32()] * seq.Jump;
+		}
+		shapenum += seq.Frame;
+		int const frame_count = shp->Get_Count();
+		if (shapenum < 0 || shapenum >= frame_count) {
+			return;
+		}
+
+		int brightness = c.Brightness + (c.IsOvershadowed ? -500 : 0) + Rule->ExtraInfantryLight;
+		brightness = inf->Apparent_Brightness(brightness);
+		bool unloaded_tile = false;
+		FootZAdjustResult const fz = MT_Compute_Foot_Z_Adjust(inf, 0, true, &unloaded_tile);
+		if (unloaded_tile) {
+			return;
+		}
+
+		Point2D const adjusted = pixel + Point2D(0, -inf->IonBlastYDrawOffset);
+		Rect const body_bounds = shp->GetFrameBounds(shapenum);
+		void const * const body_pixels = shp->GetPixels(shapenum);
+		int const shp_w = shp->Get_Width();
+		int const shp_h = shp->Get_Height();
+		int const bx = adjusted.X - shp_w / 2 + body_bounds.X;
+		int const by = adjusted.Y - shp_h / 2 + body_bounds.Y;
+		out.InfBodyPixels = body_pixels;
+		out.InfBodyDest = Rect(bx, by, body_bounds.Width, body_bounds.Height);
+		out.InfBodyFull = Rect(0, 0, body_bounds.Width, body_bounds.Height);
+		out.InfBodyCompressed = shp->HasCompression(shapenum);
+
+		if (DrawShapeShadows && !inf->Class->NoShadow) {
+			int const shad_frame = shapenum + frame_count / 2;
+			if (shad_frame >= 0 && shad_frame < frame_count) {
+				Rect const sb = shp->GetFrameBounds(shad_frame);
+				out.InfShadPixels = shp->GetPixels(shad_frame);
+				out.InfShadDest = Rect(adjusted.X - shp_w / 2 + sb.X, adjusted.Y - shp_h / 2 + sb.Y,
+					sb.Width, sb.Height);
+				out.InfShadFull = Rect(0, 0, sb.Width, sb.Height);
+				out.InfShadCompressed = shp->HasCompression(shad_frame);
+				out.InfShadZAdjust = -2 - TacticalMap->Z_Lepton_To_Pixel(inf->Get_Height());
+			}
+		}
+
+		out.ZAdjust = -10 + fz.ZAdjust;
+		out.AdjustedPoint = adjusted;
+		out.TargetConvert = converter;
+		out.Brightness = brightness;
+		out.Tint = 0;
+		out.State = GroundUnitPrepState::ReadyInfantryShape;
+		return;
+	}
 
 	UnitClass * const unit = static_cast<UnitClass *>(obj);
 	if (unit->IsTethered) {
@@ -3669,6 +3787,47 @@ bool MT_Commit_Prepared_Ground_Unit(
 	unit->IsToDisplay = false;
 	TacticalMap->Add_To_Selectables(unit, prep.AdjustedPoint);
 	UnitCompositeDirtyRect = prep.CompositeDirty;
+	return true;
+}
+
+bool MT_Commit_Prepared_Ground_Infantry(
+	PreparedGroundUnitDraw const & prep,
+	Surface & target_surface,
+	Rect const & cliprect)
+{
+	InfantryClass * const inf = static_cast<InfantryClass *>(prep.Obj);
+	Rect const bounds = Intersect(cliprect, target_surface.Get_Rect());
+	if (bounds.Width <= 0 || bounds.Height <= 0) {
+		TacticalMap->Add_To_Selectables(inf, prep.Pixel);
+		inf->IsToDisplay = false;
+		return true;
+	}
+	if (!MTRenderQueue::Is_Recording(&target_surface)) {
+		return false;
+	}
+
+	ConvertClass & conv = *const_cast<ConvertClass *>(prep.TargetConvert);
+	conv.Set_Remap(NULL);
+	MTRenderCheckpoint const cp = MTRenderQueue::Save_Checkpoint();
+	if (prep.InfBodyPixels != nullptr && !MTRenderQueue::Try_Enqueue_Shape(
+			target_surface, conv, bounds, prep.InfBodyDest, prep.InfBodyFull, prep.InfBodyFull,
+			prep.InfBodyPixels, prep.InfBodyCompressed,
+			ShapeFlags_Type(SHAPE_ZGRAD | SHAPE_ALPHA | SHAPE_CENTER | SHAPE_WIN_REL),
+			NULL, prep.ZAdjust - 2, ZGRAD_90DEG, prep.Brightness, 0, NULL, RECT_NONE, Point2D(0, 0))) {
+		MTRenderQueue::Rollback_Checkpoint(cp);
+		return false;
+	}
+	if (prep.InfShadPixels != nullptr && !MTRenderQueue::Try_Enqueue_Shape(
+			target_surface, conv, bounds, prep.InfShadDest, prep.InfShadFull, prep.InfShadFull,
+			prep.InfShadPixels, prep.InfShadCompressed,
+			ShapeFlags_Type(SHAPE_ZGRAD | SHAPE_ALPHA | SHAPE_DARKEN | SHAPE_CENTER | SHAPE_WIN_REL),
+			NULL, prep.InfShadZAdjust - 2, ZGRAD_GROUND, 1000, 0, NULL, RECT_NONE, Point2D(0, 0))) {
+		MTRenderQueue::Rollback_Checkpoint(cp);
+		return false;
+	}
+
+	TacticalMap->Add_To_Selectables(inf, prep.Pixel);
+	inf->IsToDisplay = false;
 	return true;
 }
 #endif

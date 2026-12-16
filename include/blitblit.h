@@ -14,6 +14,9 @@
 #ifdef RA2_MODERN_BUILD
 #include "mt_render.h"
 #define RA2_RESOLVE_REMAP(slot) MT_Resolve_Blit_Remap(slot)
+
+class ColorOnlyBlitter : public Blitter {};
+class DepthWriteBlitter : public Blitter {};
 #else
 #define RA2_RESOLVE_REMAP(slot) *slot
 #endif
@@ -21,7 +24,11 @@
 #include <cstring>
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitPlain : public ColorOnlyBlitter {
+#else
 class BlitPlain : public Blitter {
+#endif
 	public:
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
 		{
@@ -42,7 +49,11 @@ class BlitPlain : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTrans : public ColorOnlyBlitter {
+#else
 class BlitTrans : public Blitter {
+#endif
 	public:
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
 		{
@@ -60,7 +71,11 @@ class BlitTrans : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitPlainXlat : public ColorOnlyBlitter {
+#else
 class BlitPlainXlat : public Blitter {
+#endif
 	public:
 		BlitPlainXlat(T const * translator) : TranslateTable(translator) {assert(TranslateTable != NULL);}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
@@ -143,7 +158,11 @@ class BlitPlainXlatZRead : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitPlainXlatZReadWrite : public DepthWriteBlitter {
+#else
 class BlitPlainXlatZReadWrite : public Blitter {
+#endif
 	public:
 		BlitPlainXlatZReadWrite(T const * translator) : TranslateTable(translator) {assert(TranslateTable != NULL);}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
@@ -176,7 +195,11 @@ class BlitPlainXlatZReadWrite : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransXlat : public ColorOnlyBlitter {
+#else
 class BlitTransXlat : public Blitter {
+#endif
 	public:
 		BlitTransXlat(T const * translator) : TranslateTable(translator) {assert(TranslateTable != NULL);}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
@@ -274,7 +297,11 @@ class BlitTransXlatAlphaZRead : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransXlatAlphaZReadWrite : public DepthWriteBlitter {
+#else
 class BlitTransXlatAlphaZReadWrite : public Blitter {
+#endif
 	public:
 		BlitTransXlatAlphaZReadWrite(T const * translator, int intensity_levels) : TranslateTable(translator), AlphaLightingRemap(NULL) {AlphaLightingRemap = AlphaLightingRemapInit.Init(intensity_levels);}
 		virtual ~BlitTransXlatAlphaZReadWrite(void) override { AlphaLightingRemapInit.Deinit(AlphaLightingRemap); AlphaLightingRemap = NULL; }
@@ -402,7 +429,11 @@ class BlitTransXlatZRead : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransXlatZReadWrite : public DepthWriteBlitter {
+#else
 class BlitTransXlatZReadWrite : public Blitter {
+#endif
 	public:
 		BlitTransXlatZReadWrite(T const * translator) : TranslateTable(translator) {assert(TranslateTable != NULL);}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
@@ -435,7 +466,11 @@ class BlitTransXlatZReadWrite : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransRemapXlat : public ColorOnlyBlitter {
+#else
 class BlitTransRemapXlat : public Blitter {
+#endif
 	public:
 		BlitTransRemapXlat(unsigned char const * remapper, T const * translator) : RemapTable(remapper), TranslateTable(translator) {assert(RemapTable != NULL);assert(TranslateTable != NULL);}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
@@ -460,7 +495,11 @@ class BlitTransRemapXlat : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransZRemapXlat : public ColorOnlyBlitter {
+#else
 class BlitTransZRemapXlat : public Blitter {
+#endif
 	public:
 		BlitTransZRemapXlat(unsigned char const * const * remapper, T const * translator) : RemapTable(remapper), TranslateTable(translator) {assert(RemapTable != NULL);assert(TranslateTable != NULL);}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
@@ -560,7 +599,11 @@ class BlitTransZRemapXlatAlphaZRead : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransZRemapXlatAlphaZReadWrite : public DepthWriteBlitter {
+#else
 class BlitTransZRemapXlatAlphaZReadWrite : public Blitter {
+#endif
 	public:
 		BlitTransZRemapXlatAlphaZReadWrite(unsigned char const * const * remapper, T const * translator, int intensity_levels) : RemapTable(remapper), AlphaLightingRemap(NULL), TranslateTable(translator) {assert(RemapTable != NULL);assert(TranslateTable != NULL); AlphaLightingRemap = AlphaLightingRemapInit.Init(intensity_levels);}
 		virtual ~BlitTransZRemapXlatAlphaZReadWrite(void) override { AlphaLightingRemapInit.Deinit(AlphaLightingRemap); AlphaLightingRemap = NULL; }
@@ -633,7 +676,11 @@ class BlitTransZRemapXlatZRead : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransZRemapXlatZReadWrite : public DepthWriteBlitter {
+#else
 class BlitTransZRemapXlatZReadWrite : public Blitter {
+#endif
 	public:
 		BlitTransZRemapXlatZReadWrite(unsigned char const * const * remapper, T const * translator) : RemapTable(remapper), TranslateTable(translator) {assert(RemapTable != NULL);assert(TranslateTable != NULL);}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
@@ -668,7 +715,11 @@ class BlitTransZRemapXlatZReadWrite : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransDarken : public ColorOnlyBlitter {
+#else
 class BlitTransDarken : public Blitter {
+#endif
 	public:
 		BlitTransDarken(T mask) : Mask(mask) {}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
@@ -723,7 +774,11 @@ class BlitTransDarkenZRead : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransDarkenZReadWrite : public DepthWriteBlitter {
+#else
 class BlitTransDarkenZReadWrite : public Blitter {
+#endif
 	public:
 		BlitTransDarkenZReadWrite(T mask) : Mask(mask) {}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
@@ -756,7 +811,11 @@ class BlitTransDarkenZReadWrite : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransRemapDest : public ColorOnlyBlitter {
+#else
 class BlitTransRemapDest : public Blitter {
+#endif
 	public:
 		BlitTransRemapDest(T const * remap) : RemapTable(remap) {}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
@@ -780,7 +839,11 @@ class BlitTransRemapDest : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitDarken : public ColorOnlyBlitter {
+#else
 class BlitDarken : public Blitter {
+#endif
 	public:
 		BlitDarken(T mask) : Mask(mask) {}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
@@ -800,7 +863,11 @@ class BlitDarken : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransLucent50 : public ColorOnlyBlitter {
+#else
 class BlitTransLucent50 : public Blitter {
+#endif
 	public:
 		BlitTransLucent50(T const * translator, T mask) : TranslateTable(translator), Mask(mask) {assert(TranslateTable != NULL);}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
@@ -937,7 +1004,11 @@ class BlitTransLucent50AlphaZReadWarp : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransLucent50AlphaZReadWrite : public DepthWriteBlitter {
+#else
 class BlitTransLucent50AlphaZReadWrite : public Blitter {
+#endif
 	public:
 		BlitTransLucent50AlphaZReadWrite(T const * translator, int intensity_levels, T mask) : TranslateTable(translator), AlphaLightingRemap(NULL), Mask(mask) {AlphaLightingRemap = AlphaLightingRemapInit.Init(intensity_levels);}
 		virtual ~BlitTransLucent50AlphaZReadWrite(void) override { AlphaLightingRemapInit.Deinit(AlphaLightingRemap); AlphaLightingRemap = NULL; }
@@ -1037,7 +1108,11 @@ class BlitTransLucent50ZReadWarp : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransLucent50ZReadWrite : public DepthWriteBlitter {
+#else
 class BlitTransLucent50ZReadWrite : public Blitter {
+#endif
 	public:
 		BlitTransLucent50ZReadWrite(T const * translator, T mask) : TranslateTable(translator), Mask(mask) {assert(TranslateTable != NULL);}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
@@ -1133,7 +1208,11 @@ class BlitTranslucent50ZeroAlpha : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransLucent25 : public ColorOnlyBlitter {
+#else
 class BlitTransLucent25 : public Blitter {
+#endif
 	public:
 		BlitTransLucent25(T const * translator, T mask) : TranslateTable(translator), Mask(mask) {assert(TranslateTable != NULL);}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
@@ -1276,7 +1355,11 @@ class BlitTransLucent25AlphaZReadWarp : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransLucent25AlphaZReadWrite : public DepthWriteBlitter {
+#else
 class BlitTransLucent25AlphaZReadWrite : public Blitter {
+#endif
 	public:
 		BlitTransLucent25AlphaZReadWrite(T const * translator, int intensity_levels, T mask) : TranslateTable(translator), AlphaLightingRemap(NULL), Mask(mask) {AlphaLightingRemap = AlphaLightingRemapInit.Init(intensity_levels);}
 		virtual ~BlitTransLucent25AlphaZReadWrite(void) override { AlphaLightingRemapInit.Deinit(AlphaLightingRemap); AlphaLightingRemap = NULL; }
@@ -1382,7 +1465,11 @@ class BlitTransLucent25ZReadWarp : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransLucent25ZReadWrite : public DepthWriteBlitter {
+#else
 class BlitTransLucent25ZReadWrite : public Blitter {
+#endif
 	public:
 		BlitTransLucent25ZReadWrite(T const * translator, T mask) : TranslateTable(translator), Mask(mask) {assert(TranslateTable != NULL);}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
@@ -1416,7 +1503,11 @@ class BlitTransLucent25ZReadWrite : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransLucent75 : public ColorOnlyBlitter {
+#else
 class BlitTransLucent75 : public Blitter {
+#endif
 	public:
 		BlitTransLucent75(T const * translator, T mask) : TranslateTable(translator), Mask(mask) {assert(TranslateTable != NULL);}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override
@@ -1557,7 +1648,11 @@ class BlitTransLucent75AlphaZReadWarp : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransLucent75AlphaZReadWrite : public DepthWriteBlitter {
+#else
 class BlitTransLucent75AlphaZReadWrite : public Blitter {
+#endif
 	public:
 		BlitTransLucent75AlphaZReadWrite(T const * translator, int intensity_levels, T mask) : TranslateTable(translator), AlphaLightingRemap(NULL), Mask(mask) {AlphaLightingRemap = AlphaLightingRemapInit.Init(intensity_levels);}
 		virtual ~BlitTransLucent75AlphaZReadWrite(void) override { AlphaLightingRemapInit.Deinit(AlphaLightingRemap); AlphaLightingRemap = NULL; }
@@ -1661,7 +1756,11 @@ class BlitTransLucent75ZReadWarp : public Blitter {
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class BlitTransLucent75ZReadWrite : public DepthWriteBlitter {
+#else
 class BlitTransLucent75ZReadWrite : public Blitter {
+#endif
 	public:
 		BlitTransLucent75ZReadWrite(T const * translator, T mask) : TranslateTable(translator), Mask(mask) {assert(TranslateTable != NULL);}
 		virtual void BlitForward(void * dest, void const * source, int length, int z_min = 0, void * z_buff = NULL, void * a_buff = NULL, int alpha_level = 1000, int warp_offset = 0) const override

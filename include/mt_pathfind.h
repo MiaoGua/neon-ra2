@@ -264,6 +264,8 @@ public:
 		int avoidance,
 		FacingType saved_path0,
 		bool & skip_nearby_redirect);
+	static bool Can_Fast_Defer_Waiting_Foot(FootClass const * foot, Cell const & dest, bool allow_parallel = false);
+	static void Commit_Fast_Defer_Waiting_Foot(FootClass * foot, Cell const & dest, int avoidance = 0);
 	static void Clear_Deferred_Path(void);
 	static bool Consume_Deferred_Path(void);
 	static void Assign_Smooth_Redirect_Destination(FootClass * foot, CellClass * target);
@@ -272,6 +274,7 @@ public:
 	static int Smooth_House_Rotation_Cursor(int house_id);
 	static int Smooth_House_Start_Cursor(void);
 
+	static std::uint64_t Graph_Version_Stamp(void) noexcept;
 	static void Notify_Map_Reset(void);
 	static void Notify_Subzone_Changed(int level, bool rebuilt = false);
 	static void Notify_Subzone_Block_Changed(Cell const & cell);

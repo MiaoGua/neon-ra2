@@ -11,6 +11,7 @@
 #ifdef RA2_MODERN_BUILD
 #include "globals.h"
 #include "mt_async_sim.h"
+#include "mt_stage_prof.h"
 #include "present_dxgi.h"
 #endif
 #include <d3d.h>
@@ -233,11 +234,30 @@ void GScreenClass::Render(void)
 	DrawFlags = GS_REDRAW_DIRTY;
 
 	if (!Chrono_Effect_Overrides_Display()) {
+#ifdef RA2_MODERN_BUILD
+		{
+			MTStageProf::ScopedStage profile(MTProfStage::Render_Pan);
+#endif
 		TacticalMap->Render(CompositeSurface, redraw, DRAW_PASS_PAN);
+#ifdef RA2_MODERN_BUILD
+		}
+		{
+			MTStageProf::ScopedStage profile(MTProfStage::Render_Bg);
+#endif
 		TacticalMap->Render(CompositeSurface, redraw, DRAW_PASS_BACKGROUND);
+#ifdef RA2_MODERN_BUILD
+		}
+		{
+			MTStageProf::ScopedStage profile(MTProfStage::Render_Sidebar);
+#endif
 		Draw_It(complete);
 #ifdef RA2_MODERN_BUILD
-		MTSimHost::On_Committed_Background_And_Sidebar_Ready();
+		}
+		{
+			MTStageProf::ScopedStage profile(MTProfStage::Render_PanHistory);
+			MTSimHost::On_Committed_Background_And_Sidebar_Ready();
+		}
+		MTStageProf::ScopedStage foreground_profile(MTProfStage::Render_Fg);
 #endif
 		TacticalMap->Render(CompositeSurface, redraw, DRAW_PASS_FOREGROUND);
 	}
@@ -252,6 +272,8 @@ void GScreenClass::Render(void)
 	}
 
 #ifdef RA2_MODERN_BUILD
+	{
+	MTStageProf::ScopedStage hud_profile(MTProfStage::Render_Hud3);
 	Surface * hud_saved_comp = nullptr;
 	Surface * hud_saved_log = nullptr;
 	bool const hud_redirected = (MTSimHost::Begin_Hud_Overlay_Redirect(hud_saved_comp, hud_saved_log) != nullptr);
@@ -273,9 +295,11 @@ void GScreenClass::Render(void)
 	if (hud_redirected) {
 		MTSimHost::End_Hud_Overlay_Redirect(hud_saved_comp, hud_saved_log, false);
 	}
+	}
 	if (!MTSimHost::Should_Suppress_Committed_Blit()) {
 		if (MTSimHost::Can_Publish_Committed_Composite()) {
 			MouseCursor->Draw_Mouse(CompositeSurface);
+			MTStageProf::ScopedStage blit_profile(MTProfStage::Render_BlitDisplay);
 			Blit_Display();
 		}
 	}

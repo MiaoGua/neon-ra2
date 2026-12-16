@@ -12,6 +12,7 @@
 #include "drive.h"
 #include "mt_combat.h"
 #include "mt_pathfind.h"
+#include "mt_stage_prof.h"
 #include "ra2_ext_abi.h"
 #include "trajhelp.h"
 #include <typeinfo>
@@ -1102,6 +1103,9 @@ bool TPoint2D<T>::operator == (TPoint2D<T> const & rvalue) const
 // FUNCTION: GAMEMD 0x004D5690
 AbstractClass * FootClass::Approach_Target(bool force)
 {
+#ifdef RA2_MODERN_BUILD
+	MTStageProf::ScopedStage const prof_approach(MTProfStage::Sim_ApproachTarget);
+#endif
 	if (LocomotorTarget != NULL && LocomotorTarget == TarCom) {
 		return(NULL);
 	}
@@ -1829,7 +1833,26 @@ bool FootClass::Unlimbo(Coord const & coord, Dir256 dir)
 ResultType FootClass::Take_Damage(int & damage, int distance, WarheadTypeClass const * warhead, TechnoClass * source, bool forced, bool no_crew, HouseClass * house)
 {
 #ifdef RA2_MODERN_BUILD
-	MTCombat::Invalidate_Wave();
+	bool const try_incremental = damage > 0 && IsActive && !IsInLimbo && Layer == LAYER_GROUND
+		&& Cloak == UNCLOAKED && !Disguised && !IsSinking && !BeingWarpedOut && !WarpingOut
+		&& !InOpenToppedTransport && MTCombat::Is_Native_Ground_Occupier(*this)
+		&& !Tag && !Team && !ParasiteEatingMe && !CaptureManager && !SpawnManager && !SlaveManager
+		&& !Transporter && !MindControlledBy && !HasAnyLink() && !AttachedBomb && !TemporalTargetingMe
+		&& !TemporalImUsing && !DrainingMe && !DrainTarget && !DirectRockerLinkedUnit && !BunkerLinkedItem
+		&& !LocomotorTarget && !LocomotorSource
+		&& (warhead == NULL || (!warhead->Parasite && !warhead->MindControl && !warhead->IsLocomotor
+			&& !warhead->Temporal && !warhead->Sonic));
+	if (!try_incremental) {
+		MTCombat::Invalidate_Wave();
+	}
+
+	int const pre_technos = try_incremental ? Technos.Count() : 0;
+	Coord const pre_pos = try_incremental ? PositionCoord : COORD_NONE;
+	auto const pre_house = try_incremental ? House : nullptr;
+	auto const pre_tarcom = try_incremental ? TarCom : nullptr;
+	bool const pre_elite = try_incremental && Veterancy.Is_Elite();
+	bool const pre_iron = try_incremental && IsIronCurtained();
+	bool const pre_src_elite = try_incremental && source != NULL && source->Veterancy.Is_Elite();
 #endif
 	if (warhead != NULL && warhead->Sonic && ParasiteEatingMe != NULL) {
 		ParasiteEatingMe->ParasiteImUsing->ExitUnit();
@@ -1850,6 +1873,25 @@ ResultType FootClass::Take_Damage(int & damage, int distance, WarheadTypeClass c
 	}
 
 	ResultType result = BASECLASS::Take_Damage(damage, distance, warhead, source, forced, no_crew, house);
+#ifdef RA2_MODERN_BUILD
+	auto const finish_damage = [&]() {
+		if (!try_incremental) return;
+		if (result != RESULT_DESTROYED && result != RESULT_ALREADY_DESTROYED
+			&& Technos.Count() == pre_technos && IsActive && !IsInLimbo
+			&& Strength > 0 && Strength <= Techno_Type_Class()->MaxStrength && !IsSinking
+			&& Cloak == UNCLOAKED && !Disguised && Layer == LAYER_GROUND
+			&& PositionCoord == pre_pos && House == pre_house && Veterancy.Is_Elite() == pre_elite
+			&& IsIronCurtained() == pre_iron && (source == NULL || source->Veterancy.Is_Elite() == pre_src_elite)) {
+			MTCombat::Notify_Target_Mutated_Damage(this, pre_tarcom);
+		} else {
+			MTCombat::Invalidate_Wave();
+		}
+	};
+	struct DamageGuard {
+		decltype(finish_damage) & finish;
+		~DamageGuard() { finish(); }
+	} damage_guard{finish_damage};
+#endif
 
 	if (result == RESULT_ALREADY_DESTROYED) {
 		return(result);

@@ -29,12 +29,18 @@
 #include "bullettype.h"
 #include "globals.h"
 #include "house.h"
+#include "mt_combat.h"
+#include "mt_runtime.h"
 #include "mt_world_opt.h"
 #include "particle.h"
 #include "ra2_ext_host.h"
 #include "team.h"
 #include "techno.h"
 #include "vanim.h"
+
+#include <algorithm>
+#include <array>
+#include <vector>
 #endif
 
 #include <typeinfo>
@@ -166,6 +172,73 @@ static inline bool Is_Object(AbstractClass const * a)
 }
 
 #ifdef RA2_MODERN_BUILD
+static bool Native_Ground_Foot_Needs_Detach(AbstractClass const * entry, AbstractClass const * target, bool all)
+{
+	if (entry == nullptr || entry == target || (entry->AbstractFlags & 2) == 0) {
+		return true;
+	}
+
+	ObjectClass const * obj = static_cast<ObjectClass const *>(entry);
+	bool const is_unit = MTCombat::Is_Native_Unit(*obj);
+	if (!is_unit && !MTCombat::Is_Native_Ground_Occupier(*obj)) {
+		return true;
+	}
+
+	FootClass const * foot = static_cast<FootClass const *>(obj);
+	if (foot->Tag == target) {
+		return true;
+	}
+	if (all && foot->RadioLinks.Length() > 0 && foot->HasAnyLink()) {
+		return true;
+	}
+	if (all && foot->Cargo.Is_Something_Attached()) {
+		return true;
+	}
+	if (foot->CaptureManager != NULL || foot->SpawnManager != NULL || foot->TemporalImUsing != NULL
+		|| foot->Airstrike != NULL || foot->ParasiteEatingMe != NULL || foot->Disguised) {
+		return true;
+	}
+	if (foot->CurrentTargets.Count() > 0 || foot->AttackedTargets.Count() > 0
+		|| foot->NavQueue.Count() > 0 || foot->RouteQueue.Count() > 0) {
+		return true;
+	}
+	void const * const target_ptr = target;
+	if (foot->TarCom == target || foot->SuspendedTarCom == target
+		|| foot->NavCom == target || foot->SuspendedNavCom == target
+		|| foot->ArchiveTarget == target || foot->ArchivedTarget == target
+		|| foot->MegaTarget == target || foot->MegaDestination == target
+		|| foot->QueueUpToEnter == target || foot->SpawnOwner == target
+		|| foot->OriginallyOwnedByHouse == target || foot->MindControlledByHouse == target
+		|| static_cast<void const *>(foot->TemporalTargetingMe) == target_ptr || foot->BeingManipulatedBy == target
+		|| foot->BunkerLinkedItem == target || foot->DrainTarget == target
+		|| foot->DrainingMe == target || foot->Transporter == target
+		|| foot->DrainAnim == target || foot->MindControlRingAnim == target
+		|| foot->DeployAnim == target || foot->BehindAnim == target
+		|| static_cast<void const *>(foot->Wave) == target_ptr || foot->DirectRockerLinkedUnit == target
+		|| foot->LocomotorTarget == target || foot->LocomotorSource == target
+		|| foot->OldTeam == target || foot->Team == target
+		|| foot->Member == target || foot->House == target) {
+		return true;
+	}
+	for (int i = 0; i < 8; ++i) {
+		if (foot->ParticleSystems[i] == target) {
+			return true;
+		}
+	}
+	if (is_unit) {
+		auto const * u = static_cast<UnitClass const *>(foot);
+		if (u->FollowingMe == target || static_cast<void const *>(u->Class) == target_ptr) {
+			return true;
+		}
+	} else {
+		auto const * inf = static_cast<InfantryClass const *>(foot);
+		if (static_cast<void const *>(inf->Class) == target_ptr) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void Finish_Fast_Object_Detach(ObjectClass const * obj, bool all)
 {
 	if (obj->IsAnimAttached) {
@@ -292,10 +365,65 @@ void Detach_This_From_All(AbstractClass const * target, bool all)
 			default:
 				break;
 		}
-#endif
+		int const count = ObjectPtrTracker.Count();
+		static bool in_parallel_detach = false;
+		if (count >= 1024 && !MTRuntime::In_Parallel_Region() && MTRuntime::Worker_Count() > 1
+			&& !in_parallel_detach) {
+			static std::array<std::vector<int>, 16> chunks;
+			struct DetachGuard {
+				DetachGuard() { in_parallel_detach = true; }
+				~DetachGuard() { in_parallel_detach = false; }
+			} guard;
+
+			int const num_chunks = (std::min)(16, (std::max)(1, count / 512));
+			int const chunk_size = count / num_chunks;
+			int const remainder = count % num_chunks;
+			MTRuntime::Parallel_For(num_chunks, 1, [&](int c0, int c1, int) {
+				for (int c = c0; c < c1; ++c) {
+					int const begin = c * chunk_size + (std::min)(c, remainder);
+					int const end = begin + chunk_size + (c < remainder ? 1 : 0);
+					auto & chunk = chunks[c];
+					chunk.clear();
+					for (int i = begin; i < end; ++i) {
+						if (Native_Ground_Foot_Needs_Detach(ObjectPtrTracker[i], target, all)) {
+							chunk.push_back(i);
+						}
+					}
+				}
+			});
+
+			// A tracker resize invalidates the remaining pre-filtered indices.
+			int resume_index = -1;
+			for (int c = 0; c < num_chunks && resume_index < 0; ++c) {
+				for (int idx : chunks[c]) {
+					if (ObjectPtrTracker.Count() != count) {
+						resume_index = idx;
+						break;
+					}
+					ObjectPtrTracker[idx]->Detach(target, all);
+					if (ObjectPtrTracker.Count() != count) {
+						resume_index = idx + 1;
+						break;
+					}
+				}
+			}
+			if (resume_index >= 0) {
+				for (index = resume_index; index < ObjectPtrTracker.Count(); ++index) {
+					ObjectPtrTracker[index]->Detach(target, all);
+				}
+			}
+		} else {
+			for (index = 0; index < ObjectPtrTracker.Count(); index++) {
+				if (Native_Ground_Foot_Needs_Detach(ObjectPtrTracker[index], target, all)) {
+					ObjectPtrTracker[index]->Detach(target, all);
+				}
+			}
+		}
+#else
 		for (index = 0; index < ObjectPtrTracker.Count(); index++) {
 			ObjectPtrTracker[index]->Detach(target, all);
 		}
+#endif
 		BombListInstance.PointerGotInvalid((AbstractClass *)target);
 		KamikazeInstance.Remove((AbstractClass *)target);
 		for (index = DiskLasers.Count() - 1; index >= 0; index--) {

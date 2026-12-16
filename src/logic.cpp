@@ -45,6 +45,7 @@
 #ifdef RA2_MODERN_BUILD
 #include "mt_combat.h"
 #include "mt_pathfind.h"
+#include "mt_stage_prof.h"
 #include "mt_world_opt.h"
 #endif
 
@@ -235,28 +236,34 @@ void LogicClass::AI(void)
 	EMPulseClass::Update_All();
 
 #ifdef RA2_MODERN_BUILD
-	MTPathfinder::Precompute_Tick_Paths(*this);
+	{
+		MTStageProf::ScopedStage profile(MTProfStage::Sim_PrecomputeTotal);
+		MTPathfinder::Precompute_Tick_Paths(*this);
+	}
 	MTCombat::LogicScope combat_logic_scope;
-	bool const turn_rng_active = Scen != nullptr && MTWorldOpt::Is_Turn_RNG_Active();
-	std::uint32_t const frame_seed = turn_rng_active ? static_cast<std::uint32_t>(Scen->RandomNumber()) : 0u;
-	bool const deep_idle_sleep = turn_rng_active && MTWorldOpt::Is_Deep_Idle_Sleep_Active();
+	MTWorldOpt::TickRunConfig const world_opt_cfg = MTWorldOpt::Begin_Tick_Config();
+	MTWorldOpt::Prepare_Tick_Sleep(*this, world_opt_cfg);
+	std::uint32_t const frame_seed = world_opt_cfg.TurnRngActive ? static_cast<std::uint32_t>(Scen->RandomNumber()) : 0u;
+	{
+	MTStageProf::ScopedStage unit_profile(MTProfStage::Sim_UnitLoop);
 #endif
 	for (index = 0; index < Count(); index++) {
 #ifdef RA2_MODERN_BUILD
-		if (index % MTCombat::WaveSize == 0) MTCombat::Begin_Wave(*this, index);
+		if (index % MTCombat::WaveSize == 0) {
+			MTStageProf::ScopedStage wave_profile(MTProfStage::Sim_BeginWave);
+			MTCombat::Begin_Wave(*this, index);
+		}
 		ObjectClass * const obj = (*this)[index];
+		if (MTWorldOpt::Try_Fast_Skip_Prepared(obj, index, world_opt_cfg)) continue;
 		MTCombat::Before_Logic_Object(obj);
-		{
+		if (world_opt_cfg.TurnRngActive) {
 			MTWorldOpt::ScopedTurnRNG const turn_rng_scope(
-				turn_rng_active ? &Scen->RandomNumber : nullptr,
-				frame_seed,
-				Frame,
-				turn_rng_active ? MTWorldOpt::Make_Peer_Safe_Key(obj, index) : 0ULL);
-			if (deep_idle_sleep || (!obj->Is_Techno() && Terrains.Count() > 0)) {
-				MTWorldOpt::Run_Object_AI(obj);
-			} else {
-				obj->AI();
-			}
+				&Scen->RandomNumber, frame_seed, Frame, MTWorldOpt::Make_Peer_Safe_Key(obj, index));
+			MTWorldOpt::Run_Object_AI_In_Tick(obj, world_opt_cfg);
+		} else if (world_opt_cfg.IdleSleepEnabled && world_opt_cfg.HasTerrains) {
+			MTWorldOpt::Run_Object_AI_In_Tick(obj, world_opt_cfg);
+		} else {
+			obj->AI();
 		}
 		MTCombat::After_Logic_Object(obj);
 #else
@@ -264,6 +271,10 @@ void LogicClass::AI(void)
 #endif
 	}
 #ifdef RA2_MODERN_BUILD
+	}
+	{
+	MTStageProf::ScopedStage post_profile(MTProfStage::Sim_PostUnitLoop);
+	MTWorldOpt::End_Tick_Sleep();
 	MTCombat::End_Wave();
 	MTPathfinder::End_Tick();
 #endif
@@ -291,6 +302,9 @@ void LogicClass::AI(void)
 			hptr->AI();
 		}
 	}
+#ifdef RA2_MODERN_BUILD
+	}
+#endif
 
 	if (Map.Object_To_Follow() != NULL) {
 		TacticalMap->Set_Tactical_Position(Coord(Map.Object_To_Follow()->Position));
@@ -311,7 +325,10 @@ void LogicClass::Environment_AI(void)
 	}
 
 #ifdef RA2_MODERN_BUILD
-	MTPathfinder::Precompute_Tick_Paths(*this);
+	{
+		MTStageProf::ScopedStage profile(MTProfStage::Sim_PrecomputeTotal);
+		MTPathfinder::Precompute_Tick_Paths(*this);
+	}
 #endif
 	for (int index = 0; index < Count(); index++) {
 		FootClass *foot = (FootClass *)(*this)[index];

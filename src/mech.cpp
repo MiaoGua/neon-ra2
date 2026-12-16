@@ -23,6 +23,7 @@
 #include "layer.hh"
 #ifdef RA2_MODERN_BUILD
 #include "mt_pathfind.h"
+#include <algorithm>
 #endif
 
 // SYNTHETIC: GAMEMD 0x005AFCE0 SYMBOL
@@ -414,7 +415,13 @@ void MechLocomotionClass::Movement_AI(bool continue_moving)
 		}
 	} else {
 
+#ifdef RA2_MODERN_BUILD
+		int const dist = Distance(Point2D(LinkedTo->Center_Coord()), Point2D(HeadToCoord));
+		int const arrive = LinkedTo->IsUnderEMP() ? 15 : (std::min)((std::max)(15, LinkedTo->Current_Speed()), 127);
+		if (dist <= arrive) {
+#else
 		if (Distance(Point2D(LinkedTo->Center_Coord()), Point2D(HeadToCoord)) < 16) {
+#endif
 
 			LinkedTo->Mark(MARK_UP);
 
@@ -494,7 +501,12 @@ void MechLocomotionClass::Movement_AI(bool continue_moving)
 
 			Cell old_cell = LinkedTo->Get_Cell();
 
+#ifdef RA2_MODERN_BUILD
+			int const step = (speed > dist && dist > 0) ? dist : speed;
+			Coord new_coord = Move_Coord(LinkedTo->Get_Coord(), desired_facing, step);
+#else
 			Coord new_coord = Move_Coord(LinkedTo->Get_Coord(), desired_facing, speed);
+#endif
 			Cell new_cell = new_coord;
 
 			bool moved = (old_cell != new_cell);

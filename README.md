@@ -28,9 +28,14 @@
 - **4,096 槽体素姿态缓存与并行地表/迷雾准备**（`src/mt_render.cpp`）：缓存 VXL 体素渲染姿态切片并并行化地面图层、表面位块拷贝与视野揭开计算。
 - **每对象独立确定性随机数与深度空闲休眠**（`src/mt_world_opt.cpp`）：基于 `SplitMix64` 的每对象回合 RNG、深度 Idle Sleep 与共享弹体动画索引，大幅降低静止或待机单位的每帧轮询开销。
 
-### 5. Ares 3.0 / Phobos / 心灵终结（Mental Omega）兼容插件（`RA2ModernMT.dll`）
-- 针对依赖原版 32 位 `gamemd.exe` 二进制地址钩子的 Mod（如 **Ares 3.0**、**Phobos**、**Mental Omega 3.3.6**），x86 构建会额外生成独立的 Syringe 伴随加速插件 **`RA2ModernMT.dll`**（`plugins/syringe/ra2_modern_mt_dll.cpp`）。
-- 同时支持 Syringe 0.8+（PE `.syhks00` / `.syexe00` 段）与 Syringe 0.7.x（附带 `RA2ModernMT.dll.inj` 描述表），运行时自动校验内存机器码片段哈希（`InspectRetail`），与 Ares 3.0 的 1,400+ 个钩子零冲突共存，自动注入多核空间索敌、4096 槽体素缓存、并行 `DSurface`/`XSurface` 位块传输与填充、并行图层排序与视野揭开加速。
+### 5. Ares 3.0 / Phobos / 心灵终结（Mental Omega 3.3.6）即装即用插件（`RA2ModernMT.dll`）
+- 针对依赖原版 32 位 `gamemd.exe` 二进制地址钩子的 Mod（如 **Ares 3.0**、**Phobos**、**Mental Omega 3.3.6**），x86 构建生成零外部运行库依赖（静态 `/MT`）的独立 Syringe 插件 **`RA2ModernMT.dll`**（`plugins/syringe/ra2_modern_mt_dll.cpp`），共 **34 个钩子**，与 Ares 3.0（1,448 个钩子）及 MOTrainer **零冲突**。
+- **解压即用**：直接将 `RA2ModernMT.dll`、`RA2ModernMT.dll.inj` 与可选的 `RA2ModernMT.ini` 解压到**原版心灵终结根目录**即可通过 `MentalOmegaClient.exe` 自动加载，无需修改 `RA2MO.ini` 或 `ddraw.ini`（内置 `EnableAutoMultiCore=true` 自动解除 `cnc-ddraw` 单核锁，所有优化与修复默认开启）。
+- **已内置性能优化与原版顽疾修复**（均可在 `RA2ModernMT.ini` 中独立开关，原生 `neon-ra2` 引擎亦同步修复）：
+  - 多核空间索敌（含区域/隐身/可攻击预筛）、2,048 槽单位与弹体体素姿态缓存、并行 `DSurface`/`XSurface` 位块传输与填充、并行图层排序与视野揭开、离地判断加速（`MTInfantryDrawFast`）、高密度子母弹/冲击波渲染与对象解绑加速。
+  - **突破大部队操作与框选上限**：解除 `OutList`（128）每帧指令丢弃上限与 `Tactical::SelectableObjects`（500 → 32,768）同屏框选上限（`EnableUnlimitedControl` / `EnableUnlimitedSelect`）。
+  - **修复 `Arcing=yes` 低打高落点偏移**：移除原版 `height > 0` 硬编码 45° 与离散欧拉下坠误差，低打高自动补足初速并从高台上方落弹（`EnableArcingFix`）。
+  - **修复高速步兵 / 机甲原地抽搐鬼畜**：动态扩展到达阈值并夹紧单帧步长，彻底消除高速步兵/机甲跨越子格点来回振荡（`EnableFastWalkFix`）。
 
 ---
 
@@ -117,25 +122,14 @@ ExtensionFuelBudget=100000
 
 ---
 
-## 在 Mental Omega（心灵终结 3.3.x）/ Ares / Phobos 中挂载 `RA2ModernMT.dll`
+## 在原版心灵终结（Mental Omega 3.3.6）中解压即用
 
-1. 将 `build/modern-x86-release/RA2ModernMT.dll` 复制到 Mod 根目录（与 `Syringe.exe`、`Ares.dll`、`gamemd.exe` 同级）。
-2. 若使用 **Syringe 0.7.x**（例如心灵终结自带的 `Syringe 0.7.3.0 mo`），在同目录新建 `RA2ModernMT.dll.inj`：
-   ```ini
-   6F9C7A = MTGroundScan, 6
-   6A73B1 = MTSidebarPresent, 6
-   4BB52E = MTDSurfaceBlit, 8
-   7BBDB4 = MTXSurfaceBlit, 7
-   7BB161 = MTXSurfaceFillRect, 7
-   707480 = MTVoxelCacheBlit, 6
-   5F99E0 = MTVoxelCacheReset, 5
-   551A41 = MTLayerSort, 7
-   567602 = MTRevealArea1, 5
-   567E9A = MTRevealArea3, 6
-   ```
-   （Syringe 0.8+ / Phobos 可直接识别 DLL 内的 `.syhks00` 段，无需 `.inj` 文件。）
-3. **重要**：打开 Mod 目录下的 `ddraw.ini`（以及 `Resources/cnc-ddraw.ini`），将 `singlecpu=true` 改为 **`singlecpu=false`**，并将 `maxfps=60` 调高（如 `maxfps=144`），否则 `cnc-ddraw` 会将整个游戏进程锁死在单个 CPU 核心上。
-4. 通过 `MentalOmegaClient.exe` 或 `Syringe.exe "gamemd.exe" -SPAWN -CD -SPEEDCONTROL -LOG` 启动，可在 `syringe.log` 中确认 `Recognized DLL: "RA2ModernMT.dll"` 握手成功。
+1. 从 Releases 下载 **`RA2ModernMT-MentalOmega.zip`**，或在本地运行 `.\package-mo-release.ps1` 自动构建并打包。
+2. 将压缩包内的文件（`RA2ModernMT.dll`、`RA2ModernMT.dll.inj`、`RA2ModernMT.ini`）**直接解压到原版心灵终结根目录**（与 `Syringe.exe`、`Ares.dll`、`gamemd.exe` 同级）。
+3. 直接双击 `MentalOmegaClient.exe` 启动游戏即可生效：
+   - 无需覆盖或修改原有的 `RA2MO.ini`、`ddraw.ini`、`Ares.dll` 或任何 `.mix` 文件（不触发客户端文件校验，删除上述 3 个文件即可无痕卸载）。
+   - 插件会在启动后自动解除 `cnc-ddraw` 的单核亲和性锁定（`EnableAutoMultiCore=true`）；如需解锁高于 60 FPS 的帧率上限，可按需在 `ddraw.ini` 中调高 `maxfps`。
+   - 所有子系统开关均可在 `RA2ModernMT.ini` 中单独关闭，启动后可在 `syringe.log` 中确认 `Recognized DLL: "RA2ModernMT.dll"` 握手成功。
 
 ---
 

@@ -9,6 +9,7 @@
 #include "mt_combat.h"
 #include "mt_flowfield.h"
 #include "mt_runtime.h"
+#include "mt_stage_prof.h"
 #include "ra2_ext_host.h"
 
 #include "_map.h"
@@ -59,6 +60,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <span>
 #include <string_view>
 
 extern int Session_WindowInputReplayMode;
@@ -324,13 +326,19 @@ bool Indexed_Chain_Cell(CellClass const * cell)
 template<class Native>
 bool Learn_Native_Vtable(AbstractClass const & object, void const * table, std::atomic<void const *> & native)
 {
+	static thread_local std::array<void const *, 8> rejected{};
+	static thread_local std::size_t rejected_next = 0;
+	for (auto cached : rejected) {
+		if (table == cached) return false;
+	}
+
 	// Only the executable's read-only vtables can establish a native implementation.
-	static thread_local void const * rejected = nullptr;
-	if (table == rejected) return false;
+	static void const * const self_module = GetModuleHandleW(nullptr);
 	MEMORY_BASIC_INFORMATION region{};
-	if (!VirtualQuery(table, &region, sizeof(region)) || region.AllocationBase != GetModuleHandleW(nullptr)
+	if (!VirtualQuery(table, &region, sizeof(region)) || region.AllocationBase != self_module
 		|| (region.Protect != PAGE_READONLY && region.Protect != PAGE_EXECUTE_READ) || typeid(object) != typeid(Native)) {
-		rejected = table;
+		rejected[rejected_next] = table;
+		rejected_next = (rejected_next + 1) % rejected.size();
 		return false;
 	}
 	void const * known = nullptr;
@@ -1141,6 +1149,14 @@ void AStarMTContext::Record_Cell(CellClass const * cell)
 	if (cell == nullptr) {
 		return;
 	}
+	if (Recorded == nullptr && cell->Tube == -1 && cell->BridgeOccupierPtr == nullptr) {
+		auto const * const occupier = cell->OccupierPtr;
+		if (occupier == nullptr) return;
+		if (StrictNativeOccupiers && occupier->Next == nullptr && MTCombat::Is_Native_Unit(*occupier)
+			&& MTCombat::Has_Drive_Locomotor(static_cast<UnitClass const *>(occupier)->Locomotion)) {
+			return;
+		}
+	}
 	bool bibbed_unrecorded = false;
 	auto check_parallel_occupiers = [&]() {
 		if (!MTRuntime::In_Parallel_Region()) return;
@@ -1527,7 +1543,7 @@ SmoothMoverOrderSnapshot Capture_Smooth_Mover_Orders(FootClass const * foot, Uni
 	return snap;
 }
 
-struct SmoothPathEntry {
+struct SmoothScanCandidate {
 	FootClass * Foot{nullptr};
 	int FootID{0};
 	int HouseID{0};
@@ -1535,13 +1551,11 @@ struct SmoothPathEntry {
 	Cell Source{0, 0};
 	Cell RawDest{0, 0};
 	Cell Dest{0, 0};
-	CellClass const * RedirectTarget{nullptr};
 	UnitClass * HuntTarget{nullptr};
 	Coord HuntOrigin{0, 0, 0};
 	Coord HuntTargetCenter{0, 0, 0};
 	int HuntWeaponRange{0};
 	int PathOffset{0};
-	int NodesSpent{0};
 	AStarClass::ObstacleAvoidanceType Avoidance{AStarClass::AVOIDANCE_NONE};
 	FacingType StepProbeStep{FACING_NONE};
 	FacingType StepProbeNextStep{FACING_NONE};
@@ -1552,6 +1566,13 @@ struct SmoothPathEntry {
 	bool IsJamRepath{false};
 	bool IsNewNavCom{false};
 	bool HasHuntApproach{false};
+	bool ForceSerialSearch{false};
+	SmoothMoverOrderSnapshot OrderSnap{};
+};
+
+struct SmoothPathEntry : SmoothScanCandidate {
+	CellClass const * RedirectTarget{nullptr};
+	int NodesSpent{0};
 	bool ApproachFailed{false};
 	bool DestResolved{false};
 	bool Computed{false};
@@ -1559,12 +1580,10 @@ struct SmoothPathEntry {
 	bool JamCapped{false};
 	bool NeedsSerialReplay{false};
 	bool Consumed{false};
-	bool ForceSerialSearch{false};
 	bool LiveFallback{false};
 	bool Stale{false};
 	bool SameCell{false};
 	bool HasNegativeDeps{false};
-	SmoothMoverOrderSnapshot OrderSnap{};
 	PathZoneEndpoints NegativeZoneEndpoints{};
 	std::vector<BlockerPath> NegativeCollisionPaths;
 	std::array<std::uint64_t, SUBZONE_COUNT> NegativeGraphVersions{};
@@ -1573,6 +1592,39 @@ struct SmoothPathEntry {
 	std::vector<FacingType> Moves;
 	std::vector<unsigned int> Heights;
 };
+
+void Init_Smooth_Entry_From_Candidate(SmoothPathEntry & dst, SmoothScanCandidate const & src)
+{
+	static_cast<SmoothScanCandidate &>(dst) = src;
+	dst.RedirectTarget = nullptr;
+	dst.NodesSpent = 0;
+	dst.ApproachFailed = false;
+	dst.DestResolved = false;
+	dst.Computed = false;
+	dst.Found = false;
+	dst.JamCapped = false;
+	dst.NeedsSerialReplay = false;
+	dst.Consumed = false;
+	dst.LiveFallback = false;
+	dst.Stale = false;
+	dst.SameCell = false;
+	dst.HasNegativeDeps = false;
+	dst.NegativeZoneEndpoints = {};
+	dst.NegativeGraphVersions = {};
+	dst.NegativeCollisionPaths.clear();
+	auto & deps = dst.NegativeDeps;
+	deps.Cells.clear();
+	deps.PrunedCells.clear();
+	deps.Objects.clear();
+	deps.OccupierIndices.clear();
+	deps.Zones.clear();
+	deps.MissingCells.clear();
+	deps.Threats.clear();
+	deps.WallOnlyOverlayData = false;
+	dst.OutPath = {};
+	dst.Moves.clear();
+	dst.Heights.clear();
+}
 
 struct RetainedSmoothRequest {
 	FootClass * Foot{nullptr};
@@ -1643,6 +1695,7 @@ struct MTPathfinderState {
 		ObjectClass const * Object;
 		int Next;
 	};
+	std::atomic<std::uint64_t> GraphVersionStamp{1};
 	std::uint64_t MapResetEpoch{1};
 	std::array<std::uint64_t, SUBZONE_COUNT> GraphVersions{};
 	unsigned int NonlocalGraphLevels{0};
@@ -1670,7 +1723,14 @@ struct MTPathfinderState {
 
 	std::atomic<std::uint64_t> SmoothConfigPacked{SmoothConfigSnapshot{}.Pack()};
 
-	std::vector<SmoothPathEntry> SmoothBatch;
+	std::vector<SmoothPathEntry> SmoothBatchPool;
+	std::span<SmoothPathEntry> SmoothBatch;
+	std::vector<std::vector<SmoothScanCandidate>> SmoothScanChunks;
+	std::vector<SmoothScanCandidate> SmoothCandidates;
+	std::vector<std::vector<int>> SmoothBuckets;
+	std::vector<int> SmoothActiveHouses;
+	std::vector<std::size_t> SmoothBucketPositions;
+	std::vector<int> SmoothLastTier1IDs;
 	std::vector<SmoothLookupSlot> SmoothLookup;
 	std::uint32_t SmoothLookupGen{1};
 	std::vector<int> HouseRotationCursor;
@@ -2438,7 +2498,7 @@ CellClass * Smooth_Hunt_Approach_Cell(SmoothPathEntry const & entry, WorkerAStar
 	return nullptr;
 }
 
-bool Will_Call_Find_Path_Smooth(FootClass * foot, int logic_index, SmoothPathEntry & out_entry)
+bool Will_Call_Find_Path_Smooth(FootClass * foot, int logic_index, SmoothScanCandidate & out_entry)
 {
 	if (!Is_Smooth_Queue_Supported_Mover(foot)) {
 		return false;
@@ -2606,7 +2666,7 @@ bool Will_Call_Find_Path_Smooth(FootClass * foot, int logic_index, SmoothPathEnt
 		return false;
 	}
 
-	out_entry = SmoothPathEntry{};
+	out_entry = SmoothScanCandidate{};
 	out_entry.Foot = foot;
 	out_entry.FootID = foot->ID;
 	out_entry.HouseID = std::max(0, static_cast<int>(foot->House->HeapID));
@@ -3443,7 +3503,7 @@ void Precompute_Smooth_Tick_Paths(MTPathfinderState & st, LogicClass & logic)
 	st.SmoothTickActive = true;
 	g_TickCaller = true;
 	g_LastBasicPathDeferred = false;
-	st.SmoothBatch.clear();
+	st.SmoothBatch = {};
 	st.CandidateKeys.clear();
 	Prune_Foot_Memo(st);
 
@@ -3451,17 +3511,66 @@ void Precompute_Smooth_Tick_Paths(MTPathfinderState & st, LogicClass & logic)
 	if (logic_count <= 0) {
 		return;
 	}
-	Index_Logic(st, logic);
-
-	std::vector<SmoothPathEntry> candidates;
-	candidates.reserve(static_cast<std::size_t>(std::min(logic_count, 512)));
-	for (int i = 0; i < logic_count; ++i) {
-		ObjectClass * const obj = logic[i];
-		if (obj == nullptr || (!Is_Native<UnitClass>(*obj) && !Is_Native<InfantryClass>(*obj))) continue;
-		SmoothPathEntry cand;
-		if (Will_Call_Find_Path_Smooth(static_cast<FootClass *>(obj), i, cand)) {
-			candidates.push_back(std::move(cand));
+	bool const run_parallel = MTRuntime::Worker_Count() > 1 && MTRuntime::Pathfinding_Enabled();
+	SearchFloatState const caller_fp = SearchFloatState::Capture();
+	{
+	MTStageProf::ScopedStage scan_stage(MTProfStage::Sim_PrecomputeScan);
+	bool logic_indexed = false;
+	auto ensure_logic_indexed = [&]() {
+		if (!logic_indexed) {
+			Index_Logic(st, logic);
+			logic_indexed = true;
 		}
+	};
+
+	auto & candidates = st.SmoothCandidates;
+	candidates.clear();
+	auto scan = [&](int begin, int end, std::vector<SmoothScanCandidate> & output, bool worker) {
+		SmoothScanCandidate cand;
+		for (int i = begin; i < end; ++i) {
+			ObjectClass * const obj = logic[i];
+			if (obj == nullptr || (!Is_Native<UnitClass>(*obj) && !Is_Native<InfantryClass>(*obj))) continue;
+			auto * const foot = static_cast<FootClass *>(obj);
+			if (worker && (foot->ParasiteImUsing || foot->SpawnManager
+				|| !Is_Strict_Native_Target(foot->NavCom) || !Is_Strict_Native_Target(foot->TarCom))) {
+				return false;
+			}
+			if (Will_Call_Find_Path_Smooth(foot, i, cand)) {
+				output.push_back(std::move(cand));
+			}
+		}
+		return true;
+	};
+	if (run_parallel && logic_count >= 256) {
+		constexpr int max_chunks = 32;
+		int const num_chunks = std::min(max_chunks, 1 + (logic_count - 1) / 128);
+		auto boundary = [&](int c) { return static_cast<int>(std::int64_t(c) * logic_count / num_chunks); };
+		auto & chunks = st.SmoothScanChunks;
+		if (static_cast<int>(chunks.size()) < num_chunks) chunks.resize(num_chunks);
+		std::array<bool, max_chunks> replay{};
+		Smooth_Dispatch(num_chunks, 1, true, [&](int c0, int c1, int) {
+			SearchFloatScope rounding(caller_fp);
+			for (int c = c0; c < c1; ++c) {
+				auto & chunk = chunks[c];
+				chunk.clear();
+				PredictionScope prediction;
+				try {
+					replay[c] = !scan(boundary(c), boundary(c + 1), chunk, true) || prediction.InvalidRead;
+				} catch (SerialPathRequired const &) {
+					replay[c] = true;
+				}
+			}
+		});
+		// Replay uncertain ranges and merge all matches in Logic order.
+		for (int c = 0; c < num_chunks; ++c) {
+			if (replay[c]) {
+				scan(boundary(c), boundary(c + 1), candidates, false);
+			} else {
+				for (auto & cand : chunks[c]) candidates.push_back(std::move(cand));
+			}
+		}
+	} else {
+		scan(0, logic_count, candidates, false);
 	}
 
 	std::size_t const max_candidate_keys = candidates.size() + prev_retained.size();
@@ -3476,6 +3585,7 @@ void Precompute_Smooth_Tick_Paths(MTPathfinderState & st, LogicClass & logic)
 	if (!prev_retained.empty()) {
 		for (RetainedSmoothRequest const & ret : prev_retained) {
 			if (ret.Foot == nullptr || Is_Smooth_Candidate(st, ret.Foot, ret.FootID)) continue;
+			ensure_logic_indexed();
 			int const found_logic_idx = Logic_Index(st, ret.Foot);
 			if (found_logic_idx < 0 || found_logic_idx >= logic_count || logic[found_logic_idx] != ret.Foot) {
 				continue;
@@ -3532,7 +3642,7 @@ void Precompute_Smooth_Tick_Paths(MTPathfinderState & st, LogicClass & logic)
 					? AStarClass::AVOIDANCE_HARD
 					: AStarClass::AVOIDANCE_SOFT;
 			}
-			SmoothPathEntry cand{};
+			SmoothScanCandidate cand{};
 			cand.Foot = live_foot;
 			cand.FootID = ret.FootID;
 			cand.HouseID = std::max(0, static_cast<int>(live_foot->House->HeapID));
@@ -3566,31 +3676,27 @@ void Precompute_Smooth_Tick_Paths(MTPathfinderState & st, LogicClass & logic)
 		st.HouseRotationCursor.resize(static_cast<std::size_t>(max_house_id + 1), 0);
 	}
 
-	std::vector<int> house_to_bucket(static_cast<std::size_t>(max_house_id + 1), -1);
-	std::vector<int> active_houses;
-	for (auto const & c : candidates) {
-		if (house_to_bucket[static_cast<std::size_t>(c.HouseID)] < 0) {
-			house_to_bucket[static_cast<std::size_t>(c.HouseID)] = 0;
-			active_houses.push_back(c.HouseID);
-		}
+	auto & buckets = st.SmoothBuckets;
+	auto & active_houses = st.SmoothActiveHouses;
+	if (buckets.size() <= static_cast<std::size_t>(max_house_id)) buckets.resize(max_house_id + 1);
+	active_houses.clear();
+	for (int h = 0; h <= max_house_id; ++h) buckets[h].clear();
+	for (std::size_t i = 0; i < candidates.size(); ++i) {
+		buckets[candidates[i].HouseID].push_back(static_cast<int>(i));
 	}
-	std::sort(active_houses.begin(), active_houses.end());
+	for (int h = 0; h <= max_house_id; ++h) {
+		if (!buckets[h].empty()) active_houses.push_back(h);
+	}
 	int const num_active_houses = static_cast<int>(active_houses.size());
-	std::vector<std::vector<SmoothPathEntry>> buckets(static_cast<std::size_t>(num_active_houses));
-	for (int b = 0; b < num_active_houses; ++b) {
-		house_to_bucket[static_cast<std::size_t>(active_houses[static_cast<std::size_t>(b)])] = b;
-	}
-	for (auto & c : candidates) {
-		int const b = house_to_bucket[static_cast<std::size_t>(c.HouseID)];
-		buckets[static_cast<std::size_t>(b)].push_back(std::move(c));
-	}
 
 	int total_unique = 0;
 	for (int b = 0; b < num_active_houses; ++b) {
 		int const h = active_houses[static_cast<std::size_t>(b)];
 		int const cursor = st.HouseRotationCursor[static_cast<std::size_t>(h)];
-		auto & vec = buckets[static_cast<std::size_t>(b)];
-		std::sort(vec.begin(), vec.end(), [cursor](SmoothPathEntry const & a, SmoothPathEntry const & b_entry) {
+		auto & vec = buckets[h];
+		auto const cmp = [cursor, &candidates](int lhs, int rhs) {
+			auto const & a = candidates[lhs];
+			auto const & b_entry = candidates[rhs];
 			int const tier_a = a.IsNewNavCom ? 0 : 1;
 			int const tier_b = b_entry.IsNewNavCom ? 0 : 1;
 			if (tier_a != tier_b) return tier_a < tier_b;
@@ -3599,17 +3705,29 @@ void Precompute_Smooth_Tick_Paths(MTPathfinderState & st, LogicClass & logic)
 			if (wrap_a != wrap_b) return wrap_a < wrap_b;
 			if (a.FootID != b_entry.FootID) return a.FootID < b_entry.FootID;
 			return a.LogicIndex < b_entry.LogicIndex;
-		});
-		// Deduplicate any duplicate Logic pointer entries while preserving first-seen rank.
-		std::size_t out_idx = 0;
-		for (std::size_t k = 0; k < vec.size(); ++k) {
-			if (out_idx > 0 && vec[k].Foot == vec[out_idx - 1].Foot && vec[k].FootID == vec[out_idx - 1].FootID) {
+		};
+		auto const eq = [&candidates](int lhs, int rhs) {
+			auto const & a = candidates[lhs];
+			auto const & b_entry = candidates[rhs];
+			return a.Foot == b_entry.Foot && a.FootID == b_entry.FootID;
+		};
+
+		// No house can contribute more than the tick quota of unique candidates.
+		if (cfg.Quota > 0 && vec.size() > static_cast<std::size_t>(cfg.Quota) * 2) {
+			std::size_t const k = std::min(vec.size(), static_cast<std::size_t>(cfg.Quota) + 32);
+			std::partial_sort(vec.begin(), vec.begin() + k, vec.end(), cmp);
+			auto const unique_end = std::unique(vec.begin(), vec.begin() + k, eq);
+			std::size_t const unique_count = static_cast<std::size_t>(unique_end - vec.begin());
+			if (unique_count >= static_cast<std::size_t>(cfg.Quota)) {
+				vec.resize(unique_count);
+				total_unique += static_cast<int>(vec.size());
 				continue;
 			}
-			if (out_idx != k) vec[out_idx] = std::move(vec[k]);
-			++out_idx;
+			// Keep the unique prefix and all remaining candidates for the full sort.
+			vec.erase(unique_end, vec.begin() + k);
 		}
-		vec.resize(out_idx);
+		std::sort(vec.begin(), vec.end(), cmp);
+		vec.erase(std::unique(vec.begin(), vec.end(), eq), vec.end());
 		total_unique += static_cast<int>(vec.size());
 	}
 	if (total_unique <= 0) {
@@ -3618,26 +3736,30 @@ void Precompute_Smooth_Tick_Paths(MTPathfinderState & st, LogicClass & logic)
 
 	int const configured_quota = cfg.Quota;
 	int const effective_quota = (configured_quota == 0) ? total_unique : std::min(configured_quota, total_unique);
-	st.SmoothBatch.reserve(static_cast<std::size_t>(effective_quota));
+	auto & pool = st.SmoothBatchPool;
+	if (pool.size() < static_cast<std::size_t>(effective_quota)) pool.resize(effective_quota);
 
 	int const start_b = (st.HouseStartCursor >= 0 ? st.HouseStartCursor : 0) % num_active_houses;
-	std::vector<std::size_t> bucket_pos(static_cast<std::size_t>(num_active_houses), 0);
-	std::vector<int> last_tier1_id(static_cast<std::size_t>(num_active_houses), -1);
+	auto & bucket_pos = st.SmoothBucketPositions;
+	auto & last_tier1_id = st.SmoothLastTier1IDs;
+	bucket_pos.assign(active_houses.size(), 0);
+	last_tier1_id.assign(active_houses.size(), -1);
 
-	while (static_cast<int>(st.SmoothBatch.size()) < effective_quota) {
+	int admitted = 0;
+	while (admitted < effective_quota) {
 		bool progressed = false;
 		for (int offset = 0; offset < num_active_houses; ++offset) {
 			int const b = (start_b + offset) % num_active_houses;
-			auto & vec = buckets[static_cast<std::size_t>(b)];
+			auto const & vec = buckets[active_houses[b]];
 			std::size_t & pos = bucket_pos[static_cast<std::size_t>(b)];
 			if (pos >= vec.size()) continue;
 			progressed = true;
-			SmoothPathEntry & chosen = vec[pos++];
+			auto const & chosen = candidates[vec[pos++]];
 			if (!chosen.IsNewNavCom) {
 				last_tier1_id[static_cast<std::size_t>(b)] = chosen.FootID;
 			}
-			st.SmoothBatch.push_back(std::move(chosen));
-			if (static_cast<int>(st.SmoothBatch.size()) >= effective_quota) {
+			Init_Smooth_Entry_From_Candidate(pool[admitted++], chosen);
+			if (admitted >= effective_quota) {
 				break;
 			}
 		}
@@ -3652,29 +3774,31 @@ void Precompute_Smooth_Tick_Paths(MTPathfinderState & st, LogicClass & logic)
 	}
 	st.HouseStartCursor = (start_b + 1) % num_active_houses;
 
+	st.SmoothBatch = std::span<SmoothPathEntry>(pool.data(), static_cast<std::size_t>(admitted));
 	Rebuild_Smooth_Lookup(st);
+	}
+
 	int const batch_count = static_cast<int>(st.SmoothBatch.size());
 	st.StatSmoothBatch.fetch_add(static_cast<std::uint64_t>(batch_count), std::memory_order_relaxed);
 
-	bool const run_parallel = MTRuntime::Worker_Count() > 1 && MTRuntime::Pathfinding_Enabled();
-	SearchFloatState const caller_fp = SearchFloatState::Capture();
 	std::uint64_t replayed = 0;
 
-	// Resolve hunt approaches and occupied-goal redirects with identical semantics for every worker count.
-	Smooth_Dispatch(batch_count, 2, run_parallel, [&](int begin, int end, int worker_index) {
-		SearchFloatScope rounding(caller_fp);
-		WorkerAStarWorkspace & ws = Workspace_For_Dispatch(st.MapResetEpoch);
-		SmoothWorkerContextScope worker_scope(ws.Context, worker_index);
-		for (int k = begin; k < end; ++k) {
-			SmoothPathEntry & e = st.SmoothBatch[static_cast<std::size_t>(k)];
-			if (e.Foot != nullptr && !e.Consumed && !e.DeferredStepProbe && !e.DestResolved && !e.ApproachFailed) {
-				Resolve_Smooth_Entry_Destination(e, ws, false);
-			}
-		}
-	});
-
-	// Evaluate deferred step probes and inconclusive destinations on the simulation thread in admission order.
 	{
+		MTStageProf::ScopedStage resolve_stage(MTProfStage::Sim_PrecomputeResolve);
+		// Resolve hunt approaches and occupied-goal redirects with identical semantics for every worker count.
+		Smooth_Dispatch(batch_count, 2, run_parallel, [&](int begin, int end, int worker_index) {
+			SearchFloatScope rounding(caller_fp);
+			WorkerAStarWorkspace & ws = Workspace_For_Dispatch(st.MapResetEpoch);
+			SmoothWorkerContextScope worker_scope(ws.Context, worker_index);
+			for (int k = begin; k < end; ++k) {
+				SmoothPathEntry & e = st.SmoothBatch[static_cast<std::size_t>(k)];
+				if (e.Foot != nullptr && !e.Consumed && !e.DeferredStepProbe && !e.DestResolved && !e.ApproachFailed) {
+					Resolve_Smooth_Entry_Destination(e, ws, false);
+				}
+			}
+		});
+
+		// Evaluate deferred step probes and inconclusive destinations on the simulation thread in admission order.
 		WorkerAStarWorkspace & ws = Workspace_For_Dispatch(st.MapResetEpoch);
 		bool ran_any_serial_cb = false;
 		bool logic_index_fresh = false;
@@ -3724,6 +3848,7 @@ void Precompute_Smooth_Tick_Paths(MTPathfinderState & st, LogicClass & logic)
 
 	// Resolve clustered ground movements via reverse Dijkstra flow fields before per-unit A*.
 	if (cfg.FlowField) {
+		MTStageProf::ScopedStage flow_stage(MTProfStage::Sim_PrecomputeFlow);
 		st.SmoothFlowReqs.clear();
 		st.SmoothFlowIndices.clear();
 		st.SmoothFlowReqs.reserve(static_cast<std::size_t>(batch_count));
@@ -3747,6 +3872,7 @@ void Precompute_Smooth_Tick_Paths(MTPathfinderState & st, LogicClass & logic)
 			for (std::size_t r = 0; r < st.SmoothFlowReqs.size(); ++r) {
 				MTFlowRequest const & solved = st.SmoothFlowReqs[r];
 				if (!solved.Solved || solved.OutPath.Length <= 0) continue;
+				MTStageProf::Add_Counter(MTProfCounter::FlowSolved);
 				SmoothPathEntry & dst = st.SmoothBatch[static_cast<std::size_t>(st.SmoothFlowIndices[r])];
 				dst.Found = true;
 				dst.Computed = true;
@@ -3758,34 +3884,36 @@ void Precompute_Smooth_Tick_Paths(MTPathfinderState & st, LogicClass & logic)
 		}
 	}
 
-	// Dispatch one A* batch for all remaining uncomputed entries on the frozen snapshot.
-	std::vector<int> astar_indices;
-	astar_indices.reserve(static_cast<std::size_t>(batch_count));
-	for (int k = 0; k < batch_count; ++k) {
-		SmoothPathEntry const & e = st.SmoothBatch[static_cast<std::size_t>(k)];
-		if (e.Foot != nullptr && !e.Consumed && !e.Computed && !e.NeedsSerialReplay
-			&& !e.ApproachFailed && !e.LiveFallback && e.DestResolved) {
-			astar_indices.push_back(k);
-		}
-	}
-	std::array<std::uint64_t, SUBZONE_COUNT> const snap_graph_versions = st.GraphVersions;
-	if (!astar_indices.empty()) {
-		MTMovingChainCache chains;
-		Smooth_Dispatch(static_cast<int>(astar_indices.size()), 1, run_parallel, [&](int begin, int end, int worker_index) {
-			SearchFloatScope rounding(caller_fp);
-			BatchChainScope chain_scope(chains);
-			WorkerAStarWorkspace & ws = Workspace_For_Dispatch(st.MapResetEpoch);
-			SmoothWorkerContextScope worker_scope(ws.Context, worker_index);
-			for (int idx = begin; idx < end; ++idx) {
-				Run_Smooth_Entry_AStar(
-					st.SmoothBatch[static_cast<std::size_t>(astar_indices[static_cast<std::size_t>(idx)])],
-					ws, cfg.JamMaxNodes, false, snap_graph_versions);
-			}
-		});
-	}
-
-	// Replay external-occupant and off-map searches on the simulation thread in admission order.
 	{
+		MTStageProf::ScopedStage astar_stage(MTProfStage::Sim_PrecomputeAStar);
+		// Dispatch one A* batch for all remaining uncomputed entries on the frozen snapshot.
+		std::vector<int> astar_indices;
+		astar_indices.reserve(static_cast<std::size_t>(batch_count));
+		for (int k = 0; k < batch_count; ++k) {
+			SmoothPathEntry const & e = st.SmoothBatch[static_cast<std::size_t>(k)];
+			if (e.Foot != nullptr && !e.Consumed && !e.Computed && !e.NeedsSerialReplay
+				&& !e.ApproachFailed && !e.LiveFallback && e.DestResolved) {
+				astar_indices.push_back(k);
+			}
+		}
+		std::array<std::uint64_t, SUBZONE_COUNT> const snap_graph_versions = st.GraphVersions;
+		if (!astar_indices.empty()) {
+			MTStageProf::Add_Counter(MTProfCounter::AStarRuns, astar_indices.size());
+			MTMovingChainCache chains;
+			Smooth_Dispatch(static_cast<int>(astar_indices.size()), 1, run_parallel, [&](int begin, int end, int worker_index) {
+				SearchFloatScope rounding(caller_fp);
+				BatchChainScope chain_scope(chains);
+				WorkerAStarWorkspace & ws = Workspace_For_Dispatch(st.MapResetEpoch);
+				SmoothWorkerContextScope worker_scope(ws.Context, worker_index);
+				for (int idx = begin; idx < end; ++idx) {
+					Run_Smooth_Entry_AStar(
+						st.SmoothBatch[static_cast<std::size_t>(astar_indices[static_cast<std::size_t>(idx)])],
+						ws, cfg.JamMaxNodes, false, snap_graph_versions);
+				}
+			});
+		}
+
+		// Replay external-occupant and off-map searches on the simulation thread in admission order.
 		WorkerAStarWorkspace & ws = Workspace_For_Dispatch(st.MapResetEpoch);
 		bool ran_any_serial_cb = false;
 		bool logic_index_fresh = false;
@@ -4003,6 +4131,47 @@ void MTPathfinder::Try_Assign_Redirect_Destination(FootClass * foot, Cell & cell
 	cell = nearby;
 }
 
+bool MTPathfinder::Can_Fast_Defer_Waiting_Foot(FootClass const * foot, Cell const & dest, bool allow_parallel)
+{
+	if (foot == nullptr || (!allow_parallel && (!g_TickCaller || MTRuntime::In_Parallel_Region()))) {
+		return false;
+	}
+	MTPathfinderState const & st = State();
+	if (!st.SmoothTickActive || !Is_Smooth_Queue_Supported_Mover(foot)) {
+		return false;
+	}
+
+	Cell const live_source = foot->Destination_Coord().As_Cell();
+	if (!Is_Search_Cell(live_source) || !Is_Search_Cell(dest) || foot->TClass->IsTrain) {
+		return false;
+	}
+	bool const same_layer = (foot->IsOnBridge != 0) == (Map[dest].IsUnderBridge != 0);
+	if (live_source == dest && same_layer) {
+		return false;
+	}
+	if (Find_Smooth_Entry(const_cast<MTPathfinderState &>(st), foot, foot->ID) != nullptr) {
+		return false;
+	}
+	if (!foot->Is_In_Same_Zone(Coord(dest))) {
+		return false;
+	}
+	return true;
+}
+
+void MTPathfinder::Commit_Fast_Defer_Waiting_Foot(FootClass * foot, Cell const & dest, int avoidance)
+{
+	MTPathfinderState & st = State();
+	Cell const live_source = foot->Destination_Coord().As_Cell();
+	Refresh_Smooth_Mismatch_On_Quota_Defer(st, foot);
+	st.StatSmoothDeferred.fetch_add(1, std::memory_order_relaxed);
+	if (!Is_Smooth_Candidate(st, foot, foot->ID)) {
+		bool const is_jam = (avoidance != 0 || foot->Path[0] != FACING_NONE);
+		st.NextRetainedDeferred.push_back({foot, foot->ID, Frame, live_source, dest, 0,
+			static_cast<AStarClass::ObstacleAvoidanceType>(avoidance), is_jam});
+	}
+	foot->PathDelay = CDTimerClass<FrameTimerClass>(1);
+}
+
 MTPathfinder::SmoothPrepResult MTPathfinder::Prepare_Smooth_Basic_Path(
 	FootClass * foot,
 	Cell & cell,
@@ -4148,9 +4317,15 @@ MTPathfinder::SmoothPrepResult MTPathfinder::Prepare_Smooth_Basic_Path(
 	return SmoothPrepResult::Ready;
 }
 
+std::uint64_t MTPathfinder::Graph_Version_Stamp(void) noexcept
+{
+	return State().GraphVersionStamp.load(std::memory_order_acquire);
+}
+
 void MTPathfinder::Notify_Map_Reset(void)
 {
 	MTPathfinderState & st = State();
+	st.GraphVersionStamp.fetch_add(1, std::memory_order_release);
 	++st.MapResetEpoch;
 	// Live terrain edits invalidate cached results but keep quota deferral and rotation cursors.
 	for (SmoothPathEntry & e : st.SmoothBatch) {
@@ -4172,6 +4347,7 @@ bool MTPathfinder::Use_Private_Invalid_Cell(void)
 void MTPathfinder::Notify_Subzone_Changed(int level, bool rebuilt)
 {
 	MTPathfinderState & st = State();
+	st.GraphVersionStamp.fetch_add(1, std::memory_order_release);
 	unsigned int const bit = 1u << level;
 	++st.GraphVersions[level];
 	if (Map.ZoneConnections.Count() != 0) {
@@ -4184,6 +4360,7 @@ void MTPathfinder::Notify_Subzone_Changed(int level, bool rebuilt)
 void MTPathfinder::Notify_Subzone_Block_Changed(Cell const & cell)
 {
 	MTPathfinderState & st = State();
+	st.GraphVersionStamp.fetch_add(1, std::memory_order_release);
 	if (Map.ZoneConnections.Count() != 0) {
 		st.NonlocalGraphLevels = (1u << SUBZONE_COUNT) - 1u;
 	}
@@ -4206,10 +4383,12 @@ void MTPathfinder::Notify_Subzone_Block_Changed(Cell const & cell)
 void MTPathfinder::Notify_Map_Replaced(void)
 {
 	MTPathfinderState & st = State();
+	st.GraphVersionStamp.fetch_add(1, std::memory_order_release);
 	++st.MapResetEpoch;
 	st.TickActive = false;
 	st.SmoothTickActive = false;
-	st.SmoothBatch.clear();
+	st.SmoothBatch = {};
+	st.SmoothBatchPool.clear();
 	st.CandidateKeys.clear();
 	st.HouseRotationCursor.clear();
 	st.HouseStartCursor = 0;
@@ -4269,7 +4448,7 @@ void MTPathfinder::End_Tick(void)
 	}
 	st.TickActive = false;
 	st.SmoothTickActive = false;
-	st.SmoothBatch.clear();
+	st.SmoothBatch = {};
 	st.CandidateKeys.clear();
 	g_TickCaller = false;
 	g_LastBasicPathDeferred = false;

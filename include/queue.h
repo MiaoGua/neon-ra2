@@ -7,6 +7,10 @@
 #include "mission.h"
 #include "target.h"
 #include "win.h"
+#ifdef RA2_MODERN_BUILD
+#include <deque>
+#include <utility>
+#endif
 
 template<class T, int size>
 class QueueClass
@@ -27,6 +31,9 @@ class QueueClass
 
 		int Add(T const &);
 		int Add(T const &, unsigned long timing);
+#ifdef RA2_MODERN_BUILD
+		bool Has_Overflow(void) const { return !Overflow.empty(); }
+#endif
 
 		int Add_Head(T const &);
 
@@ -43,6 +50,9 @@ class QueueClass
 		T Array[size];
 
 		unsigned long Timings[size];
+#ifdef RA2_MODERN_BUILD
+		std::deque<std::pair<T, unsigned long>> Overflow;
+#endif
 };
 
 template<class T, int size>
@@ -57,11 +67,17 @@ inline void QueueClass<T,size>::Init(void)
 	((int &)Count) = 0;
 	Head = 0;
 	Tail = 0;
+#ifdef RA2_MODERN_BUILD
+	Overflow.clear();
+#endif
 }
 
 template<class T, int size>
 inline int QueueClass<T,size>::Add(T const &q)
 {
+#ifdef RA2_MODERN_BUILD
+	return Add(q, timeGetTime());
+#else
 	if (Count < size) {
 		Array[Tail] = q;
 		Timings[Tail] = timeGetTime();
@@ -70,19 +86,29 @@ inline int QueueClass<T,size>::Add(T const &q)
 		return(true);
 	}
 	return(false);
+#endif
 }
 
 template<class T, int size>
 inline int QueueClass<T,size>::Add(T const &q, unsigned long timing)
 {
+#ifdef RA2_MODERN_BUILD
+	if (Count < size && Overflow.empty()) {
+#else
 	if (Count < size) {
+#endif
 		Array[Tail] = q;
 		Timings[Tail] = timing;
 		Tail = (Tail + 1) & (size-1);
 		((int &)Count) = Count + 1;
 		return(true);
 	}
+#ifdef RA2_MODERN_BUILD
+	Overflow.emplace_back(q, timing);
+	return(true);
+#else
 	return(false);
+#endif
 }
 
 template<class T, int size>
@@ -108,6 +134,15 @@ inline int QueueClass<T,size>::Next(void)
 	if (Count) {
 		Head = (Head + 1) & (size-1);
 		((int &)Count) = Count - 1;
+#ifdef RA2_MODERN_BUILD
+		while (Count < size && !Overflow.empty()) {
+			Array[Tail] = Overflow.front().first;
+			Timings[Tail] = Overflow.front().second;
+			Overflow.pop_front();
+			Tail = (Tail + 1) & (size - 1);
+			((int &)Count) = Count + 1;
+		}
+#endif
 	}
 	return(Count);
 }

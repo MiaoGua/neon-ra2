@@ -9,6 +9,7 @@ void Zoom_Mode_Control(void);
 #include "ownrdraw.h"
 #include "mt_async_sim.h"
 #include "mt_interp.h"
+#include "mt_stage_prof.h"
 #include <optional>
 #endif
 #include "mainloop.h"
@@ -497,6 +498,7 @@ LONGLONG Performance_Count()
 
 void Render_Committed_Frame()
 {
+	MTStageProf::ScopedStage profile(MTProfStage::Main_RenderCommitted);
 	MTSimHost::Begin_Committed_Render();
 	if ((FrameTimer.Value() || MTSimHost::Is_Async_Tick_Eligible()) && Can_Interpolate_Tactical()) {
 		last_paint_start = Performance_Count();
@@ -658,8 +660,13 @@ bool Main_Loop(void)
 
 	if (!Session.Play) {
 		if (SpecialDialog == 0 && GameInFocus) {
+#ifdef RA2_MODERN_BUILD
+			{
+				MTStageProf::ScopedStage profile(MTProfStage::Main_MapInput);
+#endif
 			Map.Input(input, x, y);
 #ifdef RA2_MODERN_BUILD
+			}
 			if (MTSimHost::Is_Terminal_Shutdown() || MainWindow == NULL) {
 				InMainLoop = false;
 				GameActive = 0;
@@ -695,7 +702,14 @@ bool Main_Loop(void)
 		Do_Record_Playback();
 	}
 
+#ifdef RA2_MODERN_BUILD
+	{
+		MTStageProf::ScopedStage profile(MTProfStage::Main_LayerSort);
+#endif
 	DisplayClass::Layer[2].Sort();
+#ifdef RA2_MODERN_BUILD
+	}
+#endif
 
 	if (Session.Type == GAME_NORMAL && !ScenarioClass::WasGameSaved) {
 		wchar_t description[56];
@@ -719,7 +733,10 @@ bool Main_Loop(void)
 		return true;
 	}
 	bool capture_poses = (FrameTimer > 0 || MTSimHost::Is_Async_Tick_Eligible()) && Can_Interpolate_Tactical();
-	if (capture_poses) MTInterp::Capture_Previous();
+	if (capture_poses) {
+		MTStageProf::ScopedStage profile(MTProfStage::Main_InterpPrev);
+		MTInterp::Capture_Previous();
+	}
 	// Stage-5 anchor: BEFORE_ASYNC_TICK (Thread 0 still owns world)
 	MTSimHost::Execute_Logic_Tick(
 		[]() {
@@ -735,6 +752,7 @@ bool Main_Loop(void)
 		return true;
 	}
 	if (capture_poses && (FrameTimer > 0 || MTSimHost::Last_Tick_Was_Async())) {
+		MTStageProf::ScopedStage profile(MTProfStage::Main_InterpCurr);
 		MTInterp::Capture_Current();
 	} else {
 		capture_poses = false;
@@ -801,10 +819,16 @@ bool Main_Loop(void)
 		}
 #ifdef RA2_MODERN_BUILD
 		Sync_Delay(capture_poses);
+		{
+			MTStageProf::ScopedStage profile(MTProfStage::Main_DeferredDel);
 #else
 		Sync_Delay();
 #endif
 		Process_Deferred_Deletion();
+#ifdef RA2_MODERN_BUILD
+		}
+		MTStageProf::Add_Counter(MTProfCounter::TickCount);
+#endif
 		Planning_Update();
 		InMainLoop = false;
 		return !GameActive;
@@ -967,7 +991,14 @@ void Sync_Delay(void)
 				KeyNumType input = KN_NONE;
 				int x, y;
 				if (NetFrameTimer > 10) {
+#ifdef RA2_MODERN_BUILD
+					{
+						MTStageProf::ScopedStage profile(MTProfStage::Main_MapInput);
+#endif
 					Map.Input(input, x, y);
+#ifdef RA2_MODERN_BUILD
+					}
+#endif
 					Keyboard_Process(input);
 					TacticalMap->AI();
 #ifdef RA2_MODERN_BUILD

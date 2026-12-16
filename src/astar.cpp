@@ -24,7 +24,9 @@
 #include "_map.h"
 #include "tube.hh"
 #ifdef RA2_MODERN_BUILD
+#include "mt_combat.h"
 #include "mt_pathfind.h"
+#include "mt_stage_prof.h"
 #include <array>
 #include <bit>
 #include <cstring>
@@ -641,6 +643,16 @@ PathStruct * AStarClass::Find_Path_Regular(Cell const & from, Cell const & to, F
 
 	UnitClass const * const native_unit = (native_kind == MTNativeFootKind::NativeUnit) ? static_cast<UnitClass const *>(foot) : nullptr;
 	bool const fast_empty_unit = (native_unit != nullptr && native_unit->Class->MovementRestrictedTo == LAND_NONE && !is_train);
+	bool const fast_single_unit_occ = fast_empty_unit && !UseLocomotorEnterCheck
+		&& native_unit->House != nullptr
+		&& native_unit->ParasiteImUsing == nullptr
+		&& !native_unit->Class->SmallVisceroid
+		&& !native_unit->Class->OmniCrusher
+		&& native_unit->CurrentMission != MISSION_ENTER
+		&& native_unit->CurrentMission != MISSION_EATEN
+		&& native_unit->CurrentMission != MISSION_GUARD_AREA;
+	bool const self_has_weapon = fast_single_unit_occ && native_unit->Get_Class_Weapon_Data(0)->Weapon != nullptr;
+	int const self_facing8 = fast_single_unit_occ ? native_unit->PrimaryFacing.Current().As_Dir8() : 0;
 	bool const check_local_radar = fast_empty_unit && !ScenarioInit && foot->IsInPlayfield && !foot->Is_Allowed_To_Leave_Map();
 	int const radar_sum_min = Map.PlayRect.Width + 2 * Map.LocalRect.Y;
 	int const radar_sum_max = Map.PlayRect.Width + 2 * (Map.LocalRect.Y + Map.LocalRect.Height + 1);
@@ -758,10 +770,43 @@ PathStruct * AStarClass::Find_Path_Regular(Cell const & from, Cell const & to, F
 				}
 			}
 
+			auto const full_entry_check = [&]() {
+				return foot->Can_Enter_Cell(neighbor_cell, step_face, CurrentCellHeight, from_cell, UseLocomotorEnterCheck);
+			};
+			auto const single_unit_entry = [&](UnitClass const * other) -> MoveType {
+				if (other == native_unit) return MOVE_OK;
+				if (other->House == nullptr) return full_entry_check();
+
+				bool const allied = native_unit->House->Is_Ally(other);
+				if (!allied) {
+					if (other->Cloak == CLOAKED) return MOVE_CLOAK;
+					if (other->Class->IsCrushable) return full_entry_check();
+					return self_has_weapon ? MOVE_DESTROYABLE : MOVE_NO;
+				}
+
+				if (!MTCombat::Has_Drive_Locomotor(other->Locomotion)) return full_entry_check();
+				bool other_loco_moving = false, other_will_jump = false;
+				MT_Drive_Capture_Foot_State(other, other_loco_moving, other_will_jump);
+				bool const is_moving = other->NavCom != nullptr || other->PrimaryFacing.Is_Rotating() || other_loco_moving;
+				if (!is_moving) return MOVE_TEMP;
+
+				int const other_rev8 = other->PrimaryFacing.Current().Right_180().As_Dir8();
+				if (self_facing8 == other_rev8) {
+					DirType const direction = ::Direction(native_unit->PositionCoord, other->PositionCoord);
+					if (::Distance(native_unit->UnitClass::Center_Coord(), other->UnitClass::Center_Coord()) <= 2 * CELL_LEPTON - 1
+						&& direction.As_Dir8() == self_facing8) {
+						return MOVE_NO;
+					}
+				}
+				return (other->IsOccupyingCell || other_will_jump || (neighbor_cell->Flag.Composite & 0x20u) != 0)
+					? MOVE_MOVING_BLOCK : MOVE_OK;
+			};
+
 			MoveType move;
 			if (!is_tunnel && fast_from_ground && neighbor_cell->Tube < 0 && !neighbor_cell->IsUnderBridge
-				&& neighbor_cell->Overlay == OVERLAY_NONE && neighbor_cell->OccupierPtr == NULL
-				&& (neighbor_cell->Flag.Composite & 0x1Fu) == 0) {
+				&& neighbor_cell->Overlay == OVERLAY_NONE && (neighbor_cell->Flag.Composite & 0x1Fu) == 0
+				&& (neighbor_cell->OccupierPtr == NULL || (fast_single_unit_occ && neighbor_cell->OccupierPtr->Next == NULL
+					&& MTCombat::Is_Native_Unit(*neighbor_cell->OccupierPtr)))) {
 				move = MOVE_OK;
 				int const hdiff = CurrentCellHeight - neighbor_cell->Height;
 				if (hdiff != 0) {
@@ -789,12 +834,14 @@ PathStruct * AStarClass::Find_Path_Regular(Cell const & from, Cell const & to, F
 				if (move == MOVE_OK) {
 					if (Ground[neighbor_cell->Land_Type()].Cost[ObjectSpeed] == 0.0f) {
 						move = MOVE_NO;
+					} else if (neighbor_cell->OccupierPtr != NULL) {
+						move = single_unit_entry(static_cast<UnitClass const *>(neighbor_cell->OccupierPtr));
 					} else if ((neighbor_cell->Flag.Composite & 0x20u) != 0) {
 						move = MOVE_MOVING_BLOCK;
 					}
 				}
 			} else {
-				move = foot->Can_Enter_Cell(neighbor_cell, step_face, CurrentCellHeight, from_cell, UseLocomotorEnterCheck);
+				move = full_entry_check();
 				if (is_train && move < MOVE_NO) {
 					move = MOVE_OK;
 				}
@@ -2813,6 +2860,87 @@ void AStarClass::Ban_Neighborhood_Subzone_Edges(unsigned int subzone, int subzon
 // FUNCTION: GAMEMD 0x0042D170
 int AStarClass::Test_Cell_Walk(Cell const & from, Cell const & to, FootClass const * foot, bool from_bridge, bool to_bridge, MZoneType mzone)
 {
+#ifdef RA2_MODERN_BUILD
+	if (!from_bridge && !to_bridge && Map.CellSubzones != NULL && Map.CellZoneCount > 0
+		&& (foot == NULL || foot->Threat_Avoidance_Value() <= 0.00001)) {
+		MZoneType const eff_mzone = (mzone == MZONE_NONE) ? (foot ? foot->TClass->MZone : MZONE_NORMAL) : mzone;
+		CellClass * const from_ptr = &Map[from];
+		CellClass * const to_ptr = &Map[to];
+		Cell const hs_from = Map.Get_Bridge_Zone_Connection_Cell(from_ptr, false);
+		Cell const hs_to = Map.Get_Bridge_Zone_Connection_Cell(to_ptr, false);
+		int const from_idx = Map.Get_Cell_Zone_Index(hs_from);
+		int const to_idx = Map.Get_Cell_Zone_Index(hs_to);
+		if (from_idx >= 0 && from_idx < Map.CellZoneCount && to_idx >= 0 && to_idx < Map.CellZoneCount) {
+			CellSubzoneStruct const & start_sz = Map.CellSubzones[from_idx];
+			CellSubzoneStruct const & end_sz = Map.CellSubzones[to_idx];
+			int const radius = MAX(abs(from.X - to.X), abs(from.Y - to.Y));
+			if (start_sz.SubzoneID[0] == end_sz.SubzoneID[0]
+				&& start_sz.SubzoneID[1] == end_sz.SubzoneID[1]
+				&& start_sz.SubzoneID[2] == end_sz.SubzoneID[2]) {
+				MTStageProf::Add_Counter(MTProfCounter::WalkCacheHits);
+				return radius;
+			}
+
+			struct TestWalkCacheSlot {
+				std::uint64_t Epoch;
+				void const * SubzonesPtr;
+				int ZoneCount;
+				int SubzoneCounts[SUBZONE_COUNT];
+				int MZone;
+				short FromSZ[SUBZONE_COUNT];
+				short ToSZ[SUBZONE_COUNT];
+				int FineNodeCount;
+			};
+			static thread_local std::array<TestWalkCacheSlot, 8192> cache{};
+			std::uint64_t const epoch = MTPathfinder::Graph_Version_Stamp();
+			void const * const subzones_ptr = Map.CellSubzones;
+			int const zone_count = Map.CellZoneCount;
+			int const sc0 = Map.SubzoneTracking[0].Count();
+			int const sc1 = Map.SubzoneTracking[1].Count();
+			int const sc2 = Map.SubzoneTracking[2].Count();
+
+			std::uint32_t hash = (2166136261u ^ static_cast<std::uint32_t>(eff_mzone)) * 16777619u;
+			for (int i = 0; i < SUBZONE_COUNT; ++i) {
+				hash = (hash ^ static_cast<std::uint16_t>(start_sz.SubzoneID[i])) * 16777619u;
+				hash = (hash ^ static_cast<std::uint16_t>(end_sz.SubzoneID[i])) * 16777619u;
+			}
+			hash ^= hash >> 16;
+			TestWalkCacheSlot & slot = cache[hash % cache.size()];
+			bool match = slot.Epoch == epoch && slot.SubzonesPtr == subzones_ptr && slot.ZoneCount == zone_count
+				&& slot.SubzoneCounts[0] == sc0 && slot.SubzoneCounts[1] == sc1 && slot.SubzoneCounts[2] == sc2
+				&& slot.MZone == eff_mzone;
+			for (int i = 0; match && i < SUBZONE_COUNT; ++i) {
+				match = slot.FromSZ[i] == start_sz.SubzoneID[i] && slot.ToSZ[i] == end_sz.SubzoneID[i];
+			}
+			MTStageProf::Add_Counter(match ? MTProfCounter::WalkCacheHits : MTProfCounter::WalkCacheMisses);
+			if (!match) {
+				IsHSEnabled = true;
+				Clear();
+				for (int i = 0; i < ARRAY_SIZE(HierBannedEdges); ++i) {
+					if (HierBannedEdges[i].Count() != 0) {
+						HierBannedEdges[i].Clear();
+					}
+				}
+				bool const ok = Find_Path_Hierarchical(hs_from, hs_to, eff_mzone, foot);
+				slot.Epoch = epoch;
+				slot.SubzonesPtr = subzones_ptr;
+				slot.ZoneCount = zone_count;
+				slot.SubzoneCounts[0] = sc0;
+				slot.SubzoneCounts[1] = sc1;
+				slot.SubzoneCounts[2] = sc2;
+				slot.MZone = eff_mzone;
+				for (int i = 0; i < SUBZONE_COUNT; ++i) {
+					slot.FromSZ[i] = start_sz.SubzoneID[i];
+					slot.ToSZ[i] = end_sz.SubzoneID[i];
+				}
+				slot.FineNodeCount = ok ? HierSubzonePathCount[SUBZONE_FINE] : -1;
+			}
+			if (slot.FineNodeCount < 0) return INT_MAX;
+			int const distance = 2 * slot.FineNodeCount - 2;
+			return distance > radius ? distance : radius;
+		}
+	}
+#endif
 	IsHSEnabled = true;
 	Clear();
 

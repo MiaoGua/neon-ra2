@@ -222,6 +222,7 @@ public:
 	};
 
 	static void Begin_Committed_Render(void);
+	static void Notify_Tactical_Background_Pass(bool tile_modified, bool camera_scrolled = false);
 	static void On_Committed_Background_And_Sidebar_Ready(void);
 	static bool Is_Option_A_Capture_Armed(void);
 	static bool Is_Capturing_Hud_Overlays(void);

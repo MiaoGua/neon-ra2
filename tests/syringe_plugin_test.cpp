@@ -7,9 +7,11 @@
 #include <windows.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -24,6 +26,9 @@
 #include "infatype.h"
 #include "unit.h"
 #include "anim.h"
+#include "bullet.h"
+#include "bullettype.h"
+#include "ionblast.h"
 #include "building.h"
 #include "builtype.h"
 #include "convert.h"
@@ -34,6 +39,8 @@
 #include "cell.h"
 #include "map.h"
 #include "rules.h"
+#include "event.h"
+#include "tactical.h"
 
 struct ConvertLayoutProbe : ConvertClass {
     static constexpr std::size_t OffBBP() { return offsetof(ConvertLayoutProbe, BBP); }
@@ -64,13 +71,26 @@ struct LayerLayoutProbe : LayerClass {
 };
 
 static_assert(offsetof(ObjectClass, Strength) == 0x6C && offsetof(ObjectClass, IsInLimbo) == 0x81);
+static_assert(offsetof(ObjectClass, IsAnimAttached) == 0x84 && offsetof(ObjectClass, IsOnBridge) == 0x8C);
+static_assert(offsetof(ObjectClass, IsActive) == 0x90 && offsetof(TechnoClass, Cloak) == 0x220);
 static_assert(offsetof(ObjectClass, Layer) == 0x94 && offsetof(ObjectClass, Position) == 0x9C);
 static_assert(offsetof(TechnoClass, House) == 0x21C && offsetof(TechnoClass, Berzerk) == 0x298);
+static_assert(offsetof(TechnoClass, IsInPlayfield) == 0x3D5 && offsetof(TechnoClass, IsOwnedByPlayer) == 0x41A
+              && offsetof(TechnoClass, IsDiscoveredByPlayer) == 0x41B);
+static_assert(offsetof(TechnoTypeClass, MZone) == 0x5B4 && offsetof(BuildingTypeClass, IsInvisibleInGame) == 0x1701);
 static_assert(offsetof(TechnoTypeClass, AttackFriendlies) == 0x6C0 && offsetof(InfantryClass, Class) == 0x6C0);
 static_assert(offsetof(InfantryTypeClass, IsEngineer) == 0xEC3);
 static_assert(offsetof(HouseClass, HeapID) == 0x30 && offsetof(HouseClass, Enemy) == 0x5600);
 static_assert(offsetof(UnitClass, TerrainPalette) == 0x6D3);
 static_assert(offsetof(AnimClass, OwnerObject) == 0xCC && offsetof(AnimClass, YSortAdjust) == 0x104);
+static_assert(RTTI_BULLET == 8);
+static_assert(RTTI_OVERLAY == 20 && RTTI_PARTICLE == 22 && RTTI_SMUDGE == 29 && RTTI_VOXELANIM == 41);
+static_assert(offsetof(BulletClass, Class) == 0xAC && offsetof(BulletClass, TarCom) == 0x10C);
+static_assert(offsetof(BulletTypeClass, IsFloater) == 0x295 && offsetof(RulesClass, Gravity) == 0x16B8);
+static_assert(offsetof(BulletTypeClass, IsDropping) == 0x29C && offsetof(BulletTypeClass, Vertical) == 0x2C0
+              && offsetof(BulletTypeClass, ROT) == 0x2DC);
+static_assert(offsetof(AnimClass, AttachedBullet) == 0x17C);
+static_assert(offsetof(IonBlastClass, DisableIonBeam) == 0x10);
 static_assert(offsetof(BuildingClass, Class) == 0x520);
 static_assert(offsetof(BuildingTypeClass, IsGate) == 0x16B7 && offsetof(BuildingTypeClass, IsTurretAnimAVoxel) == 0x16C5);
 static_assert(sizeof(StaticBufferClass::Entry) == 12);
@@ -106,6 +126,7 @@ struct House { int id; };
 struct Techno {
     int house, layer, strength, x, y, threat;
     bool limbo;
+    bool skip = false;
 };
 
 struct Battle {
@@ -123,7 +144,7 @@ struct Battle {
     int ObjectAt(int i) const { return i; }
     GroundCandidate Describe(int i) const {
         auto &u = units[i];
-        return {houses[u.house].id, u.x, u.y, u.layer == 2, u.limbo, u.strength == 0};
+        return {houses[u.house].id, u.x, u.y, u.layer == 2, u.limbo, u.strength == 0, u.skip};
     }
     std::optional<GroundRelations> Relations() const {
         return GroundRelations::For(0, allies, allies_only, enemy_only, enemy);
@@ -154,7 +175,7 @@ struct Battle {
             int owner = houses[u.house].id;
             bool ally = owner == 0 || (allies & (1u << owner));
             if (ally && !healing && !engineer && !attack_friends && !berserk && !controlled) continue;
-            if (u.layer != 2 || (enemy_only && owner != enemy) || (allies_only && !ally)) continue;
+            if (u.skip || u.layer != 2 || (enemy_only && owner != enemy) || (allies_only && !ally)) continue;
             Score(i);
         }
     }
@@ -223,6 +244,28 @@ void Targeting() {
     Require(unaligned_game.calls == unaligned_ref.calls && unaligned_game.best.object == unaligned_ref.best.object,
             "unaligned slab bitset mismatch");
     Require((index.HouseWord(2, 0) & (UINT64_C(1) << 2)) != 0, "flat house bitset missing expected unit");
+
+    for (bool stable : {true, false}) {
+        Battle filtered;
+        filtered.units.assign(130, {2, 2, 1, 0, 0, 100, false, true});
+        filtered.units[1].skip = filtered.units[65].skip = false;
+        filtered.units[1].threat = 10;
+        filtered.units[65].threat = 20;
+        Require(ScanGround(index, filtered, stable, stable, parallel) == filtered.Count(),
+                "filtered ground scan incomplete");
+        Require(filtered.calls == std::vector<int>{1, 65} && filtered.best.object == 65,
+                "skipped ground candidate reached the scorer");
+        if (stable) {
+            Require(index.HouseWord(2, 0) == 2 && index.HouseWord(2, 1) == 2 && index.HouseWord(2, 2) == 0,
+                    "skipped ground candidate remained in the house index");
+        }
+    }
+
+    Battle delayed;
+    delayed.units.assign(130, {2, 2, 1, 0, 0, 10, false, true});
+    delayed.units[65].skip = delayed.units[129].skip = false;
+    Require(ScanGround(index, delayed, false, false, parallel) == delayed.Count()
+            && delayed.calls == std::vector<int>{65, 129}, "mutable scan lost filtering after the first slab");
 
     Battle shrink_hi, shrink_lo;
     shrink_hi.units.assign(110, {2, 2, 1, 0, 0, 10, false});
@@ -361,6 +404,192 @@ void SurfaceBlitAndFill() {
     MTRuntime::Shutdown();
 }
 
+void BulletVoxels() {
+    BulletVoxelCache cache;
+    BulletVoxelCache::Key key{};
+    key.voxlib = 12;
+    key.motlib = 34;
+    key.frame = 5;
+    key.matrix_words[11] = 0x7FC00001u;
+    cache.SyncEpoch(10);
+    Require(!cache.Find(key), "cold bullet cache hit");
+    unsigned char pixels[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    Require(cache.Store(key, -7, 3, pixels, 4, 3, 1, 1, 2, 2), "valid bullet crop rejected");
+    pixels[5] = 0;
+    cache.SyncEpoch(10);
+    auto const *hit = cache.Find(key);
+    Require(hit && hit->point_x == -7 && hit->point_y == 3 && hit->width == 2 && hit->height == 2
+            && hit->pixels == std::vector<unsigned char>{5, 6, 9, 10}, "bullet crop or origin mismatch");
+    auto changed = key;
+    ++changed.matrix_words[11];
+    Require(!cache.Find(changed), "distinct NaN payloads shared a pose");
+    changed = key;
+    changed.light_words[2] = 0x80000000u;
+    Require(!cache.Find(changed), "signed light zero shared a pose");
+    changed = key;
+    ++changed.cam_hash;
+    Require(!cache.Find(changed), "camera change shared a pose");
+    changed = key;
+    ++changed.frame;
+    Require(!cache.Find(changed), "frame change shared a pose");
+    Require(!cache.Store(key, 0, 0, pixels, 4, 3, -1, 0, 1, 1)
+            && !cache.Store(key, 0, 0, pixels, 4, 3, 3, 2, 2, 1)
+            && !cache.Store(key, 0, 0, pixels, 4, 3, 0, 2, 1, 2)
+            && !cache.Store(key, 0, 0, pixels, 257, 256, 0, 0, 257, 256)
+            && cache.Find(key), "invalid crop changed cache");
+    cache.SyncEpoch(11);
+    Require(!cache.Find(key), "stale bullet after epoch change");
+    cache.SyncEpoch(10);
+    Require(!cache.Find(key), "epoch rollback restored stale bullet");
+}
+
+void ArcingBallistics() {
+    constexpr int speed = 100, distance = 1024, cliff = 104;
+    constexpr double gravity = 6.0, half_pi = 1.5707963267948966;
+    for (int height : {2 * cliff, 0, -2 * cliff}) {
+        double low_angle = 0.0;
+        for (bool high_arc : {false, true}) {
+            double angle = 0.0;
+            Require(SolveProjectilePitchRad(high_arc, speed, distance, height, gravity, angle),
+                    "reachable projectile pitch rejected");
+            if (height > 0)
+                Require(std::abs(angle - 0.785398) > 0.05, "uphill pitch stuck at 45 degrees");
+            double const cosine = std::cos(angle);
+            double const z = distance * std::tan(angle)
+                - gravity * distance * distance / (2.0 * speed * speed * cosine * cosine);
+            Require(std::abs(z - height) < 1e-5, "projectile pitch missed target height");
+            if (high_arc) Require(angle > low_angle, "high pitch did not exceed low pitch");
+            else low_angle = angle;
+        }
+    }
+    double angle = 0.0;
+    for (bool high_arc : {false, true}) {
+        Require(!SolveProjectilePitchRad(high_arc, speed, 2048, 0, gravity, angle),
+                "unreachable projectile pitch accepted");
+        Require(SolveProjectilePitchRad(high_arc, speed, 0, cliff, gravity, angle) && angle == half_pi
+                && SolveProjectilePitchRad(high_arc, speed, 0, -cliff, gravity, angle) && angle == -half_pi,
+                "zero-distance pitch did not point vertically toward the target");
+    }
+    auto const horizontal = RadianToRetailDir(0.0);
+    Require((horizontal == 0x4000 || horizontal == 0x3FFF) && RadianToRetailDir(half_pi) == 0,
+            "retail pitch direction mismatch");
+
+    auto impact = [](int dx, int dy, int dz, bool high_arc = false, double g = 6.0) {
+        double vx = 0.0, vy = 0.0, vz = 0.0;
+        Require(SolveArcingVelocity(dx, dy, dz, speed, g, high_arc, vx, vy, vz),
+                "arcing velocity rejected");
+        double px = 0.0, py = 0.0, pz = 0.0;
+        for (int tick = 1; tick <= 256; ++tick) {
+            // Ballistic_Move applies gravity before moving and reports integer coordinates.
+            vz -= g;
+            px += vx;
+            py += vy;
+            pz += vz;
+            int const ix = static_cast<int>(px), iy = static_cast<int>(py), iz = static_cast<int>(pz);
+            if (vz < 0.0 && iz <= dz) {
+                Require(std::hypot(ix - dx, iy - dy) < 15.0, "arcing impact missed by 15 or more leptons");
+                return tick;
+            }
+        }
+        throw std::runtime_error("arcing projectile never reached target height while descending");
+    };
+    int const flat_ticks = impact(1024, 0, 0);
+    impact(1024, 0, 20);
+    for (int levels : {1, 2, 4, 6}) impact(1024, 0, levels * cliff);
+    impact(512, 0, 416);
+    Require(impact(1024, 0, 0, true) > flat_ticks, "Lobber did not take the higher arc");
+    impact(768, 0, -2 * cliff);
+    impact(1024, 768, 2 * cliff);
+    impact(-1024, -768, 2 * cliff);
+    impact(1024, -768, 2 * cliff);
+    impact(1024, 0, 2 * cliff, false, 3.0);
+}
+
+void FastWalkMovement() {
+    Require(ClampWalkStep(0, 18) == 0 && ClampWalkStep(17, 18) == 17 && ClampWalkStep(18, 18) == 18,
+            "walk step changed within the remaining distance");
+    Require(ClampWalkStep(19, 18) == 18 && ClampWalkStep(2000, 1) == 1 && ClampWalkStep(40, 0) == 40,
+            "walk step must clamp only to a positive remaining distance");
+
+    auto move = [](int base, int speed, int cur_speed, int target_x, int target_y) {
+        int x = 10000, y = 10000;
+        for (int tick = 1; tick <= 512; ++tick) {
+            int const dx = target_x - x, dy = target_y - y;
+            double const distance = std::hypot(dx, dy);
+            int const dist = static_cast<int>(distance);
+            if (dist <= WalkArrivalDistance(base, cur_speed, false)) return;
+
+            // A unit starting at rest can reach full speed after the first arrival check.
+            int const step = ClampWalkStep(speed, dist);
+            Require(step > 0 && step <= dist, "walk step outside the remaining distance");
+            x += static_cast<int>(std::lround(dx * step / distance));
+            y += static_cast<int>(std::lround(dy * step / distance));
+            Require(x <= target_x && y <= target_y, "walk step overshot the destination");
+            Require(std::hypot(target_x - x, target_y - y) < distance, "walk step failed to approach the destination");
+            cur_speed = speed;
+        }
+        throw std::runtime_error("walk did not arrive within 512 ticks");
+    };
+
+    for (int base : {16, 15}) {
+        for (int speed = 0; speed <= 127; ++speed) {
+            Require(WalkArrivalDistance(base, speed, false) == (speed <= base ? base : speed),
+                    "walk arrival distance did not follow base distance and speed");
+        }
+        for (int speed : {128, 200, 500, 2000})
+            Require(WalkArrivalDistance(base, speed, false) == 127, "walk arrival distance exceeded the cap");
+        for (int speed : {1, 10, 16, 17, 34, 40, 80, 127, 200, 500, 2000}) {
+            Require(WalkArrivalDistance(base, speed, true) == base, "EMP changed the vanilla arrival distance");
+            for (int cur_speed : {speed, 0}) {
+                move(base, speed, cur_speed, 10256, 10000);
+                move(base, speed, cur_speed, 10256, 10256);
+                move(base, speed, cur_speed, 10018, 10000);
+            }
+        }
+    }
+}
+
+void IonBlasts() {
+    IonBlastSpanCache cache;
+    std::vector<signed char> src(512 * 256, 0), replacement(src);
+    src[0] = 1;
+    src[1] = 127;
+    src[2] = -1;
+    src[3] = 2;
+    src[511] = src[512] = src.back() = 3;
+    for (int i = 1024; i < 512 * 255; ++i) src[i] = static_cast<signed char>((i * 53 % 97) - 72);
+    auto const &spans = cache.SpansFor(79, src.data());
+    Require(spans.size() >= 5 && spans[0].y == 0 && spans[0].x0 == 0 && spans[0].x1 == 2
+            && spans[1].x0 == 3 && spans[1].x1 == 4 && spans[2].x1 == 512
+            && spans[3].y == 1 && spans[3].x0 == 0 && spans.back().y == 255 && spans.back().x1 == 512,
+            "incorrect ion span boundaries");
+    std::vector<int> dense, sparse;
+    for (int i = 0; i < 512 * 256; ++i) if (src[i] > 0) dense.push_back(i);
+    for (auto span : spans) {
+        Require(span.x0 < span.x1 && span.x1 <= 512 && span.y < 256, "invalid ion span");
+        int const row = span.y * 512;
+        Require((!span.x0 || src[row + span.x0 - 1] <= 0)
+                && (span.x1 == 512 || src[row + span.x1] <= 0), "nonmaximal ion span");
+        for (int x = span.x0; x < span.x1; ++x) sparse.push_back(row + x);
+    }
+    Require(sparse == dense, "ion spans differ from dense scan");
+    Require(cache.SpansFor(0, replacement.data()).empty() && !spans.empty(), "lifetimes shared ion spans");
+    Require(cache.SpansFor(79, replacement.data()).empty(), "reallocated ion surface kept stale spans");
+    Require(cache.SpansFor(-1, src.data()).empty() && cache.SpansFor(80, src.data()).empty()
+            && cache.SpansFor(1, nullptr).empty(), "invalid ion source accepted");
+
+    IonBlastDedupSet seen;
+    seen.BeginFrame();
+    Require(!seen.SeenOrInsert(7, 0, 16) && seen.SeenOrInsert(7, 15, 31)
+            && !seen.SeenOrInsert(8, 0, 16) && !seen.SeenOrInsert(7, 16, 16)
+            && !seen.SeenOrInsert(7, 0, 32) && !seen.SeenOrInsert(7, -1, 16)
+            && seen.SeenOrInsert(7, -16, 16), "ion lifetime or tile mismatch");
+    seen.BeginFrame();
+    for (int i = 0; i < 256; ++i) Require(!seen.SeenOrInsert(7, i * 4096, 16), "ion collision lost a ripple");
+    for (int i = 0; i < 256; ++i) Require(seen.SeenOrInsert(7, i * 4096, 16), "ion duplicate missed");
+    Require(!seen.SeenOrInsert(8, 0, 16), "full ion table suppressed a unique ripple");
+}
+
 void VoxelCacheAndSort() {
     std::array<unsigned char, 256> xlat{};
     for (int i = 0; i < 256; ++i) xlat[static_cast<std::size_t>(i)] = static_cast<unsigned char>((i * 3 + 7) & 0xFF);
@@ -456,6 +685,66 @@ void VoxelCacheAndSort() {
     Require(items == ref_items, "TryLayerSort order diverged from retail LayerClass::Sort");
 }
 
+void UnlimitedControlAndSelect() {
+    EventOverflowQueue queue;
+    queue.SyncFrame(10);
+    Require(!queue.Push(nullptr, 0) && queue.Empty(), "null event entered overflow queue");
+    RetailEventBytes first{{11, 1}, 101}, second{{22, 1}, 202}, third{{33, 1}, 303};
+    constexpr std::size_t stride = sizeof(first.data);
+    first.data[stride - 1] = 41;
+    second.data[stride - 1] = 42;
+    third.data[stride - 1] = 43;
+    Require(queue.Push(first) && queue.Push(second.data, second.timing) && queue.Push(third),
+            "could not queue overflow events");
+    queue.SyncFrame(10);
+    queue.SyncFrame(11);
+    Require(queue.Size() == 3, "pending events lost during frame advance");
+
+    constexpr int capacity = 128;
+    unsigned char slots[capacity * stride]{};
+    unsigned long timings[capacity]{};
+    int count = capacity - 2, tail = capacity - 1;
+    auto drain = [&](bool clear_executed) {
+        return queue.DrainInto(count, tail, capacity, slots, timings, clear_executed);
+    };
+    Require(drain(true) == 2 && count == capacity && tail == 1 && queue.Size() == 1,
+            "overflow drain failed to wrap or stop at capacity");
+    first.data[1] = second.data[1] = 0;
+    Require(std::memcmp(slots + (capacity - 1) * stride, first.data, stride) == 0
+            && std::memcmp(slots, second.data, stride) == 0
+            && timings[capacity - 1] == first.timing && timings[0] == second.timing,
+            "wrapped events lost FIFO order, payload, timing or executed flag reset");
+    Require(drain(false) == 0 && count == capacity && tail == 1 && queue.Size() == 1
+            && slots[stride] == 0 && timings[1] == 0, "full ring consumed or overwrote an event");
+    --count;
+    Require(drain(false) == 1 && count == capacity && tail == 2 && queue.Empty()
+            && std::memcmp(slots + stride, third.data, stride) == 0 && timings[1] == third.timing,
+            "remaining event or executed flag changed on refill");
+    Require(queue.Push(third), "could not queue event before frame rollback");
+    queue.SyncFrame(10);
+    Require(queue.Empty(), "frame rollback retained stale events");
+
+    ExtraSelectableList extra;
+    Require(!extra.Add(0, 1, 2) && extra.Count() == 0 && extra.ObjectAt(0) == 0,
+            "null selectable accepted");
+    Require(extra.Add(11, 1, 2) && extra.Add(22, -3, 4) && extra.Add(11, 5, 6) && extra.Add(33, 7, -8),
+            "could not append extra selectables");
+    extra.Detach(11);
+    Require(extra.Count() == 2 && extra.ObjectAt(0) == 22 && extra.ObjectAt(1) == 33 && extra.ObjectAt(2) == 0,
+            "detach left duplicates or changed selectable order");
+    auto const &entries = extra.Entries();
+    Require(entries[0].x == -3 && entries[0].y == 4 && entries[1].x == 7 && entries[1].y == -8,
+            "detach changed selectable coordinates");
+    extra.Clear();
+    Require(extra.Count() == 0 && extra.ObjectAt(0) == 0, "clear retained extra selectables");
+    constexpr auto limit = ExtraSelectableList::MaxExtra;
+    for (std::size_t i = 0; i < limit; ++i)
+        Require(extra.Add(i + 1, 0, 0), "selectable list filled before MaxExtra");
+    Require(!extra.Add(limit + 1, 0, 0) && extra.Count() == limit
+            && extra.ObjectAt(limit - 1) == limit && extra.ObjectAt(limit) == 0,
+            "selectable limit or boundary lookup mismatch");
+}
+
 #ifdef _M_IX86
 struct FixtureDirectory {
     fs::path original = fs::current_path();
@@ -469,6 +758,7 @@ struct FixtureDirectory {
         fs::current_path(original);
         fs::remove(path / L"RA2MD.INI");
         fs::remove(path / L"RA2MO.INI");
+        fs::remove(path / L"RA2ModernMT.ini");
         fs::remove(path);
     }
 };
@@ -476,8 +766,9 @@ struct FixtureDirectory {
 struct Signature {
     unsigned address, size;
     const char *name;
-    std::array<unsigned char, 8> bytes;
+    unsigned char bytes[12];
 };
+static_assert(infantry_draw_hook == 0x5190EBu);
 constexpr Signature signatures[] = {
     {ground_hook,        6, "MTGroundScan",       {0x8B, 0x15, 0x7C, 0xEC, 0xA8, 0x00}},
     {sidebar_hook,       6, "MTSidebarPresent",   {0x8B, 0x0D, 0x00, 0x73, 0x88, 0x00}},
@@ -488,7 +779,31 @@ constexpr Signature signatures[] = {
     {voxel_reset_hook,   5, "MTVoxelCacheReset",  {0xA1, 0x28, 0x14, 0xAC, 0x00}},
     {layer_sort_hook,    7, "MTLayerSort",        {0x8B, 0x45, 0x04, 0x8B, 0x74, 0x98, 0x04}},
     {reveal_area1_hook,  5, "MTRevealArea1",      {0x8B, 0xC6, 0x4E, 0x85, 0xC0}},
-    {reveal_area3_hook,  6, "MTRevealArea3",      {0x8B, 0x44, 0x24, 0x20, 0x8B, 0xC8}}
+    {reveal_area3_hook,  6, "MTRevealArea3",      {0x8B, 0x44, 0x24, 0x20, 0x8B, 0xC8}},
+    {bullet_create_hook, 6, "MTBulletCreateFast", {0x51, 0x53, 0x8D, 0x44, 0x24, 0x04}},
+    {bullet_voxel_hook, 6, "MTBulletDrawVoxel", {0x81, 0xEC, 0xE4, 0x00, 0x00, 0x00}},
+    {bullet_voxel_store_hook, 6, "MTBulletDrawVoxelStore", {0x8B, 0xF0, 0x8B, 0x44, 0x24, 0x10}},
+    {detach_bullet_hook, 5, "MTDetachBulletFast", {0xA1, 0x30, 0xF7, 0xB0, 0x00}},
+    {ionblast_draw_hook, 5, "MTIonBlastDrawAll", {0xA1, 0x28, 0x01, 0xAA, 0x00}},
+    {infantry_draw_hook, 6, "MTInfantryDrawFast", {0x8B, 0x85, 0x74, 0x06, 0x00, 0x00}},
+    {outlist_mission4_hook,  10, "MTOutListMission4",  {0x81, 0x3D, 0xC8, 0x02, 0xA8, 0x00, 0x80, 0x00, 0x00, 0x00}},
+    {outlist_mission6_hook,  10, "MTOutListMission6",  {0x81, 0x3D, 0xC8, 0x02, 0xA8, 0x00, 0x80, 0x00, 0x00, 0x00}},
+    {outlist_techno_hook,    10, "MTOutListTechno",    {0x81, 0x3D, 0xC8, 0x02, 0xA8, 0x00, 0x80, 0x00, 0x00, 0x00}},
+    {queue_ai_normal_hook,    7, "MTQueueAINormal",    {0xF6, 0x05, 0xF8, 0xD5, 0xA8, 0x00, 0x01}},
+    {queue_ai_multi_hook,     5, "MTQueueAIMulti",     {0xE8, 0x23, 0x00, 0x00, 0x00}},
+    {add_selectable_hook,     6, "MTAddSelectable",    {0x8B, 0x81, 0xB0, 0x0D, 0x00, 0x00}},
+    {detach_selectable_hook,  5, "MTDetachSelectable", {0xB8, 0xC8, 0xCE, 0xB0, 0x00}},
+    {rubber_band_extra_hook,  6, "MTRubberBandExtra",  {0x5F, 0x5E, 0x5D, 0x33, 0xC0, 0x5B}},
+    {select_at_extra_hook,    5, "MTSelectAtExtra",    {0x8B, 0x44, 0x24, 0x18, 0x5B}},
+    {select_these_extra_hook,10, "MTSelectTheseExtra", {0x5F, 0x5E, 0x5D, 0xC6, 0x05, 0xF2, 0x2C, 0x82, 0x00, 0x01}},
+    {selectable_count_hook,   6, "MTSelectableCount",  {0x8B, 0x81, 0xB0, 0x0D, 0x00, 0x00}},
+    {selectable_object_hook,  7, "MTSelectableObject", {0x8B, 0x44, 0x24, 0x04, 0x8D, 0x04, 0x40}},
+    {calc_pitch_hook,  7, "MTCalcProjectilePitch", {0x83, 0xEC, 0x08, 0x8D, 0x44, 0x24, 0x14}},
+    {arcing_fire_hook, 6, "MTArcingFireFix",       {0x8B, 0x0D, 0xE0, 0x71, 0x88, 0x00}},
+    {walk_arrive_hook, 9, "MTWalkArrive",    {0x83, 0xF8, 0x11, 0x0F, 0x8D, 0x0C, 0x02, 0x00, 0x00}},
+    {walk_clamp_hook,  7, "MTWalkStepClamp", {0x8B, 0x4D, 0x0C, 0x89, 0x44, 0x24, 0x14}},
+    {mech_arrive_hook, 9, "MTMechArrive",    {0x83, 0xF8, 0x10, 0x0F, 0x8D, 0xC4, 0x02, 0x00, 0x00}},
+    {mech_clamp_hook,  7, "MTMechStepClamp", {0x8B, 0x4B, 0x0C, 0x89, 0x44, 0x24, 0x18}}
 };
 
 struct Interval { unsigned begin, end; };
@@ -581,14 +896,19 @@ void VerifyExternalHookBufferSelfTest() {
     write_rec(1, 0x006F398E, 6);
     Require(CheckExternalHookSection(mock, "mock-clean") == 2, "clean external .syhks00 rejected");
 
-    write_rec(1, dsurface_blit_hook + 4, 5);
-    bool caught = false;
-    try {
-        CheckExternalHookSection(mock, "mock-collide");
-    } catch (const std::runtime_error &) {
-        caught = true;
+    write_rec(0, infantry_draw_hook - 5, 5);
+    write_rec(1, infantry_draw_hook + 6, 5);
+    Require(CheckExternalHookSection(mock, "mock-adjacent") == 2, "adjacent infantry hooks collided");
+    for (unsigned addr : {dsurface_blit_hook + 4u, infantry_draw_hook - 4u, infantry_draw_hook + 5u}) {
+        write_rec(1, addr, 5);
+        bool caught = false;
+        try {
+            CheckExternalHookSection(mock, "mock-collide");
+        } catch (const std::runtime_error &) {
+            caught = true;
+        }
+        Require(caught, "colliding external .syhks00 was not rejected");
     }
-    Require(caught, "colliding external .syhks00 was not rejected");
 }
 
 bool RetailBytes(const fs::path &path) {
@@ -614,11 +934,40 @@ bool RetailBytes(const fs::path &path) {
             Require(off < s.Misc.VirtualSize && sig.size <= s.Misc.VirtualSize - off && off < s.SizeOfRawData
                     && sig.size <= s.SizeOfRawData - off, "hook outside retail .text");
             auto pos = static_cast<std::uint64_t>(s.PointerToRawData) + off;
-            Require(pos + sig.size <= file.size() && !std::memcmp(file.data() + pos, sig.bytes.data(), sig.size),
+            Require(pos + sig.size <= file.size(), "truncated retail hook instructions");
+            // The full .text hash covers the infantry hook, and InspectRetail verifies its surrounding code.
+            Require(sig.size <= sizeof(sig.bytes) && !std::memcmp(file.data() + pos, sig.bytes, sig.size),
                     "retail hook instructions differ");
         }
         Require(s.Misc.VirtualSize <= s.SizeOfRawData && s.PointerToRawData < file.size()
                 && s.Misc.VirtualSize <= file.size() - s.PointerToRawData, "truncated retail code");
+        auto check_return = [&](unsigned address, std::initializer_list<unsigned char> bytes, const char *message) {
+            unsigned const off = address - pe.OptionalHeader.ImageBase - s.VirtualAddress;
+            Require(off < s.Misc.VirtualSize && bytes.size() <= s.Misc.VirtualSize - off,
+                    "return target outside retail .text");
+            Require(std::memcmp(file.data() + s.PointerToRawData + off, bytes.begin(), bytes.size()) == 0, message);
+        };
+        check_return(0x646F4Eu, {0xB0, 0x01, 0x5F, 0x5E, 0x83, 0xC4, 0x70, 0xC2, 0x0C, 0x00},
+                     "MTOutListMission4 return instructions differ");
+        check_return(0x64702Bu, {0xB0, 0x01, 0x5F, 0x5E, 0x83, 0xC4, 0x70, 0xC2, 0x14, 0x00},
+                     "MTOutListMission6 return instructions differ");
+        check_return(0x6FFEADu, {0x5F, 0xB0, 0x01, 0x5E, 0x83, 0xC4, 0x78, 0xC2, 0x04, 0x00},
+                     "MTOutListTechno return instructions differ");
+        check_return(0x6D9F71u, {0xC2, 0x0C, 0x00}, "MTAddSelectable return instructions differ");
+        check_return(0x6DA13Eu, {0x5F, 0x5E, 0x5D, 0xB8, 0x01, 0x00, 0x00, 0x00},
+                     "MTRubberBandExtra return instructions differ");
+        check_return(0x6DC426u, {0xC3}, "MTSelectableCount return instructions differ");
+        check_return(0x6DC43Eu, {0xC2, 0x04, 0x00}, "MTSelectableObject return instructions differ");
+        check_return(0x48A9CAu, {0xC2, 0x14, 0x00}, "MTCalcProjectilePitch return instructions differ");
+        check_return(0x6FF006u, {0x8B, 0x13, 0x8D, 0x44, 0x24, 0x50}, "MTArcingFireFix return instructions differ");
+        check_return(0x75BD79u, {0x8B, 0x11, 0x6A, 0x00, 0xFF, 0x92},
+                     "MTWalkArrive arrival instructions differ");
+        check_return(0x75BF85u, {0x8B, 0x01, 0xFF, 0x90, 0x7C, 0x03, 0x00, 0x00},
+                     "MTWalkArrive movement instructions differ");
+        check_return(0x5B11E6u, {0x8B, 0x11, 0x6A, 0x00, 0xFF, 0x92},
+                     "MTMechArrive arrival instructions differ");
+        check_return(0x5B14AAu, {0x8B, 0x01, 0x68, 0x00, 0x00, 0xF0, 0x3F, 0x6A},
+                     "MTMechArrive movement instructions differ");
         std::uint32_t hash = 2166136261u;
         for (unsigned i = 0; i < s.Misc.VirtualSize; ++i)
             hash = (hash ^ static_cast<unsigned char>(file[s.PointerToRawData + i])) * 16777619u;
@@ -666,12 +1015,41 @@ void RetailBenchmark(const fs::path &path) {
             && original_paths.dsurface_blit && original_paths.xsurface_blit && original_paths.xsurface_fill
             && original_paths.voxel_cache && original_paths.layer_sort && original_paths.fast_sort_y
             && original_paths.reveal_area1 && original_paths.reveal_area3 && original_paths.parallel_sight
-            && !original_paths.owner_check, "retail Stage-4 paths disabled");
+            && original_paths.bullet_voxel_cache && original_paths.detach_bullet_fast && original_paths.ionblast_draw
+            && original_paths.bullet_create_fast && original_paths.infantry_draw_fast && original_paths.zone_filter
+            && original_paths.unlimited_control && original_paths.unlimited_select && original_paths.arcing_fix
+            && original_paths.fast_walk_fix && !original_paths.owner_check, "retail paths disabled");
     Require(hooked_paths.stable && hooked_paths.whole_loop && hooked_paths.sidebar
             && hooked_paths.dsurface_blit && hooked_paths.xsurface_blit && hooked_paths.xsurface_fill
             && hooked_paths.voxel_cache && hooked_paths.layer_sort && hooked_paths.fast_sort_y
-            && hooked_paths.reveal_area1 && hooked_paths.reveal_area3,
+            && hooked_paths.reveal_area1 && hooked_paths.reveal_area3
+            && hooked_paths.bullet_voxel_cache && hooked_paths.detach_bullet_fast && hooked_paths.ionblast_draw
+            && hooked_paths.bullet_create_fast && hooked_paths.infantry_draw_fast && hooked_paths.zone_filter
+            && hooked_paths.unlimited_control && hooked_paths.unlimited_select && hooked_paths.arcing_fix
+            && hooked_paths.fast_walk_fix,
             "installed Syringe hook bytes invalidated InspectRetail split hashes");
+    for (unsigned va : {0x5190DFu, infantry_draw_hook + 6u, 0x519291u})
+        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1u << 18)),
+                "modified infantry code did not disable just the infantry draw hook");
+    Require(inspect_cfg(defaults, 0x56D230u).Mask() == (original_paths.Mask() & ~(1u << 19)),
+            "modified zone lookup did not disable just the zone filter");
+    Require(inspect_cfg(defaults, 0x646E90u).Mask() == (original_paths.Mask() & ~(1u << 20)),
+            "modified mission code did not disable just unlimited control");
+    Require(inspect_cfg(defaults, 0x6D9EF6u).Mask() == (original_paths.Mask() & ~(1u << 21)),
+            "modified selectable code did not disable just unlimited selection");
+    Require(inspect_cfg(defaults, 0x48A8D7u).Mask() == (original_paths.Mask() & ~(1u << 22)),
+            "modified projectile pitch code did not disable just the arcing fix");
+    Require(inspect_cfg(defaults, 0x75BD30u).Mask() == (original_paths.Mask() & ~(1u << 23)),
+            "modified walk code did not disable just the fast walk fix");
+    Require(!inspect_cfg(defaults, bullet_create_hook + 6u).bullet_create_fast,
+            "modified bullet creation code accepted");
+    for (unsigned va : {bullet_voxel_hook + 6u, bullet_voxel_store_hook + 6u, 0x4AF2A0u, 0x753C70u})
+        Require(!inspect_cfg(defaults, va).bullet_voxel_cache, "modified bullet voxel code accepted");
+    for (unsigned va : {0x725917u, detach_bullet_hook + 5u})
+        Require(!inspect_cfg(defaults, va).detach_bullet_fast, "modified detach code accepted");
+    for (unsigned va : {0x53D850u, ionblast_draw_hook + 5u, 0x53D580u})
+        Require(!inspect_cfg(defaults, va).ionblast_draw, "modified ion code accepted");
+    Require(inspect_cfg(defaults, 0x725961u).detach_bullet_fast, "post-detach hook disabled bullet path");
 
     auto scorer_patch = inspect_cfg(defaults, 0x6F7D3D);
     auto layer_patch = inspect_cfg(defaults, 0x6F9D13);
@@ -681,7 +1059,8 @@ void RetailBenchmark(const fs::path &path) {
     auto ares_rev1_patch = inspect_cfg(defaults, 0x5673A0);
     auto ares_rev3_patch = inspect_cfg(defaults, 0x567DA0);
     Require(!scorer_patch.stable && scorer_patch.whole_loop && scorer_patch.sidebar, "patched scorer bypassed");
-    Require(!layer_patch.whole_loop && layer_patch.targeting && layer_patch.sidebar, "patched layer bypassed");
+    Require(!layer_patch.whole_loop && !layer_patch.zone_filter && layer_patch.targeting && layer_patch.sidebar,
+            "patched layer bypassed");
     Require(combat_dmg_patch.whole_loop && combat_dmg_patch.stable, "Combat_Damage hook killed whole_loop");
     Require(ext_text_patch.whole_loop && ext_text_patch.stable, "external .text hook killed stable path");
     Require(!ares_sort_patch.layer_sort && ares_sort_patch.voxel_cache, "LayerClass::Sort entry hook not detected");
@@ -695,7 +1074,11 @@ void RetailBenchmark(const fs::path &path) {
     auto gated = inspect_cfg(no_render, 0);
     Require(!gated.targeting && !gated.sidebar && !gated.dsurface_blit && !gated.xsurface_blit
             && !gated.xsurface_fill && !gated.voxel_cache && !gated.layer_sort && !gated.parallel_sight
-            && gated.reveal_area1 && gated.reveal_area3, "subsystem INI gating mismatch");
+            && !gated.bullet_voxel_cache && !gated.detach_bullet_fast && !gated.ionblast_draw
+            && !gated.bullet_create_fast && !gated.infantry_draw_fast && !gated.zone_filter
+            && gated.reveal_area1 && gated.reveal_area3 && gated.unlimited_control && gated.unlimited_select
+            && gated.arcing_fix && gated.fast_walk_fix,
+            "subsystem INI gating mismatch");
 
     using Unit = MockRetailTechno;
     using IsAlly = bool (__thiscall *)(const void *, Unit *);
@@ -801,7 +1184,8 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         return off < nt->OptionalHeader.SizeOfImage && len <= nt->OptionalHeader.SizeOfImage - off
             && !std::memcmp(p, expected, len);
     };
-    unsigned found = 0, hosts = 0;
+    std::uint64_t found = 0;
+    unsigned hosts = 0;
     auto sections = IMAGE_FIRST_SECTION(nt);
     for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         const auto &s = sections[i];
@@ -824,7 +1208,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
                 regs.origin = sig->address;
                 Require(reinterpret_cast<unsigned (__cdecl *)(SyringeRegisters *)>(entry)(&regs) == 0,
                         "hook touched non-game process");
-                unsigned bit = 1u << (sig - signatures);
+                std::uint64_t const bit = 1ull << (sig - signatures);
                 Require(!(found & bit), "duplicate hook");
                 found |= bit;
                 for (auto v : protected_sites)
@@ -836,7 +1220,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
             }
         }
     }
-    constexpr unsigned expected_mask = (1u << std::size(signatures)) - 1u;
+    constexpr std::uint64_t expected_mask = (1ull << std::size(signatures)) - 1ull;
     Require(found == expected_mask && hosts == 1, "missing Syringe sections or descriptors");
     for (auto name : {"ESPModification", "ZFPreservation", "ReladdrInstructionFixup"}) {
         auto flag = reinterpret_cast<const bool *>(GetProcAddress(handle, name));
@@ -890,7 +1274,10 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         expected.sidebar = expected.dsurface_blit = expected.xsurface_blit = expected.xsurface_fill = true;
         expected.voxel_cache = expected.layer_sort = expected.fast_sort_y = true;
         expected.reveal_area1 = expected.reveal_area3 = expected.parallel_sight = true;
-        Require(inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
+        expected.bullet_voxel_cache = expected.detach_bullet_fast = expected.ionblast_draw = true;
+        expected.bullet_create_fast = expected.infantry_draw_fast = expected.zone_filter = true;
+        expected.unlimited_control = expected.unlimited_select = expected.arcing_fix = expected.fast_walk_fix = true;
+        Require(expected.Mask() == 0xFFFFFDu && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
                 "DLL MTSyringeInspectModule disabled retail gamemd.exe features");
         Require(inspect_mod(mapped_base, 123) == 0, "DLL MTSyringeInspectModule accepted wrong file size");
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableMultithreadedRender", L"false", L".\\RA2MD.INI") != FALSE,
@@ -899,8 +1286,33 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         no_render_expected.sidebar = no_render_expected.dsurface_blit = no_render_expected.xsurface_blit = false;
         no_render_expected.xsurface_fill = no_render_expected.voxel_cache = no_render_expected.layer_sort = false;
         no_render_expected.fast_sort_y = false;
-        Require(inspect_mod(mapped_base, disk_bytes) == no_render_expected.Mask(),
+        no_render_expected.bullet_voxel_cache = no_render_expected.ionblast_draw = no_render_expected.infantry_draw_fast = false;
+        Require((no_render_expected.Mask() & (1u << 17)) != 0
+                && inspect_mod(mapped_base, disk_bytes) == no_render_expected.Mask(),
                 "DLL MTSyringeInspectModule ignored RA2MD.INI render gate");
+        fs::remove(L".\\RA2MD.INI");
+        auto check_gate = [&](const wchar_t *key, unsigned bit) {
+            Require(WritePrivateProfileStringW(L"MultiThreading", key, L"false", L".\\RA2MD.INI") != FALSE,
+                    "individual hook INI write failed");
+            Require(inspect_mod(mapped_base, disk_bytes) == (expected.Mask() & ~(1u << bit)),
+                    "individual hook INI gate mismatch");
+            fs::remove(L".\\RA2MD.INI");
+        };
+        check_gate(L"EnableSyringeBulletVoxelCache", 14);
+        check_gate(L"EnableSyringeDetachBulletFast", 15);
+        check_gate(L"EnableSyringeIonBlastDraw", 16);
+        check_gate(L"EnableSyringeBulletCreateFast", 17);
+        check_gate(L"EnableInfantryDrawFast", 18);
+        check_gate(L"EnableUnlimitedControl", 20);
+        check_gate(L"EnableUnlimitedSelect", 21);
+        check_gate(L"EnableArcingFix", 22);
+        check_gate(L"EnableFastWalkFix", 23);
+        Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"true", L".\\RA2MD.INI") != FALSE
+                && WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"false", L".\\RA2ModernMT.ini") != FALSE,
+                "arcing fix INI writes failed");
+        Require(inspect_mod(mapped_base, disk_bytes) == (expected.Mask() & ~(1u << 22)),
+                "RA2ModernMT.ini did not override RA2MD.INI");
+        fs::remove(L".\\RA2ModernMT.ini");
         fs::remove(L".\\RA2MD.INI");
         FreeLibrary(mapped);
     }
@@ -924,6 +1336,11 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         Presentation();
         SurfaceBlitAndFill();
         VoxelCacheAndSort();
+        BulletVoxels();
+        ArcingBallistics();
+        FastWalkMovement();
+        IonBlasts();
+        UnlimitedControlAndSelect();
 #ifdef _M_IX86
         if (argc >= 3) {
             std::vector<fs::path> ext;

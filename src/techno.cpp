@@ -43,6 +43,8 @@
 #include "mt_pathfind.h"
 #include "ra2_ext_host.h"
 #include "mt_render.h"
+#include <algorithm>
+#include <cmath>
 #include <typeinfo>
 #endif
 #include "dsurface.h"
@@ -2448,7 +2450,7 @@ void TechnoClass::AI(void)
 	CellClass & cover = Map[cell];
 	bool all_native_occupiers = native_kind != RTTI_NONE;
 	for (ObjectClass const * occ = cover.OccupierPtr; all_native_occupiers && occ != NULL; occ = occ->Next) {
-		if (occ != this && !MTCombat::Is_Native_Unit(*occ)) {
+		if (occ != this && !MTCombat::Is_Native_Ground_Occupier(*occ)) {
 			all_native_occupiers = false;
 		}
 	}
@@ -4737,6 +4739,9 @@ BulletClass * TechnoClass::Fire_At(AbstractClass * target, int which)
 			WeaponTypeClass * bweapon = bullet->Get_Weapon_Type();
 			if (tarcom != NULL && bweapon != NULL) {
 				tarcom->EstimatedHealth -= Estimate_Damage(tarcom, bweapon);
+#ifdef RA2_MODERN_BUILD
+				MTCombat::Notify_Target_Mutated(tarcom);
+#endif
 			}
 		}
 
@@ -4796,14 +4801,64 @@ BulletClass * TechnoClass::Fire_At(AbstractClass * target, int which)
 
 		DirType pitch(0x3FFF);
 		bool valid_arc = true;
+#ifdef RA2_MODERN_BUILD
+		bool skip_set_pitch = false;
+#endif
 		if (bullet->Class->IsArcing) {
 			double gravity = Rule->Gravity;
 			if (bullet->Class->IsFloater) {
 				gravity = Get_Floater_Gravity();
 			}
 
+#ifdef RA2_MODERN_BUILD
+			if (segments == 0 && btype->ROT == 0 && !btype->Vertical && !btype->IsDropping) {
+				double const dx = double(displacement.X), dy = double(displacement.Y), dz = double(displacement.Z);
+				double const d = std::hypot(dx, dy);
+				double const speed = double((std::max)(1, max_speed));
+				if (gravity <= 1e-6) {
+					double const length = std::hypot(d, dz);
+					double const scale = length > 0.0 ? speed / length : 0.0;
+					velocity.Set(dx * scale, dy * scale, dz * scale);
+				} else if (d < 1e-3) {
+					velocity.Set(0.0, 0.0, (std::max)(speed,
+						std::sqrt((std::max)(0.0, 2.0 * gravity * (std::max)(0.0, dz))) + gravity));
+				} else {
+					double vsq = speed * speed;
+					double const min_vsq = gravity * (dz + std::hypot(d, dz)) * 1.08;
+					if (vsq < min_vsq) vsq = min_vsq;
+
+					double const disc = (std::max)(0.0, vsq * vsq - 2.0 * vsq * dz * gravity - gravity * gravity * d * d);
+					double const base = vsq - gravity * dz;
+					double const t2 = 2.0 * (Should_Use_High_Arc(which) ? (base + std::sqrt(disc)) : (base - std::sqrt(disc)))
+						/ (gravity * gravity);
+					double t_real = std::sqrt((std::max)(1.0, t2));
+					if (dz > 0.0) {
+						// Uphill shots should reach the target while descending.
+						double const n_desc = 0.5 * (1.0 + std::sqrt(1.0 + 8.0 * dz / gravity));
+						double const margin = (std::min)(3.0, (std::max)(1.5, 0.25 * n_desc));
+						if (t_real < n_desc + margin) t_real = n_desc + margin;
+					}
+
+					int const n = (std::max)(1, static_cast<int>(std::llround(t_real)));
+					double vx = std::floor(dx / n + 0.5), vy = std::floor(dy / n + 0.5);
+					if (vx == 0.0 && vy == 0.0) {
+						vx = dx / n;
+						vy = dy / n;
+					}
+					// Ballistic_Move applies gravity before each position update.
+					double const vz = dz / n + 0.5 * gravity * (n + 1);
+					velocity.Set(vx, vy, vz);
+				}
+				valid_arc = true;
+				skip_set_pitch = true;
+			} else {
+				int planar = Point2D(displacement).Length();
+				valid_arc = Calculate_Projectile_Pitch(Should_Use_High_Arc(which), max_speed, planar, displacement.Z, gravity, pitch);
+			}
+#else
 			int planar = Point2D(displacement).Length();
 			valid_arc = Calculate_Projectile_Pitch(Should_Use_High_Arc(which), max_speed, planar, displacement.Z, gravity, pitch);
+#endif
 		} else if (bullet->Class->IsVoxel) {
 			if (target->Center_Coord().Z < Center_Coord().Z) {
 				pitch = DirType(DIR_S);
@@ -4836,7 +4891,13 @@ BulletClass * TechnoClass::Fire_At(AbstractClass * target, int which)
 			}
 		}
 
+#ifdef RA2_MODERN_BUILD
+		if (!skip_set_pitch) {
+			velocity.Set_Pitch(pitch);
+		}
+#else
 		velocity.Set_Pitch(pitch);
+#endif
 
 		if (valid_arc) {
 			if (!bullet->Unlimbo(fire_coord, velocity)) {
@@ -8711,6 +8772,9 @@ bool TechnoClass::Target_Something_Nearby(Coord const & coord, ThreatType threat
 			WeaponTypeClass const * wp = Get_Class_Weapon_Data(weapon)->Weapon;
 			if (target != NULL && wp != NULL && !wp->Bullet->IsInaccurate) {
 				target->EstimatedHealth -= Estimate_Damage(target, wp);
+#ifdef RA2_MODERN_BUILD
+				MTCombat::Notify_Target_Mutated(target);
+#endif
 			}
 		}
 	}

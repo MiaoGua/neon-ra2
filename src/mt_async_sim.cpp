@@ -9,6 +9,7 @@
 #include "mt_interp.h"
 #include "mt_render.h"
 #include "mt_runtime.h"
+#include "mt_stage_prof.h"
 
 #include "_convert.h"
 #include "_keyboar.h"
@@ -53,9 +54,13 @@
 #include <mmsystem.h>
 #include <mutex>
 #include <objbase.h>
+#include <optional>
 #include <thread>
 #include <vector>
 #include <windowsx.h>
+#if defined(_M_X64) || defined(_M_IX86)
+#include <emmintrin.h>
+#endif
 
 extern bool Chrono_Effect_Overrides_Display(void);
 extern bool __fastcall Planning_Active(void);
@@ -236,12 +241,190 @@ bool Present_Visible_Surface_Region(Surface & vis_surface, Rect const & dirty_re
 	return ModernPresenter::Present(pixels, pitch, &win_dirty);
 }
 
+class TrackedHudSurface final : public DSurface
+{
+	mutable bool Touched{false};
+	mutable bool InternalAccess{false};
+
+public:
+	TrackedHudSurface(int w, int h) : DSurface(w, h) {}
+
+	void Reset_Touched(void) const noexcept { Touched = false; }
+	bool Was_Touched(void) const noexcept { return Touched; }
+
+	struct InternalScope {
+		TrackedHudSurface const & Target;
+		bool const Previous;
+
+		explicit InternalScope(TrackedHudSurface const & target) noexcept
+			: Target(target), Previous(target.InternalAccess)
+		{
+			Target.InternalAccess = true;
+		}
+		~InternalScope(void) { Target.InternalAccess = Previous; }
+		InternalScope(InternalScope const &) = delete;
+		InternalScope & operator=(InternalScope const &) = delete;
+	};
+
+	void * Lock(Point2D point = Point2D(0, 0)) const override
+	{
+		if (!InternalAccess) Touched = true;
+		return DSurface::Lock(point);
+	}
+
+	bool Blit_From(Rect const & dclip, Rect const & dest, Surface const & source,
+		Rect const & sclip, Rect const & src, bool trans = false, bool unknown = true) override
+	{
+		if (!InternalAccess) Touched = true;
+		return DSurface::Blit_From(dclip, dest, source, sclip, src, trans, unknown);
+	}
+
+	bool Blit_From(Rect const & dest, Surface const & source, Rect const & src,
+		bool trans = false, bool unknown = true) override
+	{
+		if (!InternalAccess) Touched = true;
+		return DSurface::Blit_From(dest, source, src, trans, unknown);
+	}
+
+	bool Blit_From(Surface const & source, bool trans = false, bool unknown = true) override
+	{
+		if (!InternalAccess) Touched = true;
+		return DSurface::Blit_From(source, trans, unknown);
+	}
+
+	bool Fill_Rect(Rect const & rect, int color) override
+	{
+		if (!InternalAccess) Touched = true;
+		return DSurface::Fill_Rect(rect, color);
+	}
+
+	bool Fill_Rect(Rect const & clip, Rect const & rect, int color) override
+	{
+		if (!InternalAccess) Touched = true;
+		return DSurface::Fill_Rect(clip, rect, color);
+	}
+
+	bool Fill(int color) override
+	{
+		if (!InternalAccess) Touched = true;
+		return XSurface::Fill(color);
+	}
+
+	bool Fill_Rect_Trans(Rect const & rect, RGBClass const & color, unsigned int opacity) override
+	{
+		if (!InternalAccess) Touched = true;
+		return DSurface::Fill_Rect_Trans(rect, color, opacity);
+	}
+
+	bool Draw_Ellipse(Point2D point, int radius_x, int radius_y, Rect clip, int color) override
+	{
+		if (!InternalAccess) Touched = true;
+		return XSurface::Draw_Ellipse(point, radius_x, radius_y, clip, color);
+	}
+
+	bool Put_Pixel(Point2D const & point, int color) override
+	{
+		if (!InternalAccess) Touched = true;
+		return XSurface::Put_Pixel(point, color);
+	}
+
+	bool Put_Pixel_Clip(Point2D const & point, int color, Rect const & rect) override
+	{
+		if (!InternalAccess) Touched = true;
+		return XSurface::Put_Pixel_Clip(point, color, rect);
+	}
+
+	bool Draw_Line(Point2D const & start, Point2D const & end, int color) override
+	{
+		if (!InternalAccess) Touched = true;
+		return XSurface::Draw_Line(start, end, color);
+	}
+
+	bool Draw_Line(Rect const & clip, Point2D const & start, Point2D const & end, int color) override
+	{
+		if (!InternalAccess) Touched = true;
+		return XSurface::Draw_Line(clip, start, end, color);
+	}
+
+	bool Draw_Depth_Shaded_Line(Rect const & clip, Point2D const & start, Point2D const & end,
+		unsigned color, int start_depth, int end_depth, bool write_depth = false) override
+	{
+		if (!InternalAccess) Touched = true;
+		return DSurface::Draw_Depth_Shaded_Line(clip, start, end, color, start_depth, end_depth, write_depth);
+	}
+
+	bool Draw_Depth_Glow_Line(Rect const & clip, Point2D const & start, Point2D const & end,
+		int glow_strength, int start_depth, int end_depth, bool write_depth = false) override
+	{
+		if (!InternalAccess) Touched = true;
+		return DSurface::Draw_Depth_Glow_Line(clip, start, end, glow_strength, start_depth, end_depth, write_depth);
+	}
+
+	bool Draw_Depth_Antialiased_Line(Rect const & clip, Point2D const & start, Point2D const & end,
+		RGBClass & color, int start_depth, int end_depth, bool write_depth,
+		bool blend_red, bool blend_green, bool blend_blue, float intensity) override
+	{
+		if (!InternalAccess) Touched = true;
+		return DSurface::Draw_Depth_Antialiased_Line(clip, start, end, color, start_depth, end_depth,
+			write_depth, blend_red, blend_green, blend_blue, intensity);
+	}
+
+	bool DrawRGBMultiplyingLine(Rect const & clip, Point2D const & start, Point2D const & end,
+		RGBClass const & color, float intensity, int start_depth, int end_depth) override
+	{
+		if (!InternalAccess) Touched = true;
+		return DSurface::DrawRGBMultiplyingLine(clip, start, end, color, intensity, start_depth, end_depth);
+	}
+
+	bool Plot_Line(Rect const & area, Point2D & start, Point2D & end, void (*drawer_callback)(Point2D const &)) override
+	{
+		if (!InternalAccess) Touched = true;
+		return XSurface::Plot_Line(area, start, end, drawer_callback);
+	}
+
+	int Draw_Dashed_Line(Point2D const & start, Point2D const & end, unsigned color, bool pattern[], int offset) override
+	{
+		if (!InternalAccess) Touched = true;
+		return XSurface::Draw_Dashed_Line(start, end, color, pattern, offset);
+	}
+
+	int Draw_Masked_Dashed_Line(Point2D const & start, Point2D const & end, unsigned color,
+		bool pattern[], int offset, bool draw_on_zero_alpha) override
+	{
+		if (!InternalAccess) Touched = true;
+		return DSurface::Draw_Masked_Dashed_Line(start, end, color, pattern, offset, draw_on_zero_alpha);
+	}
+
+	bool Draw_Masked_Line(Point2D const & start, Point2D const & end, unsigned color, bool draw_on_zero_alpha) override
+	{
+		if (!InternalAccess) Touched = true;
+		return DSurface::Draw_Masked_Line(start, end, color, draw_on_zero_alpha);
+	}
+
+	bool Draw_Rect(Rect const & rect, int color) override
+	{
+		if (!InternalAccess) Touched = true;
+		return XSurface::Draw_Rect(rect, color);
+	}
+
+	bool Draw_Rect(Rect const & clip, Rect const & rect, int color) override
+	{
+		if (!InternalAccess) Touched = true;
+		return XSurface::Draw_Rect(clip, rect, color);
+	}
+};
+
 struct HudPatchSpan {
 	std::int16_t Y{0};
 	std::int16_t X{0};
 	std::uint16_t Len{0};
 	bool WorldAnchored{false};
 	std::uint32_t PixelOffset{0};
+};
+
+struct HudStrip {
+	std::vector<HudPatchSpan> Spans;
+	std::vector<std::uint16_t> Pixels;
 };
 
 struct AsyncPanHistoryCache {
@@ -252,17 +435,32 @@ struct AsyncPanHistoryCache {
 	Point2D AnchoredTacPixel{0, 0};
 	bool Valid{false};
 	std::vector<std::uint16_t> Pixels;
+	std::vector<std::uint16_t> ShiftScratch;
+	Surface const * CachedTilePtr{nullptr};
+	std::uint64_t CachedTileAllocId{0};
+	std::uint64_t CachedTileGen{0};
 
 	void Clear(void)
 	{
 		Valid = false;
+		CachedTilePtr = nullptr;
+		CachedTileAllocId = 0;
+		CachedTileGen = 0;
 	}
 
-	void Update_From_Tile_Surface(Surface & tile_surf, Rect const & src_tac_rect, Point2D const & tac_pixel)
+	void Update_From_Tile_Surface(Surface & tile_surf, Rect const & src_tac_rect, Point2D const & tac_pixel,
+		bool skip_if_unchanged, std::uint64_t tile_gen)
 	{
 		Rect const area = Intersect(src_tac_rect, tile_surf.Get_Rect());
 		if (!area.Is_Valid() || tile_surf.Bytes_Per_Pixel() != 2) {
-			Valid = false;
+			Clear();
+			return;
+		}
+		std::uint64_t const alloc_id = MT_Get_Surface_Alloc_Id(&tile_surf);
+		if (skip_if_unchanged && Valid && TacWidth == area.Width && TacHeight == area.Height
+			&& AnchoredTacPixel == tac_pixel && CachedTilePtr == &tile_surf
+			&& CachedTileAllocId == alloc_id && CachedTileGen == tile_gen) {
+			MTStageProf::Add_Counter(MTProfCounter::PanHistorySkipped);
 			return;
 		}
 		int const cw = area.Width + PAN_HISTORY_MARGIN_X * 2;
@@ -275,6 +473,7 @@ struct AsyncPanHistoryCache {
 			CacheWidth = cw;
 			CacheHeight = ch;
 			Pixels.assign(static_cast<std::size_t>(cw) * ch, 0u);
+			ShiftScratch.resize(Pixels.size());
 			need_full_clear = true;
 		}
 
@@ -284,22 +483,25 @@ struct AsyncPanHistoryCache {
 			if (std::abs(dx) >= cw || std::abs(dy) >= ch || std::abs(dx) > 256 || std::abs(dy) > 256) {
 				std::fill(Pixels.begin(), Pixels.end(), static_cast<std::uint16_t>(0));
 			} else if (dx != 0 || dy != 0) {
-				std::vector<std::uint16_t> shifted(static_cast<std::size_t>(cw) * ch, 0u);
 				int const copy_w = cw - std::abs(dx);
-				int const copy_h = ch - std::abs(dy);
 				int const src_x = (dx > 0) ? dx : 0;
 				int const dst_x = (dx < 0) ? -dx : 0;
-				int const src_y = (dy > 0) ? dy : 0;
-				int const dst_y = (dy < 0) ? -dy : 0;
-				if (copy_w > 0 && copy_h > 0) {
-					for (int y = 0; y < copy_h; ++y) {
-						std::memcpy(
-							shifted.data() + static_cast<std::size_t>(dst_y + y) * cw + dst_x,
-							Pixels.data() + static_cast<std::size_t>(src_y + y) * cw + src_x,
+				MTRuntime::Render_Parallel_For(ch, 32, [&](int y0, int y1, int) {
+					for (int y = y0; y < y1; ++y) {
+						auto * dst = ShiftScratch.data() + static_cast<std::size_t>(y) * cw;
+						int const sy = y + dy;
+						if (sy < 0 || sy >= ch) {
+							std::fill(dst, dst + cw, static_cast<std::uint16_t>(0));
+							continue;
+						}
+						std::fill(dst, dst + dst_x, static_cast<std::uint16_t>(0));
+						std::memcpy(dst + dst_x,
+							Pixels.data() + static_cast<std::size_t>(sy) * cw + src_x,
 							static_cast<std::size_t>(copy_w) * sizeof(std::uint16_t));
+						std::fill(dst + dst_x + copy_w, dst + cw, static_cast<std::uint16_t>(0));
 					}
-				}
-				Pixels.swap(shifted);
+				});
+				Pixels.swap(ShiftScratch);
 			}
 		} else {
 			std::fill(Pixels.begin(), Pixels.end(), static_cast<std::uint16_t>(0));
@@ -307,19 +509,30 @@ struct AsyncPanHistoryCache {
 
 		void const * src_ptr = tile_surf.Lock(area.Top_Left());
 		if (src_ptr == nullptr) {
-			Valid = false;
+			Clear();
 			return;
 		}
 		int const src_pitch = tile_surf.Stride();
 		auto const * src_bytes = static_cast<unsigned char const *>(src_ptr);
-		for (int y = 0; y < area.Height; ++y) {
-			std::memcpy(
-				Pixels.data() + static_cast<std::size_t>(PAN_HISTORY_MARGIN_Y + y) * cw + PAN_HISTORY_MARGIN_X,
-				src_bytes + static_cast<std::ptrdiff_t>(y) * src_pitch,
-				static_cast<std::size_t>(area.Width) * sizeof(std::uint16_t));
+		auto copy_rows = [&](int y0, int y1, int) {
+			for (int y = y0; y < y1; ++y) {
+				std::memcpy(
+					Pixels.data() + static_cast<std::size_t>(PAN_HISTORY_MARGIN_Y + y) * cw + PAN_HISTORY_MARGIN_X,
+					src_bytes + static_cast<std::ptrdiff_t>(y) * src_pitch,
+					static_cast<std::size_t>(area.Width) * sizeof(std::uint16_t));
+			}
+		};
+		if (area.Height >= 32 && static_cast<std::size_t>(area.Width) * area.Height >= 131072) {
+			MTRuntime::Render_Parallel_For(area.Height, 32, copy_rows);
+		} else {
+			copy_rows(0, area.Height, 0);
 		}
 		tile_surf.Unlock();
+		MTStageProf::Add_Counter(MTProfCounter::PanHistoryCopied);
 		AnchoredTacPixel = tac_pixel;
+		CachedTilePtr = &tile_surf;
+		CachedTileAllocId = alloc_id;
+		CachedTileGen = tile_gen;
 		Valid = true;
 	}
 
@@ -669,9 +882,18 @@ struct SimHostState {
 	LONGLONG NextSubframeQpc{0};
 	LONGLONG LastCameraUpdateQpc{0};
 	double EwmaTickMs{33.333};
+	double EwmaSimMs{16.0};
+	double EwmaSubframeMs{4.0};
+	LONGLONG SimLoanStartQpc{0};
 	bool TickPresentedAtLeastOnce{true};
 
 	bool CommittedRenderActive{false};
+	bool BackgroundPassReported{false};
+	bool BackgroundTileModified{true};
+	bool BackgroundCameraScrolled{false};
+	int CameraScrolledRecently{0};
+	bool PanHistoryDeferred{false};
+	std::uint64_t TileModifiedGeneration{1};
 	bool InCommittedRenderBracket{false};
 	bool OptionAArmedThisRender{false};
 	bool OptionAActiveForLoan{false};
@@ -741,10 +963,10 @@ struct SimHostState {
 	std::unique_ptr<DSurface> SubframeCompose;
 	int SubframeComposeW{0};
 	int SubframeComposeH{0};
-	std::unique_ptr<DSurface> HudScratch;
+	std::unique_ptr<TrackedHudSurface> HudScratch;
 	int HudScratchW{0};
 	int HudScratchH{0};
-	std::vector<int> DirtyHudRows;
+	std::vector<HudStrip> HudStrips;
 	std::vector<HudPatchSpan> HudSpans;
 	std::vector<std::uint16_t> HudPixels;
 
@@ -1157,6 +1379,7 @@ struct SimHostState {
 		SuppressCurrentCommittedBlit = false;
 		MTRenderQueue::Clear_Async_Snapshot();
 		PanHistory.Clear();
+		PanHistoryDeferred = false;
 		OptionBFallback.Valid = false;
 		CommandBarStrip.Valid = false;
 		HudSpans.clear();
@@ -1221,6 +1444,7 @@ struct SimHostState {
 			SuppressCurrentCommittedBlit = false;
 			MTRenderQueue::Clear_Async_Snapshot();
 			PanHistory.Clear();
+			PanHistoryDeferred = false;
 			HudSpans.clear();
 			HudPixels.clear();
 			if (VisibleSurface != nullptr) {
@@ -1676,6 +1900,8 @@ struct SimHostState {
 	void Reset_Transient_Caches(bool free_buffers)
 	{
 		MTRenderQueue::Clear_Async_Snapshot();
+		PanHistoryDeferred = false;
+		CameraScrolledRecently = 0;
 		OptionAArmedThisRender = false;
 		OptionAActiveForLoan = false;
 		SuppressCurrentCommittedBlit = false;
@@ -1695,7 +1921,6 @@ struct SimHostState {
 		ForcedInputLockForTest = false;
 		HudSpans.clear();
 		HudPixels.clear();
-		DirtyHudRows.clear();
 		AsyncInputQueue.clear();
 		AsyncTransportQueue.clear();
 		BandState = {};
@@ -1713,6 +1938,7 @@ struct SimHostState {
 			HudScratch.reset();
 			HudScratchW = 0;
 			HudScratchH = 0;
+			HudStrips.clear();
 			PanHistory = {};
 			CommandBarStrip = {};
 			OptionBFallback = {};
@@ -1728,44 +1954,37 @@ struct SimHostState {
 			return;
 		}
 		if (!HudScratch || HudScratchW != w || HudScratchH != h) {
-			HudScratch = std::make_unique<DSurface>(w, h);
+			HudScratch = std::make_unique<TrackedHudSurface>(w, h);
 			HudScratchW = w;
 			HudScratchH = h;
+			TrackedHudSurface::InternalScope internal(*HudScratch);
 			void * ptr = HudScratch->Lock(Point2D(0, 0));
 			if (ptr != nullptr) {
 				int const pitch = HudScratch->Stride();
 				auto * bytes = static_cast<unsigned char *>(ptr);
-				for (int y = 0; y < h; ++y) {
-					auto * row = reinterpret_cast<std::uint16_t *>(bytes + static_cast<std::ptrdiff_t>(y) * pitch);
-					std::fill(row, row + w, HUD_KEY_COLOR);
-				}
-				HudScratch->Unlock();
-			}
-			DirtyHudRows.clear();
-			return;
-		}
-		if (!DirtyHudRows.empty()) {
-			void * ptr = HudScratch->Lock(Point2D(0, 0));
-			if (ptr != nullptr) {
-				int const pitch = HudScratch->Stride();
-				auto * bytes = static_cast<unsigned char *>(ptr);
-				for (int const y : DirtyHudRows) {
-					if (y >= 0 && y < h) {
+				auto fill_rows = [&](int y0, int y1, int) {
+					for (int y = y0; y < y1; ++y) {
 						auto * row = reinterpret_cast<std::uint16_t *>(bytes + static_cast<std::ptrdiff_t>(y) * pitch);
 						std::fill(row, row + w, HUD_KEY_COLOR);
 					}
+				};
+				if (static_cast<std::size_t>(w) * h >= 131072) {
+					MTRuntime::Render_Parallel_For(h, 32, fill_rows);
+				} else {
+					fill_rows(0, h, 0);
 				}
 				HudScratch->Unlock();
 			}
-			DirtyHudRows.clear();
 		}
 	}
 
 	void Extract_Hud_Scratch_Spans(bool world_anchored)
 	{
-		if (!HudScratch || HudScratchW <= 0 || HudScratchH <= 0) {
+		if (!HudScratch || !HudScratch->Was_Touched() || HudScratchW <= 0 || HudScratchH <= 0) {
 			return;
 		}
+		MTStageProf::Add_Counter(world_anchored ? MTProfCounter::Hud1Touched : MTProfCounter::Hud2Touched);
+		TrackedHudSurface::InternalScope internal(*HudScratch);
 		void * ptr = HudScratch->Lock(Point2D(0, 0));
 		if (ptr == nullptr) {
 			return;
@@ -1774,16 +1993,68 @@ struct SimHostState {
 		auto * bytes = static_cast<unsigned char *>(ptr);
 		int const w = HudScratchW;
 		int const h = HudScratchH;
+		auto scan_rows = [&](int y0, int y1, auto & spans, auto & pixels) {
+			Scan_Hud_Rows(bytes, pitch, w, y0, y1, world_anchored, spans, pixels);
+		};
+		int num_chunks = 1;
+		if (static_cast<std::size_t>(w) * h >= 131072 && MTRuntime::Is_Render_Pool_Active()
+			&& !MTRuntime::In_Parallel_Region() && MTRuntime::Render_Worker_Count() > 1) {
+			num_chunks = std::min({h, std::max(2, h / 64), static_cast<int>(MTRuntime::Render_Worker_Count()) * 2});
+		}
+		if (num_chunks == 1) {
+			scan_rows(0, h, HudSpans, HudPixels);
+		} else {
+			if (HudStrips.size() < static_cast<std::size_t>(num_chunks)) {
+				HudStrips.resize(num_chunks);
+			}
+			MTRuntime::Render_Parallel_For(num_chunks, 1, [&](int begin, int end, int) {
+				for (int i = begin; i < end; ++i) {
+					auto & strip = HudStrips[i];
+					strip.Spans.clear();
+					strip.Pixels.clear();
+					scan_rows(i * h / num_chunks, (i + 1) * h / num_chunks, strip.Spans, strip.Pixels);
+				}
+			});
+			for (int i = 0; i < num_chunks; ++i) {
+				auto const & strip = HudStrips[i];
+				auto const base = static_cast<std::uint32_t>(HudPixels.size());
+				HudPixels.insert(HudPixels.end(), strip.Pixels.begin(), strip.Pixels.end());
+				for (auto span : strip.Spans) {
+					span.PixelOffset += base;
+					HudSpans.push_back(span);
+				}
+			}
+		}
+		HudScratch->Unlock();
+		HudScratch->Reset_Touched();
+	}
+
+	static void Scan_Hud_Rows(unsigned char * bytes, int pitch, int w, int y0, int y1, bool world_anchored,
+		std::vector<HudPatchSpan> & spans, std::vector<std::uint16_t> & pixels)
+	{
+#if defined(_M_X64) || defined(_M_IX86)
+		__m128i const key8 = _mm_set1_epi16(static_cast<short>(HUD_KEY_COLOR));
+#else
 		std::uint64_t constexpr key4 =
 			(static_cast<std::uint64_t>(HUD_KEY_COLOR) << 48)
 			| (static_cast<std::uint64_t>(HUD_KEY_COLOR) << 32)
 			| (static_cast<std::uint64_t>(HUD_KEY_COLOR) << 16)
 			| static_cast<std::uint64_t>(HUD_KEY_COLOR);
+#endif
 
-		for (int y = 0; y < h; ++y) {
+		for (int y = y0; y < y1; ++y) {
 			auto * row = reinterpret_cast<std::uint16_t *>(bytes + static_cast<std::ptrdiff_t>(y) * pitch);
 			int x = 0;
 			while (x < w) {
+#if defined(_M_X64) || defined(_M_IX86)
+				while (x + 8 <= w) {
+					__m128i const block = _mm_loadu_si128(reinterpret_cast<__m128i const *>(row + x));
+					if (_mm_movemask_epi8(_mm_cmpeq_epi16(block, key8)) != 0xFFFF) {
+						break;
+					}
+					x += 8;
+				}
+#else
 				while (x + 4 <= w) {
 					std::uint64_t word;
 					std::memcpy(&word, row + x, sizeof(word));
@@ -1792,6 +2063,7 @@ struct SimHostState {
 					}
 					x += 4;
 				}
+#endif
 				while (x < w && row[x] == HUD_KEY_COLOR) {
 					++x;
 				}
@@ -1808,17 +2080,12 @@ struct SimHostState {
 				span.X = static_cast<std::int16_t>(run_x);
 				span.Len = static_cast<std::uint16_t>(run_len);
 				span.WorldAnchored = world_anchored;
-				span.PixelOffset = static_cast<std::uint32_t>(HudPixels.size());
-				HudPixels.resize(HudPixels.size() + static_cast<std::size_t>(run_len));
-				std::memcpy(
-					HudPixels.data() + span.PixelOffset,
-					row + run_x,
-					static_cast<std::size_t>(run_len) * sizeof(std::uint16_t));
-				HudSpans.push_back(span);
+				span.PixelOffset = static_cast<std::uint32_t>(pixels.size());
+				pixels.insert(pixels.end(), row + run_x, row + x);
+				spans.push_back(span);
 				std::fill(row + run_x, row + run_x + run_len, HUD_KEY_COLOR);
 			}
 		}
-		HudScratch->Unlock();
 	}
 
 	void Stamp_Hud_Spans(Surface & dest, Rect const & clip_rect, int cam_dx, int cam_dy, int bias_x, int bias_y) const
@@ -2159,36 +2426,59 @@ struct SimHostState {
 			return PresenterLastFlushOk ? SubframePresentOutcome::Presented : SubframePresentOutcome::Failed;
 		}
 
-		DSurface * const compose = Ensure_Subframe_Compose(VisibleSurface->Get_Width(), VisibleSurface->Get_Height());
-		if (compose == nullptr) {
-			return SubframePresentOutcome::Failed;
+		MTStageProf::ScopedStage total_stage(MTProfStage::Subframe_Total);
+		MTStageProf::Add_Counter(MTProfCounter::SubframeCount);
+		bool const direct_to_visible = OptionAActiveForLoan && !option_b_ready
+			&& MTRenderQueue::Has_Async_Snapshot() && VisibleSurface->Bytes_Per_Pixel() == 2;
+		Surface * target_surf = VisibleSurface;
+		std::optional<ScopedPrimarySubframeCompose> suppress_implicit_presents;
+		if (direct_to_visible) {
+			suppress_implicit_presents.emplace();
+		} else {
+			target_surf = Ensure_Subframe_Compose(VisibleSurface->Get_Width(), VisibleSurface->Get_Height());
+			if (target_surf == nullptr) {
+				return SubframePresentOutcome::Failed;
+			}
 		}
 
 		bool composed_ok = false;
 		Point2D used_delta = snap_cam_delta;
 		Point2D used_display_tac = SnapshotTacPixel + snap_cam_delta;
-		if (OptionAActiveForLoan && MTRenderQueue::Has_Async_Snapshot()) {
+		if (direct_to_visible || (OptionAActiveForLoan && MTRenderQueue::Has_Async_Snapshot())) {
 			bool bg_ok = false;
-			if (PanHistory.Valid) {
-				bg_ok = PanHistory.Blit_Shifted_To_Surface(*compose, dest_tac_rect, snap_cam_delta.X, snap_cam_delta.Y);
-			} else if (Captured_Tile_Matches()) {
-				bg_ok = compose->Blit_From(dest_tac_rect, *TileSurface, CapturedSrcTacticalRect);
+			{
+				MTStageProf::ScopedStage bg_stage(MTProfStage::Subframe_BgBlit);
+				bool const shifted = snap_cam_delta.X != 0 || snap_cam_delta.Y != 0;
+				if (!shifted && Captured_Tile_Matches()) {
+					bg_ok = target_surf->Blit_From(dest_tac_rect, *TileSurface, CapturedSrcTacticalRect);
+				} else {
+					if (shifted && !PanHistory.Valid && PanHistoryDeferred && Captured_Tile_Matches()) {
+						PanHistory.Update_From_Tile_Surface(*TileSurface, CapturedSrcTacticalRect,
+							SnapshotTacPixel, false, TileModifiedGeneration);
+						PanHistoryDeferred = false;
+						CameraScrolledRecently = 4;
+					}
+					bg_ok = PanHistory.Blit_Shifted_To_Surface(*target_surf, dest_tac_rect, snap_cam_delta.X, snap_cam_delta.Y);
+				}
 			}
-			if (bg_ok && MTRenderQueue::Replay_Async_Snapshot(
-					*compose,
+			if (bg_ok) {
+				MTStageProf::ScopedStage replay_stage(MTProfStage::Subframe_Replay);
+				composed_ok = MTRenderQueue::Replay_Async_Snapshot(
+					*target_surf,
 					dest_tac_rect,
 					alpha,
 					snap_cam_delta.X,
 					snap_cam_delta.Y,
 					ReplayBiasX,
-					0)) {
-				Stamp_Hud_Spans(*compose, dest_tac_rect, snap_cam_delta.X, snap_cam_delta.Y, ReplayBiasX, 0);
-				composed_ok = true;
+					0);
+			}
+			if (composed_ok) {
+				Stamp_Hud_Spans(*target_surf, dest_tac_rect, snap_cam_delta.X, snap_cam_delta.Y, ReplayBiasX, 0);
 			}
 		}
 
 		if (!composed_ok && option_b_ready) {
-			if (OptionBFallback.Blit_Shifted(*compose, dest_tac_rect, fallback_cam_delta.X, fallback_cam_delta.Y)) {
+			if (OptionBFallback.Blit_Shifted(*target_surf, dest_tac_rect, fallback_cam_delta.X, fallback_cam_delta.Y)) {
 				composed_ok = true;
 				used_delta = fallback_cam_delta;
 				used_display_tac = OptionBFallback.AnchoredTacPixel + fallback_cam_delta;
@@ -2203,38 +2493,40 @@ struct SimHostState {
 		if (StampCommandBarOnSubframe
 			&& CommandBarStrip.Valid
 			&& CommandBarStrip.CapturedGeneration == CommittedRenderGeneration
-			&& CommandBarStrip.Stamp(*compose, CapturedDestCmdBarPos.X, CapturedDestCmdBarPos.Y)) {
+			&& CommandBarStrip.Stamp(*target_surf, CapturedDestCmdBarPos.X, CapturedDestCmdBarPos.Y)) {
 			cmd_dest = Intersect(
 				Rect(CapturedDestCmdBarPos.X, CapturedDestCmdBarPos.Y, CommandBarStrip.Width, CommandBarStrip.Height),
-				compose->Get_Rect());
+				target_surf->Get_Rect());
 			if (cmd_dest.Is_Valid()) {
 				dirty_present = Union(dirty_present, cmd_dest);
 			}
 		}
 		Rect const cur_band = Compute_Current_Band_Screen_Rect(dest_tac_rect, used_display_tac);
 		if (cur_band.Is_Valid()) {
-			Draw_Live_Selection_Band(*compose, cur_band);
+			Draw_Live_Selection_Band(*target_surf, cur_band);
 		}
 
-		{
-			ScopedPrimarySubframeCompose suppress_implicit_presents;
+		if (!direct_to_visible) {
+			MTStageProf::ScopedStage vis_stage(MTProfStage::Subframe_VisBlit);
+			ScopedPrimarySubframeCompose suppress_blit_presents;
 			if (!VisibleSurface->Blit_From(
 					VisibleSurface->Get_Rect(),
 					dest_tac_rect,
-					*compose,
-					compose->Get_Rect(),
+					*target_surf,
+					target_surf->Get_Rect(),
 					dest_tac_rect)) {
 				return SubframePresentOutcome::Failed;
 			}
 			if (cmd_dest.Is_Valid() && !VisibleSurface->Blit_From(
 					VisibleSurface->Get_Rect(),
 					cmd_dest,
-					*compose,
-					compose->Get_Rect(),
+					*target_surf,
+					target_surf->Get_Rect(),
 					cmd_dest)) {
 				return SubframePresentOutcome::Failed;
 			}
 		}
+		suppress_implicit_presents.reset();
 
 		std::uint64_t const prev_submit_seq = PresenterLastSubmitSeq;
 		LastTacticalAttemptStagedSeq = 0;
@@ -2244,6 +2536,7 @@ struct SimHostState {
 		bool present_call_ok = false;
 		{
 			MTSimHost::ScopedTacticalPresentSubmit tac_submit(true, dest_tac_rect);
+			MTStageProf::ScopedStage present_stage(MTProfStage::Subframe_Present);
 			present_call_ok = Present_Visible_Surface_Region(*VisibleSurface, dirty_present);
 		}
 		std::uint64_t const staged_seq = LastTacticalAttemptStagedSeq;
@@ -3214,6 +3507,7 @@ void MTSimHost::Execute_Logic_Tick_Raw(
 		}
 	}
 	host.LastTickStartQpc = tick_start;
+	host.SimLoanStartQpc = tick_start;
 	host.LastCameraUpdateQpc = tick_start;
 	host.LatchedWorld.IgnoreInput = IgnoreInput || (Scen != nullptr && Scen->IsInputLocked);
 
@@ -3277,6 +3571,10 @@ void MTSimHost::Execute_Logic_Tick_Raw(
 
 	std::atomic_thread_fence(std::memory_order_acquire);
 	host.AsyncTickInFlight.store(false, std::memory_order_release);
+	if (host.QpcFreq > 0) {
+		double const sim_elapsed_ms = static_cast<double>(host.Now_Qpc() - tick_start) * 1000.0 / static_cast<double>(host.QpcFreq);
+		host.EwmaSimMs = std::clamp(host.EwmaSimMs * 0.8 + sim_elapsed_ms * 0.2, 1.0, 250.0);
+	}
 
 	std::exception_ptr sim_exception = host.CapturedSimException;
 	host.CapturedSimException = nullptr;
@@ -3495,6 +3793,13 @@ void MTSimHost::Begin_Committed_Render(void)
 {
 	SimHostState & host = Host();
 	host.InCommittedRenderBracket = true;
+	host.BackgroundPassReported = false;
+	host.BackgroundTileModified = false;
+	host.BackgroundCameraScrolled = false;
+	host.PanHistoryDeferred = false;
+	if (host.CameraScrolledRecently > 0) {
+		--host.CameraScrolledRecently;
+	}
 	++host.CommittedRenderGeneration;
 	host.CommittedRenderActive = false;
 	host.OptionAArmedThisRender = false;
@@ -3569,6 +3874,20 @@ void MTSimHost::Begin_Committed_Render(void)
 	host.OptionAArmedThisRender = can_try_option_a;
 }
 
+void MTSimHost::Notify_Tactical_Background_Pass(bool tile_modified, bool camera_scrolled)
+{
+	SimHostState & host = Host();
+	host.BackgroundPassReported = true;
+	host.BackgroundTileModified |= tile_modified;
+	if (tile_modified) {
+		++host.TileModifiedGeneration;
+	}
+	if (camera_scrolled) {
+		host.BackgroundCameraScrolled = true;
+		host.CameraScrolledRecently = 4;
+	}
+}
+
 void MTSimHost::On_Committed_Background_And_Sidebar_Ready(void)
 {
 	SimHostState & host = Host();
@@ -3579,7 +3898,18 @@ void MTSimHost::On_Committed_Background_And_Sidebar_Ready(void)
 	}
 
 	host.Bind_Captured_Surfaces();
-	host.PanHistory.Update_From_Tile_Surface(*TileSurface, host.CapturedSrcTacticalRect, host.SnapshotTacPixel);
+	bool const skip_if_unchanged = host.BackgroundPassReported && !host.BackgroundTileModified;
+	bool const stationary = host.BackgroundPassReported && host.OptionAArmedThisRender
+		&& !host.BackgroundCameraScrolled && host.CameraScrolledRecently == 0;
+	if (stationary && (host.BackgroundTileModified || !host.PanHistory.Valid
+		|| host.PanHistory.AnchoredTacPixel != host.SnapshotTacPixel)) {
+		host.PanHistory.Clear();
+		host.PanHistoryDeferred = true;
+		MTStageProf::Add_Counter(MTProfCounter::PanHistorySkipped);
+	} else {
+		host.PanHistory.Update_From_Tile_Surface(*TileSurface, host.CapturedSrcTacticalRect, host.SnapshotTacPixel,
+			skip_if_unchanged, host.TileModifiedGeneration);
+	}
 
 	host.StampCommandBarOnSubframe = false;
 	if (host.CapturedSrcCmdBarRect.Is_Valid()) {
@@ -3626,6 +3956,7 @@ Surface * MTSimHost::Begin_Hud_Overlay_Redirect(Surface * & out_saved_composite,
 	}
 	CompositeSurface = host.HudScratch.get();
 	LogicalSurface = host.HudScratch.get();
+	host.HudScratch->Reset_Touched();
 	return host.HudScratch.get();
 }
 
@@ -3749,9 +4080,30 @@ void MTSimHost::Pump_Async_UI_Frame(void)
 	int const fps = MTInterp::Max_Render_FPS();
 	LONGLONG const interval = (fps > 0 && host.QpcFreq > 0) ? ((host.QpcFreq + fps - 1) / fps) : 0;
 	if (now >= host.NextSubframeQpc) {
-		host.Render_And_Present_Subframe(now, false);
-		now = host.Now_Qpc();
-		host.NextSubframeQpc = (interval > 0) ? std::max(now, host.NextSubframeQpc + interval) : now;
+		bool skip_tail_subframe = false;
+		if (!host.ForceAsyncForTest.load(std::memory_order_relaxed)
+			&& host.TickPresentedAtLeastOnce
+			&& host.AsyncTickInFlight.load(std::memory_order_acquire)
+			&& host.OptionAActiveForLoan && host.QpcFreq > 0 && host.SimLoanStartQpc > 0) {
+			double const elapsed_sim_ms = static_cast<double>(now - host.SimLoanStartQpc) * 1000.0 / static_cast<double>(host.QpcFreq);
+			double const rem_sim_ms = host.EwmaSimMs - elapsed_sim_ms;
+			skip_tail_subframe = rem_sim_ms < host.EwmaSubframeMs
+				&& host.Compute_Snapshot_Camera_Delta() == host.LastPresentedCamDelta;
+		}
+		if (!skip_tail_subframe) {
+			LONGLONG const sub_start = host.Now_Qpc();
+			host.Render_And_Present_Subframe(now, false);
+			now = host.Now_Qpc();
+			if (interval > 0 && host.ForceAsyncForTest.load(std::memory_order_relaxed)) {
+				host.NextSubframeQpc = std::max(now, host.NextSubframeQpc + interval);
+			} else {
+				host.NextSubframeQpc = now + interval;
+			}
+			double const sub_ms = static_cast<double>(now - sub_start) * 1000.0 / static_cast<double>(host.QpcFreq);
+			if (sub_ms >= 0.5 && sub_ms <= 50.0) {
+				host.EwmaSubframeMs = host.EwmaSubframeMs * 0.8 + sub_ms * 0.2;
+			}
+		}
 	}
 
 	if (host.SimTickDone.load(std::memory_order_acquire)

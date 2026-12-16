@@ -10,6 +10,7 @@
 #include "mt_render.h"
 // These blitters consume only source and destination colors, including tinted copies.
 class ColorOnlyRLEBlitter : public RLEBlitter {};
+class DepthWriteRLEBlitter : public RLEBlitter {};
 #define RA2_RLE_RESOLVE_REMAP(slot) MT_Resolve_Blit_Remap(slot)
 #else
 #define RA2_RLE_RESOLVE_REMAP(slot) *slot
@@ -182,7 +183,11 @@ class RLEBlitTransXlatAlphaZRead : public RLEBlitter
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class RLEBlitTransXlatAlphaZReadWrite : public DepthWriteRLEBlitter
+#else
 class RLEBlitTransXlatAlphaZReadWrite : public RLEBlitter
+#endif
 {
 	public:
 		RLEBlitTransXlatAlphaZReadWrite(T const * translator, int intensity_levels) : TranslateTable(translator), AlphaLightingRemap(NULL) {AlphaLightingRemap = AlphaLightingRemapInit.Init(intensity_levels);}
@@ -299,7 +304,11 @@ class RLEBlitTransXlatZRead : public RLEBlitter
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class RLEBlitTransXlatZReadWrite : public DepthWriteRLEBlitter
+#else
 class RLEBlitTransXlatZReadWrite : public RLEBlitter
+#endif
 {
 	public:
 		RLEBlitTransXlatZReadWrite(T const * translator) : TranslateTable(translator) {assert(TranslateTable != NULL);}
@@ -442,7 +451,11 @@ class RLEBlitTransRemapXlatZRead : public RLEBlitter
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class RLEBlitTransRemapXlatZReadWrite : public DepthWriteRLEBlitter
+#else
 class RLEBlitTransRemapXlatZReadWrite : public RLEBlitter
+#endif
 {
 	public:
 		RLEBlitTransRemapXlatZReadWrite(unsigned char const * remapper, T const * translator) : RemapTable(remapper), TranslateTable(translator) {assert(TranslateTable != NULL);assert(RemapTable != NULL);}
@@ -649,7 +662,11 @@ class RLEBlitTransZRemapXlatAlphaZRead : public RLEBlitter
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class RLEBlitTransZRemapXlatAlphaZReadWrite : public DepthWriteRLEBlitter
+#else
 class RLEBlitTransZRemapXlatAlphaZReadWrite : public RLEBlitter
+#endif
 {
 	public:
 		RLEBlitTransZRemapXlatAlphaZReadWrite(unsigned char const * const * remapper, T const * translator, int intensity_levels) : RemapTable(remapper), TranslateTable(translator), AlphaLightingRemap(NULL) {assert(TranslateTable != NULL);assert(RemapTable != NULL); AlphaLightingRemap = AlphaLightingRemapInit.Init(intensity_levels);}
@@ -772,7 +789,11 @@ class RLEBlitTransZRemapXlatZRead : public RLEBlitter
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class RLEBlitTransZRemapXlatZReadWrite : public DepthWriteRLEBlitter
+#else
 class RLEBlitTransZRemapXlatZReadWrite : public RLEBlitter
+#endif
 {
 	public:
 		RLEBlitTransZRemapXlatZReadWrite(unsigned char const * const * remapper, T const * translator) : RemapTable(remapper), TranslateTable(translator) {assert(TranslateTable != NULL);assert(RemapTable != NULL);}
@@ -919,7 +940,11 @@ class RLEBlitTransRemapDestZRead : public RLEBlitter
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class RLEBlitTransRemapDestZReadWrite : public DepthWriteRLEBlitter
+#else
 class RLEBlitTransRemapDestZReadWrite : public RLEBlitter
+#endif
 {
 	public:
 		RLEBlitTransRemapDestZReadWrite(T const * remap) : RemapTable(remap) {}
@@ -1066,7 +1091,11 @@ class RLEBlitTransDarkenZRead : public RLEBlitter
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class RLEBlitTransDarkenZReadWrite : public DepthWriteRLEBlitter
+#else
 class RLEBlitTransDarkenZReadWrite : public RLEBlitter
+#endif
 {
 	public:
 		RLEBlitTransDarkenZReadWrite(T mask) : Mask(mask) {}
@@ -1330,7 +1359,11 @@ class RLEBlitTransLucent50AlphaZReadWarp : public RLEBlitter
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class RLEBlitTransLucent50AlphaZReadWrite : public DepthWriteRLEBlitter
+#else
 class RLEBlitTransLucent50AlphaZReadWrite : public RLEBlitter
+#endif
 {
 	public:
 		RLEBlitTransLucent50AlphaZReadWrite(T const * translator, int intensity_levels, T mask) : TranslateTable(translator), Mask(mask), AlphaLightingRemap(NULL) {AlphaLightingRemap = AlphaLightingRemapInit.Init(intensity_levels);}
@@ -1497,7 +1530,11 @@ class RLEBlitTransLucent50ZReadWarp : public RLEBlitter
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class RLEBlitTransLucent50ZReadWrite : public DepthWriteRLEBlitter
+#else
 class RLEBlitTransLucent50ZReadWrite : public RLEBlitter
+#endif
 {
 	public:
 		RLEBlitTransLucent50ZReadWrite(T const * translator, T mask) : TranslateTable(translator), Mask(mask) {assert(TranslateTable != NULL);}
@@ -1764,7 +1801,11 @@ class RLEBlitTransLucent25AlphaZReadWarp : public RLEBlitter
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class RLEBlitTransLucent25AlphaZReadWrite : public DepthWriteRLEBlitter
+#else
 class RLEBlitTransLucent25AlphaZReadWrite : public RLEBlitter
+#endif
 {
 	public:
 		RLEBlitTransLucent25AlphaZReadWrite(T const * translator, int intensity_levels, T mask) : TranslateTable(translator), Mask(mask), AlphaLightingRemap(NULL) {AlphaLightingRemap = AlphaLightingRemapInit.Init(intensity_levels);}
@@ -1933,7 +1974,11 @@ class RLEBlitTransLucent25ZReadWarp : public RLEBlitter
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class RLEBlitTransLucent25ZReadWrite : public DepthWriteRLEBlitter
+#else
 class RLEBlitTransLucent25ZReadWrite : public RLEBlitter
+#endif
 {
 	public:
 		RLEBlitTransLucent25ZReadWrite(T const * translator, T mask) : TranslateTable(translator), Mask(mask) {assert(TranslateTable != NULL);}
@@ -2201,7 +2246,11 @@ class RLEBlitTransLucent75AlphaZReadWarp : public RLEBlitter
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class RLEBlitTransLucent75AlphaZReadWrite : public DepthWriteRLEBlitter
+#else
 class RLEBlitTransLucent75AlphaZReadWrite : public RLEBlitter
+#endif
 {
 	public:
 		RLEBlitTransLucent75AlphaZReadWrite(T const * translator, int intensity_levels, T mask) : TranslateTable(translator), Mask(mask), AlphaLightingRemap(NULL) {AlphaLightingRemap = AlphaLightingRemapInit.Init(intensity_levels);}
@@ -2372,7 +2421,11 @@ class RLEBlitTransLucent75ZReadWarp : public RLEBlitter
 };
 
 template<class T>
+#ifdef RA2_MODERN_BUILD
+class RLEBlitTransLucent75ZReadWrite : public DepthWriteRLEBlitter
+#else
 class RLEBlitTransLucent75ZReadWrite : public RLEBlitter
+#endif
 {
 	public:
 		RLEBlitTransLucent75ZReadWrite(T const * translator, T mask) : TranslateTable(translator), Mask(mask) {assert(TranslateTable != NULL);}

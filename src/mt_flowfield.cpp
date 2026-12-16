@@ -9,6 +9,7 @@
 #include "mt_combat.h"
 #include "mt_pathfind.h"
 #include "mt_runtime.h"
+#include "mt_stage_prof.h"
 
 #include "_map.h"
 #include "_rules.h"
@@ -309,6 +310,7 @@ StaticCellClass Classify_Static_Cell(
 
 	bool saw_building = false;
 	for (ObjectClass const * obj = c->OccupierPtr; obj != nullptr; obj = obj->Next) {
+		if (MT_Is_Native_Foot_Object(obj)) continue;
 		if (MT_Is_Native_Building(obj)) {
 			saw_building = true;
 			auto const * const b = static_cast<BuildingClass const *>(obj);
@@ -344,9 +346,6 @@ StaticCellClass Classify_Static_Cell(
 			if ((c->Flag.Composite & 0x1Cu) == 0x1Cu) {
 				return StaticCellClass::Blocked;
 			}
-			continue;
-		}
-		if (MT_Is_Native_Foot_Object(obj)) {
 			continue;
 		}
 		special = true;
@@ -512,10 +511,18 @@ struct TubeShortcut {
 };
 
 struct FlowFieldGrid {
+	struct StaticCellCacheEntry {
+		std::uint32_t Stamp{0};
+		std::uint16_t Penalty{0};
+		std::uint8_t Class{0};
+		std::uint8_t Pad{0};
+	};
+
 	unsigned int Stride{0};
 	std::uint32_t Generation{0};
 	std::vector<FlowCellEntry> Ground;
 	std::vector<FlowCellEntry> Bridge;
+	std::vector<StaticCellCacheEntry> StaticCache;
 	std::vector<FlowHeapNode> Heap;
 	std::vector<int> ScratchGoals;
 	std::uint64_t NodesSettled{0};
@@ -528,6 +535,8 @@ struct FlowFieldGrid {
 		Ground.shrink_to_fit();
 		Bridge.clear();
 		Bridge.shrink_to_fit();
+		StaticCache.clear();
+		StaticCache.shrink_to_fit();
 		Heap.clear();
 		Heap.shrink_to_fit();
 		ScratchGoals.clear();
@@ -542,9 +551,11 @@ struct FlowFieldGrid {
 			Stride = stride;
 			Generation = 1;
 			Ground.assign(total, FlowCellEntry{});
+			StaticCache.assign(total, StaticCellCacheEntry{});
 			Bridge.clear();
 		} else if (++Generation == 0) {
 			std::memset(Ground.data(), 0, Ground.size() * sizeof(FlowCellEntry));
+			std::memset(StaticCache.data(), 0, StaticCache.size() * sizeof(StaticCellCacheEntry));
 			if (!Bridge.empty()) {
 				std::memset(Bridge.data(), 0, Bridge.size() * sizeof(FlowCellEntry));
 			}
@@ -558,6 +569,38 @@ struct FlowFieldGrid {
 			Heap.reserve(1024);
 		}
 		NodesSettled = 0;
+	}
+
+	StaticCellClass Classify_Cached(
+		int dense_idx,
+		CellClass const * c,
+		RadarBounds const & radar,
+		SpeedType speed,
+		MZoneType mzone,
+		bool is_infantry,
+		std::uint32_t & out_penalty)
+	{
+		StaticCellCacheEntry & entry = StaticCache[static_cast<std::size_t>(dense_idx)];
+		if (entry.Stamp == Generation) {
+			out_penalty = entry.Penalty;
+			return static_cast<StaticCellClass>(entry.Class);
+		}
+
+		StaticCellClass const cls = Classify_Static_Cell(c, radar, speed, mzone, is_infantry, out_penalty);
+		entry.Stamp = Generation;
+		entry.Class = static_cast<std::uint8_t>(cls);
+		entry.Penalty = static_cast<std::uint16_t>(std::min(out_penalty, 65535u));
+		return cls;
+	}
+
+	bool Try_Peek_Static_Cached(int dense_idx, StaticCellClass & out_cls, std::uint32_t & out_penalty) const
+	{
+		if (dense_idx < 0 || static_cast<std::size_t>(dense_idx) >= StaticCache.size()) return false;
+		StaticCellCacheEntry const & entry = StaticCache[static_cast<std::size_t>(dense_idx)];
+		if (entry.Stamp != Generation) return false;
+		out_cls = static_cast<StaticCellClass>(entry.Class);
+		out_penalty = entry.Penalty;
+		return true;
 	}
 
 	void Ensure_Bridge()
@@ -653,7 +696,8 @@ void Build_Reverse_Field(
 	RadarBounds const & radar,
 	std::vector<TubeShortcut> const & tubes)
 {
-	grid.Begin_Build(stride, Map.ZoneConnections.Count() > 0);
+	bool const has_connections = Map.ZoneConnections.Count() > 0;
+	grid.Begin_Build(stride, has_connections);
 	SpeedType const speed = static_cast<SpeedType>(cluster.Key.Speed);
 	MZoneType const mzone = static_cast<MZoneType>(cluster.Key.MZone);
 	bool const is_infantry = cluster.Key.IsInfantry != 0;
@@ -694,7 +738,7 @@ void Build_Reverse_Field(
 		CellClass const * const goal_ptr = Lookup_Flow_Cell(goal_cell, stride);
 		if (goal_ptr == nullptr) continue;
 		std::uint32_t dummy_pen = 0u;
-		StaticCellClass const cls = Classify_Static_Cell(goal_ptr, radar, speed, mzone, is_infantry, dummy_pen);
+		StaticCellClass const cls = grid.Classify_Cached(goal_dense, goal_ptr, radar, speed, mzone, is_infantry, dummy_pen);
 		if (cls == StaticCellClass::Passable) {
 			seed_goal_cell(goal_dense);
 		} else if (cls == StaticCellClass::Blocked) {
@@ -704,8 +748,9 @@ void Build_Reverse_Field(
 				if (nb_ptr == nullptr) continue;
 				if (std::abs(static_cast<int>(nb_ptr->Height) - static_cast<int>(goal_ptr->Height)) > 1) continue;
 				std::uint32_t nb_pen = 0u;
-				if (Classify_Static_Cell(nb_ptr, radar, speed, mzone, is_infantry, nb_pen) == StaticCellClass::Passable) {
-					seed_goal_cell(Dense_Index(nb, stride));
+				int const nb_dense = Dense_Index(nb, stride);
+				if (grid.Classify_Cached(nb_dense, nb_ptr, radar, speed, mzone, is_infantry, nb_pen) == StaticCellClass::Passable) {
+					seed_goal_cell(nb_dense);
 				}
 			}
 		} else {
@@ -761,23 +806,35 @@ void Build_Reverse_Field(
 		if (v_ptr == nullptr) continue;
 
 		if (v_layer == 0) {
+			int const vx = v_cell.X;
+			int const vy = v_cell.Y;
+			bool const can_enter_deck = !v_ptr->IsUnderBridge;
 			for (int rev_dir = FACING_FIRST; rev_dir < FACING_COUNT; ++rev_dir) {
-				Cell const u_cell = Adjacent_Cell(v_cell, static_cast<FacingType>(rev_dir));
-				CellClass const * const u_ptr = Lookup_Flow_Cell(u_cell, stride);
-				if (u_ptr == nullptr) continue;
-				int const u_dense = Dense_Index(u_cell, stride);
+				int const ux = vx + AdjacentCell[rev_dir].X;
+				int const uy = vy + AdjacentCell[rev_dir].Y;
+				if (static_cast<unsigned>(ux) >= stride || static_cast<unsigned>(uy) >= stride
+					|| ux >= MAP_CELL_W || uy >= MAP_CELL_H) continue;
+				int const u_dense = ux + static_cast<int>(stride) * uy;
+				FlowCellEntry const & u_cur = grid.Ground[static_cast<std::size_t>(u_dense)];
+				bool const ground_settled = u_cur.Stamp == grid.Generation && (u_cur.CostFlags & FLOW_FLAG_SETTLED) != 0;
+				if (ground_settled && (!can_enter_deck || !has_connections)) continue;
+
+				int const map_index = ux + uy * MAP_CELL_W;
+				if (map_index >= Map.Array.Length()) continue;
+				CellClass const * const u_ptr = Map.Array[map_index];
+				if (!u_ptr || u_ptr->CellID.X != ux || u_ptr->CellID.Y != uy) continue;
 				std::uint32_t const edge_cost = (rev_dir & 1) ? FLOW_DIAGONAL_COST : FLOW_CARDINAL_COST;
 
-				if (Can_Reach_Ground_Forward(u_ptr, v_ptr)) {
+				if (!ground_settled && Can_Reach_Ground_Forward(u_ptr, v_ptr)) {
 					std::uint32_t u_pen = 0u;
-					StaticCellClass const u_cls = Classify_Static_Cell(u_ptr, radar, speed, mzone, is_infantry, u_pen);
+					StaticCellClass const u_cls = grid.Classify_Cached(u_dense, u_ptr, radar, speed, mzone, is_infantry, u_pen);
 					if (u_cls != StaticCellClass::Blocked) {
 						bool const u_spec = v_special || (u_cls == StaticCellClass::Special);
 						relax(u_dense, 0, d_v + edge_cost + u_pen, u_spec);
 					}
 				}
 
-				if (!v_ptr->IsUnderBridge && u_ptr->IsUnderBridge && u_ptr->IsBridgeTraversable && radar.Contains(u_ptr)) {
+				if (can_enter_deck && u_ptr->IsUnderBridge && u_ptr->IsBridgeTraversable && radar.Contains(u_ptr)) {
 					int const u_deck_h = static_cast<int>(u_ptr->Height) + BRIDGE_CELL_HEIGHT;
 					if (std::abs(u_deck_h - static_cast<int>(v_ptr->Height)) <= 1) {
 						relax(u_dense, 1, d_v + edge_cost, true);
@@ -806,7 +863,7 @@ void Build_Reverse_Field(
 				} else if (!u_ptr->IsUnderBridge) {
 					if (std::abs(static_cast<int>(u_ptr->Height) - v_deck_h) <= 1) {
 						std::uint32_t u_pen = 0u;
-						StaticCellClass const u_cls = Classify_Static_Cell(u_ptr, radar, speed, mzone, is_infantry, u_pen);
+						StaticCellClass const u_cls = grid.Classify_Cached(u_dense, u_ptr, radar, speed, mzone, is_infantry, u_pen);
 						if (u_cls != StaticCellClass::Blocked) {
 							relax(u_dense, 0, d_v + edge_cost + u_pen, true);
 						}
@@ -879,6 +936,7 @@ LocalHeapNode Pop_Local_Heap(LocalHeapNode * heap, int & count)
 
 // Stack-local pure-integer 8-direction A* for terminal exact destination arrival.
 bool Run_Local_AStar(
+	FlowFieldGrid const & grid,
 	FootClass * foot,
 	Cell const & start,
 	Cell const & dest,
@@ -931,10 +989,16 @@ bool Run_Local_AStar(
 	std::memset(uses_special, 0, sizeof(uses_special));
 	std::memset(stop_before, 0, sizeof(stop_before));
 
+	auto classify = [&](Cell const & cell, CellClass const * ptr, std::uint32_t & pen) {
+		StaticCellClass cls;
+		if (grid.Try_Peek_Static_Cached(Dense_Index(cell, stride), cls, pen)) return cls;
+		return Classify_Static_Cell(ptr, radar, speed, mzone, is_infantry, pen);
+	};
+
 	CellClass const * const start_ptr = Lookup_Flow_Cell(start, stride);
 	if (start_ptr == nullptr) return false;
 	std::uint32_t start_pen = 0u;
-	if (Classify_Static_Cell(start_ptr, radar, speed, mzone, is_infantry, start_pen) == StaticCellClass::Special) {
+	if (classify(start, start_ptr, start_pen) == StaticCellClass::Special) {
 		out_used_special = true;
 		return false;
 	}
@@ -1018,7 +1082,7 @@ bool Run_Local_AStar(
 				if (state[nb_node] == 2u) continue;
 
 				std::uint32_t nb_pen = 0u;
-				StaticCellClass const nb_cls = Classify_Static_Cell(nb_ptr, radar, speed, mzone, is_infantry, nb_pen);
+				StaticCellClass const nb_cls = classify(nb, nb_ptr, nb_pen);
 				if (nb_cls == StaticCellClass::Special) {
 					if (!nb_ptr->IsUnderBridge && !Can_Reach_Ground_Forward(u_ptr, nb_ptr)) continue;
 					relax_local(u_node, nb_node, nb, base_step + nb_pen, f, true, false);
@@ -1089,7 +1153,7 @@ bool Run_Local_AStar(
 					}
 				} else if (!nb_ptr->IsUnderBridge && std::abs(u_deck_h - static_cast<int>(nb_ptr->Height)) <= 1) {
 					std::uint32_t nb_pen = 0u;
-					StaticCellClass const nb_cls = Classify_Static_Cell(nb_ptr, radar, speed, mzone, is_infantry, nb_pen);
+					StaticCellClass const nb_cls = classify(nb, nb_ptr, nb_pen);
 					if (nb_cls != StaticCellClass::Blocked) {
 						relax_local(u_node, static_cast<std::uint16_t>(nb_local << 1), nb, base_step + nb_pen, f, true, false);
 					}
@@ -1168,6 +1232,7 @@ FlowOutcome Extract_Flow_Path(
 			int tail_len = 0;
 			bool used_special = false;
 			if (!Run_Local_AStar(
+				grid,
 				req.Foot,
 				cur,
 				req.Dest,
@@ -1184,7 +1249,9 @@ FlowOutcome Extract_Flow_Path(
 				tail_heights,
 				tail_len,
 				used_special)) {
-				return used_special ? FlowOutcome::FallbackSpecial : FlowOutcome::FallbackLocal;
+				if (used_special) return FlowOutcome::FallbackSpecial;
+				if (steps >= 3) break;
+				return FlowOutcome::FallbackLocal;
 			}
 			for (int t = 0; t < tail_len && steps < FLOW_MAX_STEPS; ++t) {
 				req.Moves[steps] = tail_moves[t];
@@ -1362,7 +1429,8 @@ void MTFlowField::Solve_Batch(MTFlowRequest * reqs, int count)
 		reqs[i].Solved = false;
 	}
 	unsigned int const stride = MapCellStride;
-	if (count < FLOW_MIN_CLUSTER_SIZE || stride == 0 || Map.CellZones == nullptr || Map.CellZoneCount <= 0
+	if ((count < FLOW_MIN_CLUSTER_SIZE && !MTStageProf::Enabled())
+		|| stride == 0 || Map.CellZones == nullptr || Map.CellZoneCount <= 0
 		|| MTRuntime::In_Parallel_Region()) {
 		return;
 	}
@@ -1381,9 +1449,13 @@ void MTFlowField::Solve_Batch(MTFlowRequest * reqs, int count)
 		FlowClusterKey key;
 		if (Is_FlowField_Eligible(reqs[i], stride, radar, key)) {
 			eligible.push_back({key, i});
+		} else if (MTStageProf::Enabled()) {
+			MTStageProf::Add_Counter(reqs[i].Avoidance == AStarClass::AVOIDANCE_HARD
+				? MTProfCounter::FlowEligHardAvoid : MTProfCounter::FlowEligOther);
 		}
 	}
 	if (static_cast<int>(eligible.size()) < FLOW_MIN_CLUSTER_SIZE) {
+		MTStageProf::Add_Counter(MTProfCounter::FlowFallbackNoCluster, eligible.size());
 		return;
 	}
 
@@ -1409,6 +1481,7 @@ void MTFlowField::Solve_Batch(MTFlowRequest * reqs, int count)
 		i = j;
 	}
 	if (st.Clusters.empty()) {
+		MTStageProf::Add_Counter(MTProfCounter::FlowFallbackNoCluster, eligible.size());
 		return;
 	}
 
@@ -1435,12 +1508,15 @@ void MTFlowField::Solve_Batch(MTFlowRequest * reqs, int count)
 	FlowFPState const caller_fp = FlowFPState::Capture();
 	// Inline dispatch keeps worker region semantics so single-worker results match multi-worker results.
 	bool const parallel = MTRuntime::Worker_Count() > 1 && MTRuntime::Pathfinding_Enabled();
-	MTRuntime::Parallel_For(num_clusters, parallel ? 1 : num_clusters, [&](int begin, int end, int) {
-		FlowFloatScope fp_scope(caller_fp);
-		for (int c = begin; c < end; ++c) {
-			Build_Reverse_Field(st.Slots[static_cast<std::size_t>(c)], st.Clusters[static_cast<std::size_t>(c)], reqs, stride, radar, st.TubesCache);
-		}
-	});
+	{
+		MTStageProf::ScopedStage const prof_build(MTProfStage::Flow_BuildReverse);
+		MTRuntime::Parallel_For(num_clusters, parallel ? 1 : num_clusters, [&](int begin, int end, int) {
+			FlowFloatScope fp_scope(caller_fp);
+			for (int c = begin; c < end; ++c) {
+				Build_Reverse_Field(st.Slots[static_cast<std::size_t>(c)], st.Clusters[static_cast<std::size_t>(c)], reqs, stride, radar, st.TubesCache);
+			}
+		});
+	}
 
 	st.ActiveMembers.clear();
 	for (int c = 0; c < num_clusters; ++c) {
@@ -1452,14 +1528,17 @@ void MTFlowField::Solve_Batch(MTFlowRequest * reqs, int count)
 	int const num_members = static_cast<int>(st.ActiveMembers.size());
 	st.Outcomes.assign(static_cast<std::size_t>(num_members), FlowOutcome::None);
 
-	MTRuntime::Parallel_For(num_members, parallel ? 2 : std::max(1, num_members), [&](int begin, int end, int) {
-		FlowFloatScope fp_scope(caller_fp);
-		for (int m = begin; m < end; ++m) {
-			FlowMemberWork const work = st.ActiveMembers[static_cast<std::size_t>(m)];
-			st.Outcomes[static_cast<std::size_t>(m)] =
-				Extract_Flow_Path(st.Slots[static_cast<std::size_t>(work.ClusterIdx)], reqs[work.ReqIdx], stride, radar);
-		}
-	});
+	{
+		MTStageProf::ScopedStage const prof_trace(MTProfStage::Flow_TracePaths);
+		MTRuntime::Parallel_For(num_members, parallel ? 2 : std::max(1, num_members), [&](int begin, int end, int) {
+			FlowFloatScope fp_scope(caller_fp);
+			for (int m = begin; m < end; ++m) {
+				FlowMemberWork const work = st.ActiveMembers[static_cast<std::size_t>(m)];
+				st.Outcomes[static_cast<std::size_t>(m)] =
+					Extract_Flow_Path(st.Slots[static_cast<std::size_t>(work.ClusterIdx)], reqs[work.ReqIdx], stride, radar);
+			}
+		});
+	}
 
 	std::uint64_t total_settled = 0;
 	for (int c = 0; c < num_clusters; ++c) {
@@ -1478,6 +1557,12 @@ void MTFlowField::Solve_Batch(MTFlowRequest * reqs, int count)
 		}
 	}
 
+	if (MTStageProf::Enabled()) {
+		MTStageProf::Add_Counter(MTProfCounter::FlowClusters, num_clusters);
+		MTStageProf::Add_Counter(MTProfCounter::FlowFallbackNoCluster, eligible.size() - st.ActiveMembers.size());
+		MTStageProf::Add_Counter(MTProfCounter::FlowFallbackSpecial, fb_special);
+		MTStageProf::Add_Counter(MTProfCounter::FlowFallbackLocal, fb_local);
+	}
 	st.StatClustersBuilt.fetch_add(static_cast<std::uint64_t>(num_clusters), std::memory_order_relaxed);
 	st.StatNodesSettled.fetch_add(total_settled, std::memory_order_relaxed);
 	st.StatRequestsSolved.fetch_add(solved, std::memory_order_relaxed);
