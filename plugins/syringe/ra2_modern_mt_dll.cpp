@@ -73,7 +73,14 @@ extern "C" {
         {walk_clamp_hook, 7, "MTWalkStepClamp"},
         {mech_arrive_hook, 9, "MTMechArrive"},
         {mech_clamp_hook, 7, "MTMechStepClamp"},
-        {reset_selectables_hook, 10, "MTResetSelectables"}
+        {reset_selectables_hook, 10, "MTResetSelectables"},
+        {find_path_start_hook, 5, "MTFindPathStart"},
+        {find_path_end1_hook, 6, "MTFindPathEnd1"},
+        {find_path_end2_hook, 7, "MTFindPathEnd2"},
+        {walk_path_delay1_hook, 6, "MTWalkPathDelay1"},
+        {walk_path_delay2_hook, 6, "MTWalkPathDelay2"},
+        {drive_path_delay1_hook, 6, "MTDrivePathDelay1"},
+        {drive_path_delay2_hook, 6, "MTDrivePathDelay2"}
     };
     extern __declspec(allocate(".syexe00")) const SyringeHost MTRetailHost = {0x098465B3, "gamemd"};
 }
@@ -136,9 +143,15 @@ PluginSettings ReadSettings() {
     s.unlimited_select = flag(L"EnableUnlimitedSelect", true);
     s.arcing_fix = flag(L"EnableArcingFix", true);
     s.fast_walk_fix = flag(L"EnableFastWalkFix", true);
+    s.ground_frame_cache = flag(L"EnableGroundFrameCache", true);
+    s.smooth_path_budget = flag(L"EnableSmoothPathBudget", true);
     for (auto file : {mo, md, mt}) {
         s.workers = static_cast<int>(GetPrivateProfileIntW(section, L"WorkerThreads", s.workers, file));
+        s.path_budget_us = static_cast<int>(GetPrivateProfileIntW(section, L"SmoothPathBudgetUs", s.path_budget_us, file));
+        s.path_min_quota = static_cast<int>(GetPrivateProfileIntW(section, L"SmoothPathMinQuota", s.path_min_quota, file));
     }
+    s.path_budget_us = std::clamp(s.path_budget_us, 500, 50000);
+    s.path_min_quota = std::clamp(s.path_min_quota, 1, 1024);
     return s;
 }
 
@@ -190,6 +203,8 @@ RetailPaths InspectMappedModule(Address mapped_base, std::uint64_t disk_size, co
 }
 
 static std::atomic<bool> g_AutoMultiCore{true};
+static PathBudgetTracker g_PathBudget;
+static thread_local GroundFrameCache g_GroundCache;
 
 void EnsureMultiCoreAffinity(bool enabled, bool final_pass) {
     static std::atomic<bool> unlocked{false};
@@ -221,11 +236,27 @@ const RetailPaths &Features() {
         if (paths.targeting || paths.AnyParallel() || paths.voxel_cache || paths.reveal_area1 || paths.reveal_area3
             || paths.bullet_voxel_cache || paths.detach_bullet_fast || paths.ionblast_draw
             || paths.bullet_create_fast || paths.infantry_draw_fast
-            || paths.unlimited_control || paths.unlimited_select || paths.arcing_fix || paths.fast_walk_fix) {
+            || paths.unlimited_control || paths.unlimited_select || paths.arcing_fix || paths.fast_walk_fix
+            || paths.ground_frame_cache || paths.smooth_path_budget) {
             HMODULE pinned{};
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                     reinterpret_cast<LPCWSTR>(&MTSyringeHooks), &pinned)) {
                 return RetailPaths{};
+            }
+            if (paths.smooth_path_budget) {
+                LARGE_INTEGER frequency{};
+                if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
+                    g_PathBudget.Configure(frequency.QuadPart, settings.path_budget_us, settings.path_min_quota);
+                } else {
+                    paths.smooth_path_budget = false;
+                }
+            }
+            if (settings.auto_multicore) {
+                if (HMODULE const winmm = GetModuleHandleW(L"winmm.dll")) {
+                    using BeginPeriod = UINT (WINAPI *)(UINT);
+                    auto const begin_period = reinterpret_cast<BeginPeriod>(GetProcAddress(winmm, "timeBeginPeriod"));
+                    if (begin_period) begin_period(1);
+                }
             }
             if (paths.AnyParallel()) {
                 EnsureMultiCoreAffinity(settings.auto_multicore, false);
@@ -235,6 +266,21 @@ const RetailPaths &Features() {
         return paths;
     }();
     return features;
+}
+
+void TryDeferPathDelay(Address foot) {
+    if (!foot) return;
+    int const st = Read<int>(0x00A8B238);
+    if (st != 0 && st != 5) return;
+    int const frame = Read<int>(0x00A8ED84);
+    int const started = Read<int>(foot, 0x640);
+    int const timer = Read<int>(foot, 0x648);
+    if ((started == -1 && timer > 0) || (started != -1 && std::int64_t(frame) - started < timer)) return;
+    if (!g_PathBudget.ShouldDefer(frame)) return;
+    int const delay = PathBudgetTracker::StaggerDelay(foot, frame);
+    Write<int>(foot, frame, 0x640);
+    Write<int>(foot, 0, 0x644);
+    Write<int>(foot, delay, 0x648);
 }
 
 HMODULE CncDDrawWrapper() {
@@ -344,6 +390,40 @@ GroundCandidate ReadCandidate(Address object) {
             Read<int>(object, 0x94) == 2, Read<unsigned char>(object, 0x81) != 0, Read<int>(object, 0x6C) == 0};
 }
 
+std::uint8_t GroundRTTI(Address object) {
+    switch (Read<Address>(object)) {
+    case 0x7F5C70: return 1;
+    case 0x7E22A4: return 2;
+    case 0x7E3EBC: return 6;
+    case 0x7EB058: return 15;
+    default: return 0;
+    }
+}
+
+bool InvisibleBuilding(Address object, std::uint8_t rtti) {
+    if (rtti != 6) return false;
+    Address const btype = Read<Address>(object, 0x520);
+    return btype && Read<unsigned char>(btype, 0x1701);
+}
+
+GroundFrameEntry ReadGroundFrameEntry(Address vec, int index) {
+    Address const object = Read<Address>(vec, static_cast<unsigned>(index) * 4u);
+    GroundFrameEntry const invalid{index, object, 0, 0, 32, 0, 0};
+    if (!object || !RetailTechnoTable(object) || Method<Address>(object, 0x3C) != 0x6F9DC0) return invalid;
+    if (Read<int>(object, 0x94) != 2 || Read<unsigned char>(object, 0x81) || Read<int>(object, 0x6C) <= 0
+        || !Read<unsigned char>(object, 0x3D5)) return {-1};
+    auto const rtti = GroundRTTI(object);
+    if (InvisibleBuilding(object, rtti)) return {-1};
+    Address const house = Read<Address>(object, 0x21C);
+    if (!house) return invalid;
+    int const owner = Read<int>(house, 0x30);
+    if (static_cast<unsigned>(owner) >= 32) return invalid;
+    std::uint8_t flags = Read<unsigned char>(object, 0x8C) ? 1u : 0u;
+    if (Read<unsigned char>(object, 0x41A) || Read<unsigned char>(object, 0x41B)) flags |= 2u;
+    return {index, object, Read<int>(object, 0x9C), Read<int>(object, 0xA0),
+            static_cast<std::uint8_t>(owner), rtti, flags};
+}
+
 using QueryInt = int (__thiscall *)(Address);
 using QueryType = Address (__thiscall *)(Address);
 using CombatDamage = int (__thiscall *)(Address, int);
@@ -376,6 +456,12 @@ struct GroundScan {
     static int Count() { return Read<int>(technos, 0x10); }
     static Address ObjectAt(int i) { return Read<const Address *>(technos, 4)[i]; }
 
+    bool InZone(int x, int y) const {
+        short cell[2] = {static_cast<short>(x >> 8), static_cast<short>(y >> 8)};
+        using QueryZone = int (__thiscall *)(Address, const short *, int, bool);
+        return reinterpret_cast<QueryZone>(0x0056D230)(0x0087F7E8, cell, attacker_mzone, false) == zone;
+    }
+
     GroundCandidate Describe(Address object) const {
         GroundCandidate c = ReadCandidate(object);
         if (c.owner < 0 || !c.ground) return c;
@@ -384,14 +470,7 @@ struct GroundScan {
             return c;
         }
 
-        Address const vt = Read<Address>(object);
-        int rtti = 0;
-        switch (vt) {
-        case 0x7F5C70: rtti = 1; break;
-        case 0x7E22A4: rtti = 2; break;
-        case 0x7E3EBC: rtti = 6; break;
-        case 0x7EB058: rtti = 15; break;
-        }
+        auto const rtti = GroundRTTI(object);
         if (check_rtti && rtti != 0 && ((1u << rtti) & static_cast<unsigned>(mask)) == 0) {
             c.skip = true;
             return c;
@@ -401,21 +480,12 @@ struct GroundScan {
             c.skip = true;
             return c;
         }
-        if (rtti == 6) {
-            Address const btype = Read<Address>(object, 0x520);
-            if (btype && Read<unsigned char>(btype, 0x1701)) {
-                c.skip = true;
-                return c;
-            }
+        if (InvisibleBuilding(object, rtti)) {
+            c.skip = true;
+            return c;
         }
         if (check_zone && (rtti == 1 || rtti == 15) && Read<unsigned char>(object, 0x8C) == 0) {
-            short cell[2] = {static_cast<short>(c.x >> 8), static_cast<short>(c.y >> 8)};
-            using QueryZone = int (__thiscall *)(Address, const short *, int, bool);
-            int const obj_zone = reinterpret_cast<QueryZone>(0x0056D230)(0x0087F7E8, cell, attacker_mzone, false);
-            if (obj_zone != zone) {
-                c.skip = true;
-                return c;
-            }
+            c.skip = !InZone(c.x, c.y);
         }
         return c;
     }
@@ -899,6 +969,53 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTMechStepClamp(SyringeRegiste
     return 0;
 }
 
+extern "C" __declspec(dllexport) unsigned __cdecl MTFindPathStart(SyringeRegisters *r) {
+    if (r && r->origin == find_path_start_hook && Features().smooth_path_budget) {
+        LARGE_INTEGER t{};
+        QueryPerformanceCounter(&t);
+        g_PathBudget.BeginPath(Read<int>(0x00A8ED84), t.QuadPart);
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTFindPathEnd1(SyringeRegisters *r) {
+    if (r && r->origin == find_path_end1_hook && Features().smooth_path_budget) {
+        LARGE_INTEGER t{};
+        QueryPerformanceCounter(&t);
+        g_PathBudget.EndPath(t.QuadPart);
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTFindPathEnd2(SyringeRegisters *r) {
+    if (r && r->origin == find_path_end2_hook && Features().smooth_path_budget) {
+        LARGE_INTEGER t{};
+        QueryPerformanceCounter(&t);
+        g_PathBudget.EndPath(t.QuadPart);
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTWalkPathDelay1(SyringeRegisters *r) {
+    if (r && r->origin == walk_path_delay1_hook && Features().smooth_path_budget) TryDeferPathDelay(r->ECX);
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTWalkPathDelay2(SyringeRegisters *r) {
+    if (r && r->origin == walk_path_delay2_hook && Features().smooth_path_budget) TryDeferPathDelay(r->ECX);
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTDrivePathDelay1(SyringeRegisters *r) {
+    if (r && r->origin == drive_path_delay1_hook && Features().smooth_path_budget) TryDeferPathDelay(r->EAX);
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTDrivePathDelay2(SyringeRegisters *r) {
+    if (r && r->origin == drive_path_delay2_hook && Features().smooth_path_budget) TryDeferPathDelay(r->ECX);
+    return 0;
+}
+
 extern "C" __declspec(dllexport) unsigned __cdecl MTGroundScan(SyringeRegisters *r) {
     const auto &features = Features();
     if (!r || r->origin != ground_hook || !features.targeting) return 0;
@@ -906,23 +1023,76 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTGroundScan(SyringeRegisters 
     if (!features.whole_loop || r->EBX != 0 || !RetailTechnoTable(r->ESI)) {
         return features.owner_check ? CheckOwner(*r) : 0;
     }
-    int count = Read<int>(technos, 0x10);
-    if (count < 64) return 0;
+    int const count = Read<int>(technos, 0x10);
+    if (count <= 0 || (count < 64 && !features.ground_frame_cache)) return 0;
     static thread_local bool busy = false;
     if (busy) return 0;
     busy = true;
     struct Reset { bool &flag; ~Reset() { flag = false; } } reset{busy};
     GroundScan scan(*r);
-    static thread_local GroundIndex snapshot;
     int const workers = MTRuntime::Is_Combat_Enabled() ? MTRuntime::Worker_Count() : 1;
     int const grain = GroundGrain(count, workers);
-    int next = ScanGround(snapshot, scan, features.stable, features.stable, [&](int n, auto work) {
+    auto parallel = [&](int n, auto work) {
         if (workers > 1 && !MTRuntime::In_Parallel_Region()) {
             MTRuntime::Parallel_For(n, grain, [&](int begin, int end, int) { work(begin, end); });
         } else {
             work(0, n);
         }
-    });
+    };
+    if (features.ground_frame_cache) {
+        int const frame = Read<int>(0x00A8ED84);
+        Address const vec = Read<Address>(technos, 4);
+        if (!vec) {
+            g_GroundCache.Invalidate();
+            return 0;
+        }
+        Address const first = Read<Address>(vec, 0);
+        Address const mid = Read<Address>(vec, static_cast<unsigned>(count / 2) * 4u);
+        Address const last = Read<Address>(vec, static_cast<unsigned>(count - 1) * 4u);
+        bool ready = g_GroundCache.Matches(frame, count, vec, first, mid, last);
+        if (!ready) {
+            ready = g_GroundCache.Build(frame, count, vec, first, mid, last,
+                [vec](int i) { return ReadGroundFrameEntry(vec, i); },
+                [&](int n, auto work) {
+                    if (n >= 256) parallel(n, work);
+                    else work(0, n);
+                });
+        }
+        if (ready) {
+            auto const relations = scan.Relations();
+            if (!relations) return 0;
+            auto const owners = relations->permitted & (scan.AllowsFriendly() ? ~0u : ~relations->allied);
+            bool resume_current = false;
+            int next = g_GroundCache.VisitHousesOrdered(owners, [&](const GroundFrameEntry &e) {
+                if (e.object == scan.attacker) return true;
+                if (scan.check_rtti && e.rtti != 0 && ((1u << e.rtti) & static_cast<unsigned>(scan.mask)) == 0) {
+                    return true;
+                }
+                if (scan.require_discovered && e.rtti != 2 && (e.flags & 2u) == 0) return true;
+                if ((scan.method & 0x9000) != 0 && e.rtti != 6) return true;
+                if (scan.check_zone && (e.rtti == 1 || e.rtti == 15) && (e.flags & 1u) == 0
+                    && !scan.InZone(e.x, e.y)) return true;
+
+                if (Read<int>(technos, 0x10) != count || Read<Address>(technos, 4) != vec
+                    || Read<Address>(vec, static_cast<unsigned>(e.index) * 4u) != e.object) {
+                    g_GroundCache.Invalidate();
+                    resume_current = true;
+                    return false;
+                }
+                if (Read<unsigned char>(e.object, 0x81) != 0 || Read<int>(e.object, 0x6C) == 0) return true;
+                scan.Score(e.object);
+                if (Read<int>(technos, 0x10) != count) {
+                    g_GroundCache.Invalidate();
+                    return false;
+                }
+                return true;
+            });
+            if (resume_current) --next;
+            return scan.Resume(*r, next);
+        }
+    }
+    static thread_local GroundIndex snapshot;
+    int const next = ScanGround(snapshot, scan, features.stable, features.stable, parallel);
     return next < 0 ? 0 : scan.Resume(*r, next);
 }
 

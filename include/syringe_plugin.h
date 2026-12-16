@@ -96,6 +96,13 @@ inline constexpr std::uint32_t walk_arrive_hook = 0x75BD70u;
 inline constexpr std::uint32_t walk_clamp_hook = 0x75BFC6u;
 inline constexpr std::uint32_t mech_arrive_hook = 0x5B11DDu;
 inline constexpr std::uint32_t mech_clamp_hook = 0x5B14C4u;
+inline constexpr std::uint32_t find_path_start_hook = 0x42C900u;
+inline constexpr std::uint32_t find_path_end1_hook = 0x42CB36u;
+inline constexpr std::uint32_t find_path_end2_hook = 0x42CCC4u;
+inline constexpr std::uint32_t walk_path_delay1_hook = 0x75AF2Au;
+inline constexpr std::uint32_t walk_path_delay2_hook = 0x75B8ECu;
+inline constexpr std::uint32_t drive_path_delay1_hook = 0x4B2825u;
+inline constexpr std::uint32_t drive_path_delay2_hook = 0x4B3699u;
 
 inline constexpr std::uint32_t retail_image_base = 0x00400000;
 inline constexpr std::uint32_t retail_min_image_size = 0x00793000;
@@ -163,6 +170,10 @@ struct PluginSettings {
     bool arcing_fix = true;
     bool fast_walk_fix = true;
     int workers = 0;
+    bool ground_frame_cache = true;
+    bool smooth_path_budget = true;
+    int path_budget_us = 3500;
+    int path_min_quota = 16;
 
     bool EffectiveTargeting() const { return enable_combat && targeting; }
     bool EffectiveOwnerCheck() const { return EffectiveTargeting() && owner_check; }
@@ -182,6 +193,8 @@ struct PluginSettings {
     bool EffectiveUnlimitedSelect() const { return unlimited_select; }
     bool EffectiveArcingFix() const { return arcing_fix; }
     bool EffectiveFastWalkFix() const { return fast_walk_fix; }
+    bool EffectiveGroundFrameCache() const { return enable_combat && targeting && ground_frame_cache; }
+    bool EffectiveSmoothPathBudget() const { return smooth_path_budget; }
 };
 
 struct RetailPaths {
@@ -196,6 +209,8 @@ struct RetailPaths {
     bool unlimited_select = false;
     bool arcing_fix = false;
     bool fast_walk_fix = false;
+    bool ground_frame_cache = false;
+    bool smooth_path_budget = false;
 
     bool AnyParallel() const {
         return whole_loop || sidebar || dsurface_blit || xsurface_blit || xsurface_fill
@@ -214,7 +229,8 @@ struct RetailPaths {
             | (std::uint32_t(ionblast_draw) << 16) | (std::uint32_t(bullet_create_fast) << 17)
             | (std::uint32_t(infantry_draw_fast) << 18) | (std::uint32_t(zone_filter) << 19)
             | (std::uint32_t(unlimited_control) << 20) | (std::uint32_t(unlimited_select) << 21)
-            | (std::uint32_t(arcing_fix) << 22) | (std::uint32_t(fast_walk_fix) << 23);
+            | (std::uint32_t(arcing_fix) << 22) | (std::uint32_t(fast_walk_fix) << 23)
+            | (std::uint32_t(ground_frame_cache) << 24) | (std::uint32_t(smooth_path_budget) << 25);
     }
 };
 
@@ -227,6 +243,7 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(0x4F9A50, 0x4F9AE0) == 0xF4E3BE9C && span(0x6F9DC0, 0x6F9DC7) == 0x45E101CC;
     p.owner_check = p.targeting && s.EffectiveOwnerCheck();
     p.whole_loop = p.targeting && span(ground_hook + 6, 0x6F9DA1) == 0x3964124D;
+    p.ground_frame_cache = p.whole_loop && s.EffectiveGroundFrameCache();
     p.zone_filter = p.whole_loop && span(0x56D230u, 0x56D385u) == 0x838A4DD5u;
     p.stable = p.whole_loop && span(0x6F7CA0, 0x6F8960) == 0x7F0B39DD
         && span(0x7E1608, 0x811074) == 0x23795907;
@@ -330,6 +347,18 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(0x5B11A0u, mech_arrive_hook) == 0x7AC60864u
         && span(mech_arrive_hook + 9, mech_clamp_hook) == 0x24660C5Bu
         && span(mech_clamp_hook + 7, 0x5B1550u) == 0x9DC9CD5Cu;
+    p.smooth_path_budget = s.EffectiveSmoothPathBudget()
+        && span(find_path_start_hook + 5, 0x42C920u) == 0xEDD9D2A7u
+        && span(find_path_end1_hook + 6, 0x42CB42u) == 0x4255AC50u
+        && span(find_path_end2_hook + 7, 0x42CCCEu) == 0x93A97641u
+        && span(0x75AF16u, walk_path_delay1_hook) == 0xD8578A1Au
+        && span(walk_path_delay1_hook + 6, 0x75AF68u) == 0x44832E07u
+        && span(0x75B8E2u, walk_path_delay2_hook) == 0xB8386042u
+        && span(walk_path_delay2_hook + 6, 0x75B910u) == 0x4E0C41F2u
+        && span(0x4B281Bu, drive_path_delay1_hook) == 0xF7A450C2u
+        && span(drive_path_delay1_hook + 6, 0x4B284Cu) == 0x1569127Eu
+        && span(0x4B3690u, drive_path_delay2_hook) == 0x9D32DA14u
+        && span(drive_path_delay2_hook + 6, 0x4B36BCu) == 0xB258439Eu;
     return p;
 }
 
@@ -340,6 +369,49 @@ RetailPaths InspectRetail(bool target, bool present, Hash hash, Word word) {
     s.present = present;
     return InspectRetail(s, hash, word);
 }
+
+class PathBudgetTracker {
+    int paths_ = 0, depth_ = 0, last_frame_ = -1;
+    std::int64_t spent_ticks_ = 0, start_tick_ = 0;
+    std::int64_t qpc_freq_ = 0, budget_ticks_ = INT64_MAX;
+    int min_quota_ = 1;
+
+public:
+    void Configure(std::int64_t qpc_freq, int budget_us, int min_quota) {
+        *this = PathBudgetTracker{};
+        qpc_freq_ = qpc_freq;
+        if (qpc_freq_ > 0) budget_ticks_ = (qpc_freq_ * budget_us + 999999) / 1000000;
+        min_quota_ = min_quota;
+    }
+
+    void SyncFrame(int frame) {
+        if (frame == last_frame_) return;
+        last_frame_ = frame;
+        paths_ = 0;
+        spent_ticks_ = 0;
+        depth_ = 0;
+    }
+
+    void BeginPath(int frame, std::int64_t now_tick) {
+        SyncFrame(frame);
+        ++paths_;
+        if (depth_++ == 0) start_tick_ = now_tick;
+    }
+
+    void EndPath(std::int64_t now_tick) {
+        if (depth_ > 0 && --depth_ == 0 && now_tick > start_tick_) {
+            spent_ticks_ += now_tick - start_tick_;
+        }
+    }
+
+    bool ShouldDefer(int frame) const {
+        return frame == last_frame_ && paths_ >= min_quota_ && spent_ticks_ >= budget_ticks_;
+    }
+
+    static int StaggerDelay(std::uintptr_t unit_key, int frame) {
+        return 1 + static_cast<int>(((unit_key >> 4) ^ static_cast<std::uintptr_t>(frame)) & 7u);
+    }
+};
 
 inline int WalkArrivalDistance(int base_dist, int speed, bool under_emp) {
     return under_emp ? base_dist : std::min(std::max(base_dist, speed), 127);
@@ -525,6 +597,97 @@ inline int GroundGrain(int count, int workers) {
     int aligned = ((count / denom) + 63) & ~63;
     return std::clamp(aligned, 64, 256);
 }
+
+struct GroundFrameEntry {
+    int index;
+    std::uintptr_t object;
+    int x, y;
+    std::uint8_t owner, rtti, flags;
+};
+
+class GroundFrameCache {
+    int cached_frame_ = -1, cached_count_ = -1;
+    std::uintptr_t cached_vec_ = 0, cached_first_ = 0, cached_mid_ = 0, cached_last_ = 0;
+    bool valid_ = false;
+    std::array<std::vector<GroundFrameEntry>, 32> by_house_;
+    std::vector<GroundFrameEntry> scratch_;
+
+public:
+    bool Matches(int frame, int count, std::uintptr_t vec, std::uintptr_t first,
+                 std::uintptr_t mid, std::uintptr_t last) const {
+        return valid_ && cached_frame_ == frame && cached_count_ == count && cached_vec_ == vec
+            && cached_first_ == first && cached_mid_ == mid && cached_last_ == last;
+    }
+
+    void Invalidate() { valid_ = false; }
+
+    template<class Read, class Parallel>
+    bool Build(int frame, int count, std::uintptr_t vec, std::uintptr_t first, std::uintptr_t mid,
+               std::uintptr_t last, Read read, Parallel parallel) {
+        Invalidate();
+        if (count < 0) return false;
+        try {
+            scratch_.resize(static_cast<std::size_t>(count));
+            std::atomic<bool> abort{false};
+            if (count > 0) {
+                parallel(count, [&](int begin, int end) {
+                    if (abort.load(std::memory_order_relaxed)) return;
+                    for (int i = begin; i < end; ++i) {
+                        std::optional<GroundFrameEntry> const entry = read(i);
+                        if (!entry || entry->index < 0) {
+                            scratch_[i].index = -1;
+                        } else if (entry->owner >= 32) {
+                            abort.store(true, std::memory_order_relaxed);
+                            return;
+                        } else {
+                            scratch_[i] = *entry;
+                        }
+                    }
+                });
+            }
+            if (abort.load(std::memory_order_relaxed)) return false;
+
+            // Scattering after the workers finish keeps each house in Technos order.
+            for (auto &house : by_house_) house.clear();
+            for (auto const &entry : scratch_) {
+                if (entry.index >= 0) by_house_[entry.owner].push_back(entry);
+            }
+        } catch (...) {
+            return false;
+        }
+        cached_frame_ = frame;
+        cached_count_ = count;
+        cached_vec_ = vec;
+        cached_first_ = first;
+        cached_mid_ = mid;
+        cached_last_ = last;
+        valid_ = true;
+        return true;
+    }
+
+    template<class Visit>
+    int VisitHousesOrdered(std::uint32_t owner_mask, Visit visit) const {
+        if (!valid_) return -1;
+        struct Cursor { const GroundFrameEntry *current, *end; };
+        Cursor cursors[32];
+        int active = 0;
+        for (; owner_mask; owner_mask &= owner_mask - 1) {
+            auto const &house = by_house_[std::countr_zero(owner_mask)];
+            if (!house.empty()) cursors[active++] = {house.data(), house.data() + house.size()};
+        }
+        while (active > 0) {
+            int lowest = 0;
+            for (int i = 1; i < active; ++i) {
+                if (cursors[i].current->index < cursors[lowest].current->index) lowest = i;
+            }
+            auto &cursor = cursors[lowest];
+            auto const &entry = *cursor.current;
+            if (!visit(entry)) return entry.index + 1;
+            if (++cursor.current == cursor.end) cursor = cursors[--active];
+        }
+        return cached_count_;
+    }
+};
 
 struct GroundCandidate {
     int owner;

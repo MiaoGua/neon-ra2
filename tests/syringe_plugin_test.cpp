@@ -22,6 +22,7 @@
 #include "dialog.h"
 #include "geometry.h"
 #include "techno.h"
+#include "foot.h"
 #include "infantry.h"
 #include "infatype.h"
 #include "unit.h"
@@ -81,6 +82,7 @@ static_assert(offsetof(TechnoTypeClass, MZone) == 0x5B4 && offsetof(BuildingType
 static_assert(offsetof(TechnoTypeClass, AttackFriendlies) == 0x6C0 && offsetof(InfantryClass, Class) == 0x6C0);
 static_assert(offsetof(InfantryTypeClass, IsEngineer) == 0xEC3);
 static_assert(offsetof(HouseClass, HeapID) == 0x30 && offsetof(HouseClass, Enemy) == 0x5600);
+static_assert(offsetof(FootClass, PathDelay) == 0x640);
 static_assert(offsetof(UnitClass, TerrainPalette) == 0x6D3);
 static_assert(offsetof(AnimClass, OwnerObject) == 0xCC && offsetof(AnimClass, YSortAdjust) == 0x104);
 static_assert(RTTI_BULLET == 8);
@@ -313,6 +315,93 @@ void Targeting() {
     ScanGround(index, sparse, false, false, parallel);
     Require(sparse.calls == sparse_ref.calls && sparse.best.object == 128, "snapshot missed appended candidate");
     MTRuntime::Shutdown();
+}
+
+void AntiStutterBudgetAndCache() {
+    PathBudgetTracker budget;
+    budget.Configure(1000000, 3500, 4);
+    int frame = 42;
+    std::int64_t tick = 0;
+    auto run_path = [&](int us) {
+        budget.BeginPath(frame, tick);
+        tick += us;
+        budget.EndPath(tick);
+    };
+    for (int i = 0; i < 3; ++i) {
+        run_path(2000);
+        Require(!budget.ShouldDefer(frame), "path budget deferred before the minimum quota");
+    }
+    run_path(100);
+    Require(budget.ShouldDefer(frame), "path budget ignored the quota and time limit");
+    Require(!budget.ShouldDefer(frame + 1), "path deferral carried into the next frame");
+
+    // Nested work contributes only once to the outer path's 2000 us.
+    ++frame;
+    budget.BeginPath(frame, tick);
+    tick += 500;
+    run_path(1000);
+    tick += 500;
+    budget.EndPath(tick);
+    run_path(1000);
+    run_path(499);
+    Require(!budget.ShouldDefer(frame), "nested path time counted twice at 3499 us");
+    run_path(1);
+    Require(budget.ShouldDefer(frame), "nested path timing missed the 3500 us threshold");
+
+    unsigned delays = 0;
+    for (std::uintptr_t key = 0x1000; key < 0x1080; key += 16) {
+        int const delay = PathBudgetTracker::StaggerDelay(key, frame);
+        Require(delay >= 1 && delay <= 8, "path delay outside the 1 to 8 frame range");
+        delays |= 1u << (delay - 1);
+    }
+    Require(delays == 0xFFu, "distinct units did not spread across all eight path delays");
+
+    constexpr int count = 320;
+    constexpr std::uint8_t houses[] = {0, 1, 2, 5};
+    std::vector<GroundFrameEntry> units(count);
+    std::vector<int> expected;
+    for (int i = 0; i < count; ++i) {
+        auto const owner = houses[i % 4];
+        std::uintptr_t const object = i % 11 == 3 ? 0 : 0x1000u + 16u * i;
+        units[i] = {i % 13 == 5 ? -1 : i, object, i * 2, i * 3, owner, 0, 0};
+        if (object && units[i].index >= 0 && (owner == 1 || owner == 5)) expected.push_back(i);
+    }
+    auto read = [&](int i) -> std::optional<GroundFrameEntry> {
+        if (!units[i].object) return std::nullopt;
+        return units[i];
+    };
+    auto ranges = [](int n, auto work) {
+        work(n / 2, n);
+        work(0, n / 4);
+        work(n / 4, n / 2);
+    };
+    GroundFrameCache cache;
+    auto const vec = reinterpret_cast<std::uintptr_t>(units.data());
+    auto const first = units.front().object, mid = units[count / 2].object, last = units.back().object;
+    Require(cache.Build(frame, count, vec, first, mid, last, read, ranges), "ground frame cache build failed");
+    Require(cache.Matches(frame, count, vec, first, mid, last), "unchanged ground frame missed the cache");
+    Require(!cache.Matches(frame + 1, count, vec, first, mid, last), "ground cache reused a previous frame");
+    Require(!cache.Matches(frame, count - 1, vec, first, mid, last), "ground cache ignored a count change");
+    Require(!cache.Matches(frame, count, vec + 1, first, mid, last), "ground cache ignored a vector change");
+    Require(!cache.Matches(frame, count, vec, first + 16, mid, last), "ground cache ignored a new first unit");
+    Require(!cache.Matches(frame, count, vec, first, mid + 16, last), "ground cache ignored a new middle unit");
+    Require(!cache.Matches(frame, count, vec, first, mid, last + 16), "ground cache ignored a new last unit");
+
+    constexpr unsigned mask = (1u << 1) | (1u << 5);
+    std::vector<int> visited;
+    int const end = cache.VisitHousesOrdered(mask, [&](const GroundFrameEntry &entry) {
+        Require(entry.owner == 1 || entry.owner == 5, "ground cache visited an unselected house");
+        visited.push_back(entry.index);
+        return true;
+    });
+    Require(end == count && visited == expected, "ground cache visits differed from the ordered linear scan");
+    visited.clear();
+    int const next = cache.VisitHousesOrdered(mask, [&](const GroundFrameEntry &entry) {
+        visited.push_back(entry.index);
+        return visited.size() < 17;
+    });
+    Require(visited.size() == 17 && std::equal(visited.begin(), visited.end(), expected.begin())
+            && next == visited.back() + 1, "ground cache failed to stop and resume after the selected unit");
 }
 
 void Presentation() {
@@ -813,7 +902,14 @@ constexpr Signature signatures[] = {
     {walk_clamp_hook,  7, "MTWalkStepClamp", {0x8B, 0x4D, 0x0C, 0x89, 0x44, 0x24, 0x14}},
     {mech_arrive_hook, 9, "MTMechArrive",    {0x83, 0xF8, 0x10, 0x0F, 0x8D, 0xC4, 0x02, 0x00, 0x00}},
     {mech_clamp_hook,  7, "MTMechStepClamp", {0x8B, 0x4B, 0x0C, 0x89, 0x44, 0x24, 0x18}},
-    {reset_selectables_hook, 10, "MTResetSelectables", {0xC7, 0x85, 0xB0, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}}
+    {reset_selectables_hook, 10, "MTResetSelectables", {0xC7, 0x85, 0xB0, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+    {find_path_start_hook,   5, "MTFindPathStart",   {0x83, 0xEC, 0x20, 0x53, 0x55}},
+    {find_path_end1_hook,    6, "MTFindPathEnd1",    {0x5F, 0x5E, 0x5D, 0x33, 0xC0, 0x5B}},
+    {find_path_end2_hook,    7, "MTFindPathEnd2",    {0x5F, 0x5E, 0x5D, 0x5B, 0x83, 0xC4, 0x20}},
+    {walk_path_delay1_hook,  6, "MTWalkPathDelay1",  {0x8B, 0x91, 0x40, 0x06, 0x00, 0x00}},
+    {walk_path_delay2_hook,  6, "MTWalkPathDelay2",  {0x8B, 0xB1, 0x40, 0x06, 0x00, 0x00}},
+    {drive_path_delay1_hook, 6, "MTDrivePathDelay1", {0x8B, 0x90, 0x40, 0x06, 0x00, 0x00}},
+    {drive_path_delay2_hook, 6, "MTDrivePathDelay2", {0x8B, 0xB1, 0x40, 0x06, 0x00, 0x00}}
 };
 
 struct Interval { unsigned begin, end; };
@@ -1018,7 +1114,8 @@ void CheckPatchedRetail(const void *mapped, const IMAGE_SECTION_HEADER &section,
             && paths.dsurface_blit && paths.xsurface_blit && paths.xsurface_fill && paths.voxel_cache
             && paths.bullet_voxel_cache && paths.detach_bullet_fast && paths.ionblast_draw
             && paths.bullet_create_fast && paths.infantry_draw_fast && paths.unlimited_control
-            && paths.unlimited_select && paths.arcing_fix && paths.fast_walk_fix,
+            && paths.unlimited_select && paths.arcing_fix && paths.fast_walk_fix
+            && paths.ground_frame_cache && paths.smooth_path_budget,
             ("InspectRetail disabled required features with " + label).c_str());
 }
 
@@ -1064,7 +1161,8 @@ void RetailBenchmark(const fs::path &path) {
             && original_paths.bullet_voxel_cache && original_paths.detach_bullet_fast && original_paths.ionblast_draw
             && original_paths.bullet_create_fast && original_paths.infantry_draw_fast && original_paths.zone_filter
             && original_paths.unlimited_control && original_paths.unlimited_select && original_paths.arcing_fix
-            && original_paths.fast_walk_fix && !original_paths.owner_check, "retail paths disabled");
+            && original_paths.fast_walk_fix && original_paths.ground_frame_cache && original_paths.smooth_path_budget
+            && !original_paths.owner_check, "retail paths disabled");
     Require(hooked_paths.stable && hooked_paths.whole_loop && hooked_paths.sidebar
             && hooked_paths.dsurface_blit && hooked_paths.xsurface_blit && hooked_paths.xsurface_fill
             && hooked_paths.voxel_cache && hooked_paths.layer_sort && hooked_paths.fast_sort_y
@@ -1072,7 +1170,7 @@ void RetailBenchmark(const fs::path &path) {
             && hooked_paths.bullet_voxel_cache && hooked_paths.detach_bullet_fast && hooked_paths.ionblast_draw
             && hooked_paths.bullet_create_fast && hooked_paths.infantry_draw_fast && hooked_paths.zone_filter
             && hooked_paths.unlimited_control && hooked_paths.unlimited_select && hooked_paths.arcing_fix
-            && hooked_paths.fast_walk_fix,
+            && hooked_paths.fast_walk_fix && hooked_paths.ground_frame_cache && hooked_paths.smooth_path_budget,
             "installed Syringe hook bytes invalidated InspectRetail split hashes");
     for (unsigned va : {0x5190DFu, infantry_draw_hook + 6u, 0x519291u})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1u << 18)),
@@ -1090,6 +1188,8 @@ void RetailBenchmark(const fs::path &path) {
             "modified projectile pitch code did not disable just the arcing fix");
     Require(inspect_cfg(defaults, 0x75BD30u).Mask() == (original_paths.Mask() & ~(1u << 23)),
             "modified walk code did not disable just the fast walk fix");
+    Require(inspect_cfg(defaults, 0x42C905u).Mask() == (original_paths.Mask() & ~(1u << 25)),
+            "modified pathfinding code did not disable just the smooth path budget");
     Require(!inspect_cfg(defaults, bullet_create_hook + 6u).bullet_create_fast,
             "modified bullet creation code accepted");
     for (unsigned va : {bullet_voxel_hook + 6u, bullet_voxel_store_hook + 6u, 0x4AF2A0u, 0x753C70u})
@@ -1126,7 +1226,7 @@ void RetailBenchmark(const fs::path &path) {
             && !gated.bullet_voxel_cache && !gated.detach_bullet_fast && !gated.ionblast_draw
             && !gated.bullet_create_fast && !gated.infantry_draw_fast && !gated.zone_filter
             && gated.reveal_area1 && gated.reveal_area3 && gated.unlimited_control && gated.unlimited_select
-            && gated.arcing_fix && gated.fast_walk_fix,
+            && gated.arcing_fix && gated.fast_walk_fix && !gated.ground_frame_cache && gated.smooth_path_budget,
             "subsystem INI gating mismatch");
 
     using Unit = MockRetailTechno;
@@ -1327,7 +1427,8 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         expected.bullet_voxel_cache = expected.detach_bullet_fast = expected.ionblast_draw = true;
         expected.bullet_create_fast = expected.infantry_draw_fast = expected.zone_filter = true;
         expected.unlimited_control = expected.unlimited_select = expected.arcing_fix = expected.fast_walk_fix = true;
-        Require(expected.Mask() == 0xFFFFFDu && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
+        expected.ground_frame_cache = expected.smooth_path_budget = true;
+        Require(expected.Mask() == 0x3FFFFFDu && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
                 "DLL MTSyringeInspectModule disabled retail gamemd.exe features");
         for (const auto &ext : external_dlls) {
             Require(fs::exists(ext), "external Syringe plugin DLL not found");
@@ -1366,6 +1467,8 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         check_gate(L"EnableUnlimitedSelect", 21);
         check_gate(L"EnableArcingFix", 22);
         check_gate(L"EnableFastWalkFix", 23);
+        check_gate(L"EnableGroundFrameCache", 24);
+        check_gate(L"EnableSmoothPathBudget", 25);
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"true", L".\\RA2MD.INI") != FALSE
                 && WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"false", L".\\RA2ModernMT.ini") != FALSE,
                 "arcing fix INI writes failed");
@@ -1384,6 +1487,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
 int __cdecl wmain(int argc, wchar_t **argv) {
     try {
         Targeting();
+        AntiStutterBudgetAndCache();
         Presentation();
         SurfaceBlitAndFill();
         VoxelCacheAndSort();
