@@ -29,11 +29,16 @@
 - **每对象独立确定性随机数与深度空闲休眠**（`src/mt_world_opt.cpp`）：基于 `SplitMix64` 的每对象回合 RNG、深度 Idle Sleep 与共享弹体动画索引，大幅降低静止或待机单位的每帧轮询开销。
 
 ### 5. Ares 3.0 / Phobos / 心灵终结（Mental Omega 3.3.6）即装即用插件（`RA2ModernMT.dll`）
-- 针对依赖原版 32 位 `gamemd.exe` 二进制地址钩子的 Mod（如 **Ares 3.0**、**Phobos**、**Mental Omega 3.3.6** 及焚风崛起等 Phobos 衍生版），x86 构建生成零外部运行库依赖（静态 `/MT`）的独立 Syringe 插件 **`RA2ModernMT.dll`**（`plugins/syringe/ra2_modern_mt_dll.cpp`），共 **48 个钩子**，与 **Ares 3.0（1,448 个钩子）**、**Phobos（570 个钩子 + `DEFINE_FUNCTION_JUMP`）** 及 MOTrainer 全部 **零冲突**。
+- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.4.0**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **51 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，不通过跳板执行相对调用或分支。
 - **解压即用**：直接将 `RA2ModernMT.dll`、`RA2ModernMT.dll.inj` 与可选的 `RA2ModernMT.ini` 解压到**原版心灵终结根目录**即可通过 `MentalOmegaClient.exe` 自动加载，无需修改 `RA2MO.ini` 或 `ddraw.ini`（内置 `EnableAutoMultiCore=true` 自动解除 `cnc-ddraw` 单核锁并开启 1ms Windows 高精度定时器，所有优化与修复默认开启）。
 - **已内置性能优化与原版顽疾修复**（均可在 `RA2ModernMT.ini` 中独立开关，原生 `neon-ra2` 引擎亦同步修复）：
-  - **SSE2 整图级 16 位精灵/体素/阴影光栅器 + 动画解绑预筛**：在 `Bit_Blit` (`0x43786C`) 与 `RLE_Blit` (`0x437D87`) 层用整图级 SSE2 8 像素向量化加速最热的 4 个 16 位渲染器（`EnableFastBlitters`，零逐行虚表/跳板开销）+ 过滤 `AnimPtrTracker` 中 99.95% 无关建筑的 `Detach` 调用（`EnableDetachAnimFast`），在 4K 1,600 单位实机采样中直接将活跃 CPU 占用降低 20%、`Detach` 热点归零。
-  - **大兵团稳帧引擎**：每帧共享按阵营分桶 + 32×32 空间位图 + 懒加载区域缓存的 `GroundFrameCache`（`EnableGroundFrameCache`）、用空间包围盒替代 O(N×R²) 警戒螺旋扫描（`EnableGroundSpiralFast`）、4×4 区块 Top-4 共享索敌缓存（防过量集火，`EnableGroundTileCache`）以及每帧 A\* 寻路时间预算与 `PathDelay` 错峰防潮（默认 `3.5 ms/帧`、保底 16 次寻路，单人/遭遇战生效、联机自动关闭，`EnableSmoothPathBudget`）。
+  - **29 种 16 位 SSE2 位块传输器**（`EnableFastBlitters`）覆盖 `Bit_Blit`（`0x437878`）的 10 种模式和 `RLE_Blit`（`0x437D8F`）的 19 种模式。支持着色精灵、体素阴影、写入 Z 缓冲的建筑，以及 25%、50%、75% 半透明特效。每张图只选择一次传输器，深度或透明度缓冲区回绕时按像素处理。
+  - **卷屏缓冲区清理**（`EnableFastBufferClear`）使用 SSE2 每次填充 8 个 16 位 Z 或 A 缓冲区元素。单次填充达到 65,536 个元素时可由渲染线程池并行处理。体素姿态缓存每次可跳过 16 个连续透明像素。
+  - **脏矩形登记加速**（`EnableFastDirtyArea`）在 `Tactical::Register_Dirty_Area` 中先用包围盒排除不相交的区域，保留原版矩形合并与迷雾刷新规则。空间不足时由原版代码扩容。
+  - **地面索敌**按阵营共享每帧的 32×32 空间位图与区域缓存（`EnableGroundFrameCache`）。警戒螺旋扫描（`EnableGroundSpiralFast`）先通过空间位图跳过无目标区域并按包围盒过滤，配合 4×4 区块共享的前四名候选目标缓存（`EnableGroundTileCache`）大幅降低索敌开销。
+  - **寻路帧预算**（`EnableSmoothPathBudget`）默认每帧 2 ms（`SmoothPathBudgetUs=2000`），至少处理 8 次寻路（`SmoothPathMinQuota=8`）后才会错开后续请求。仅在单人任务和遭遇战中生效。
+  - **对象解绑**通过 `EnableDetachAnimFast` 跳过未引用目标动画的建筑。`ParticleSystemClass` 快速解绑（`EnableSyringeDetachBulletFast`）优先通知来源对象，来源为空时只通知持有该粒子系统的单位或建筑。
+  - **通用对象解绑预筛**（`EnableDetachObjectFast`）复用 `EnableSyringeDetachBulletFast` 的钩子。`ObjectPtrTracker` 中的对象达到 512 个时，工作线程可并行筛选需要解绑的对象，主线程按原顺序调用 `Detach`。列表长度或存储地址发生变化时，主线程从下一项继续串行筛选。
   - 2,048 槽单位与弹体体素姿态缓存、并行 `DSurface`/`XSurface` 位块传输与填充、离地判断加速（`MTInfantryDrawFast`）、高密度子母弹/冲击波渲染与对象解绑加速。
   - **突破大部队操作与框选上限**：解除 `OutList`（128）每帧指令丢弃上限与 `Tactical::SelectableObjects`（500 → 32,768）同屏框选上限（`EnableUnlimitedControl` / `EnableUnlimitedSelect`）。
   - **修复 `Arcing=yes` 低打高落点偏移**：移除原版 `height > 0` 硬编码 45° 与离散欧拉下坠误差，低打高自动补足初速并从高台上方落弹（`EnableArcingFix`）。

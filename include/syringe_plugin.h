@@ -110,6 +110,9 @@ inline constexpr std::uint32_t drive_path_delay2_hook = 0x4B3699u;
 inline constexpr std::uint32_t bit_blit_hook = 0x437878u;
 inline constexpr std::uint32_t rle_blit_hook = 0x437D8Fu;
 inline constexpr std::uint32_t detach_anim_hook = 0x725A2Eu;
+inline constexpr std::uint32_t zbuffer_set_hook = 0x7BCAF0u;
+inline constexpr std::uint32_t abuffer_set_hook = 0x410E70u;
+inline constexpr std::uint32_t register_dirty_area_hook = 0x6D2790u;
 
 inline constexpr std::uint32_t retail_image_base = 0x00400000;
 inline constexpr std::uint32_t retail_min_image_size = 0x00793000;
@@ -179,12 +182,15 @@ struct PluginSettings {
     int workers = 0;
     bool ground_frame_cache = true;
     bool smooth_path_budget = true;
-    int path_budget_us = 3500;
-    int path_min_quota = 16;
+    int path_budget_us = 2000;
+    int path_min_quota = 8;
     bool ground_spiral_fast = true;
     bool ground_tile_cache = true;
     bool fast_blitters = true;
     bool detach_anim_fast = true;
+    bool enable_fast_buffer_clear = true;
+    bool enable_detach_object_fast = true;
+    bool enable_fast_dirty_area = true;
 
     bool EffectiveTargeting() const { return enable_combat && targeting; }
     bool EffectiveOwnerCheck() const { return EffectiveTargeting() && owner_check; }
@@ -210,6 +216,9 @@ struct PluginSettings {
     bool EffectiveSmoothPathBudget() const { return smooth_path_budget; }
     bool EffectiveFastBlitters() const { return enable_render && fast_blitters; }
     bool EffectiveDetachAnimFast() const { return enable_combat && detach_anim_fast; }
+    bool EffectiveFastBufferClear() const { return enable_render && enable_fast_buffer_clear; }
+    bool EffectiveDetachObjectFast() const { return enable_combat && enable_detach_object_fast; }
+    bool EffectiveFastDirtyArea() const { return enable_render && enable_fast_dirty_area; }
 };
 
 struct RetailPaths {
@@ -230,28 +239,33 @@ struct RetailPaths {
     bool ground_tile_cache = false;
     bool fast_blitters = false;
     bool detach_anim_fast = false;
+    bool fast_buffer_clear = false;
+    bool detach_object_fast = false;
+    bool fast_dirty_area = false;
 
     bool AnyParallel() const {
         return whole_loop || sidebar || dsurface_blit || xsurface_blit || xsurface_fill
-            || layer_sort || parallel_sight;
+            || layer_sort || parallel_sight || fast_buffer_clear || detach_object_fast;
     }
 
-    std::uint32_t Mask() const {
-        return (std::uint32_t(targeting) << 0) | (std::uint32_t(owner_check) << 1)
-            | (std::uint32_t(whole_loop) << 2) | (std::uint32_t(stable) << 3)
-            | (std::uint32_t(sidebar) << 4) | (std::uint32_t(dsurface_blit) << 5)
-            | (std::uint32_t(xsurface_blit) << 6) | (std::uint32_t(xsurface_fill) << 7)
-            | (std::uint32_t(voxel_cache) << 8) | (std::uint32_t(layer_sort) << 9)
-            | (std::uint32_t(fast_sort_y) << 10) | (std::uint32_t(reveal_area1) << 11)
-            | (std::uint32_t(reveal_area3) << 12) | (std::uint32_t(parallel_sight) << 13)
-            | (std::uint32_t(bullet_voxel_cache) << 14) | (std::uint32_t(detach_bullet_fast) << 15)
-            | (std::uint32_t(ionblast_draw) << 16) | (std::uint32_t(bullet_create_fast) << 17)
-            | (std::uint32_t(infantry_draw_fast) << 18) | (std::uint32_t(zone_filter) << 19)
-            | (std::uint32_t(unlimited_control) << 20) | (std::uint32_t(unlimited_select) << 21)
-            | (std::uint32_t(arcing_fix) << 22) | (std::uint32_t(fast_walk_fix) << 23)
-            | (std::uint32_t(ground_frame_cache) << 24) | (std::uint32_t(smooth_path_budget) << 25)
-            | (std::uint32_t(ground_spiral_fast) << 26) | (std::uint32_t(ground_tile_cache) << 27)
-            | (std::uint32_t(fast_blitters) << 28) | (std::uint32_t(detach_anim_fast) << 29);
+    std::uint64_t Mask() const {
+        return (std::uint64_t(targeting) << 0) | (std::uint64_t(owner_check) << 1)
+            | (std::uint64_t(whole_loop) << 2) | (std::uint64_t(stable) << 3)
+            | (std::uint64_t(sidebar) << 4) | (std::uint64_t(dsurface_blit) << 5)
+            | (std::uint64_t(xsurface_blit) << 6) | (std::uint64_t(xsurface_fill) << 7)
+            | (std::uint64_t(voxel_cache) << 8) | (std::uint64_t(layer_sort) << 9)
+            | (std::uint64_t(fast_sort_y) << 10) | (std::uint64_t(reveal_area1) << 11)
+            | (std::uint64_t(reveal_area3) << 12) | (std::uint64_t(parallel_sight) << 13)
+            | (std::uint64_t(bullet_voxel_cache) << 14) | (std::uint64_t(detach_bullet_fast) << 15)
+            | (std::uint64_t(ionblast_draw) << 16) | (std::uint64_t(bullet_create_fast) << 17)
+            | (std::uint64_t(infantry_draw_fast) << 18) | (std::uint64_t(zone_filter) << 19)
+            | (std::uint64_t(unlimited_control) << 20) | (std::uint64_t(unlimited_select) << 21)
+            | (std::uint64_t(arcing_fix) << 22) | (std::uint64_t(fast_walk_fix) << 23)
+            | (std::uint64_t(ground_frame_cache) << 24) | (std::uint64_t(smooth_path_budget) << 25)
+            | (std::uint64_t(ground_spiral_fast) << 26) | (std::uint64_t(ground_tile_cache) << 27)
+            | (std::uint64_t(fast_blitters) << 28) | (std::uint64_t(detach_anim_fast) << 29)
+            | (std::uint64_t(fast_buffer_clear) << 30) | (std::uint64_t(detach_object_fast) << 31)
+            | (std::uint64_t(fast_dirty_area) << 32);
     }
 };
 
@@ -307,8 +321,7 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(0x41BE00, 0x41BE2D) == 0x6E60E629
         && span(0x459EF0, 0x459F1B) == 0x0A83266D
         && span(0x5F65A0, 0x5F65C1) == 0xEBE84254
-        && span(0x422BE0, 0x422C65) == 0x81221A75
-        && span(0x7E1608, 0x811074) == 0x23795907;
+        && span(0x422BE0, 0x422C65) == 0x81221A75;
 
     bool const map_idx_ok = span(0x5657A0, 0x5657D8) == 0x636B2071;
     p.reveal_area1 = s.EffectiveReveal() && map_idx_ok
@@ -327,6 +340,24 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
     p.detach_bullet_fast = s.EffectiveDetachBulletFast()
         && span(0x725917u, detach_bullet_hook) == 0x5D47727Du
         && span(detach_bullet_hook + 5, 0x725961u) == 0xA2EE58B1u;
+    p.detach_object_fast = p.detach_bullet_fast && s.EffectiveDetachObjectFast()
+        && span(0x5F5230u, 0x5F527Du) == 0xA2FF8963u
+        && span(0x65AAC0u, 0x65AB0Bu) == 0x98EA3E31u
+        && span(0x51AA10u, 0x51AA3Au) == 0x3378D3CFu
+        && span(0x7446E0u, 0x744718u) == 0xEFCEC6D6u
+        && span(0x44E8F0u, 0x44EB08u) == 0x4539A713u
+        && span(0x425150u, 0x4251E7u) == 0xEB2F6B06u
+        && span(0x4684E0u, 0x468668u) == 0x90801821u
+        && span(0x71CFD0u, 0x71CFFAu) == 0x38FC31A8u
+        && span(0x62FE90u, 0x62FF1Fu) == 0x06EC2FF3u
+        // Ares 3.0 can hook three sites in Techno::Detach and two in Foot::Detach.
+        && span(0x7077C0u, 0x707A47u) == 0x3AAE094Fu
+        && span(0x707A51u, 0x707B09u) == 0x1152A3BCu
+        && span(0x707B0Fu, 0x707B19u) == 0xA8E46B74u
+        && span(0x707B1Fu, 0x707CAEu) == 0x8C0C4BBCu
+        && span(0x4D9960u, 0x4D99AAu) == 0x4B847120u
+        && span(0x4D99B0u, 0x4D9A83u) == 0xFA879AC3u
+        && span(0x4D9A89u, 0x4D9BF5u) == 0xB18AB5CFu;
     p.ionblast_draw = s.EffectiveIonBlastDraw() && bsurf_ok
         && span(0x53D850u, ionblast_draw_hook) == 0xBD8738C3u
         && span(ionblast_draw_hook + 5, 0x53D8D8u) == 0x7DBCF62Eu
@@ -397,6 +428,11 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
     p.detach_anim_fast = s.EffectiveDetachAnimFast()
         && span(0x725A24u, detach_anim_hook) == 0xFEEC9F6Bu
         && span(detach_anim_hook + 5, 0x725A4Du) == 0x6D3EA122u;
+    p.fast_buffer_clear = s.EffectiveFastBufferClear()
+        && span(zbuffer_set_hook + 5, 0x7BCB46u) == 0xBE5DBD08u
+        && span(abuffer_set_hook + 5, 0x410EC6u) == 0xBE5DBD08u;
+    p.fast_dirty_area = s.EffectiveFastDirtyArea()
+        && span(register_dirty_area_hook + 9, 0x6D2B42u) == 0xA5C9289Bu;
     return p;
 }
 
@@ -1108,6 +1144,50 @@ inline BoxRect WestwoodRectUnion(const BoxRect &rect1, const BoxRect &rect2) {
     return rect2;
 }
 
+struct RetailDirtyArea {
+    BoxRect area;
+    unsigned char refresh;
+    unsigned char pad[3];
+};
+static_assert(sizeof(RetailDirtyArea) == 20);
+
+inline bool TryRegisterDirtyArea(RetailDirtyArea *vec, int &count, int cap, BoxRect area, bool refresh) {
+    if (!area.Valid() || !vec || count < 0) return false;
+    int const ax1 = area.x + area.width, ay1 = area.y + area.height;
+    int best = INT32_MAX, best_index = -1;
+    for (int i = 0; i < count; ++i) {
+        auto const &r = vec[i].area;
+        if (!r.Valid() || r.x >= ax1 || area.x >= r.x + r.width
+            || r.y >= ay1 || area.y >= r.y + r.height) continue;
+        auto const inter = IntersectRect(r, area);
+        if (inter.x == area.x && inter.y == area.y && inter.width == area.width && inter.height == area.height) {
+            if (!refresh || vec[i].refresh != 0) return true;
+        } else if (inter.x == r.x && inter.y == r.y && inter.width == r.width && inter.height == r.height) {
+            if (refresh || vec[i].refresh == 0) {
+                std::memmove(vec + i, vec + i + 1, (count - i - 1) * sizeof(*vec));
+                --count;
+                --i;
+            }
+        } else {
+            auto const whole = WestwoodRectUnion(r, area);
+            int const size = whole.width * whole.height;
+            if (size < r.width * r.height + area.width * area.height && size < best) {
+                best = size;
+                best_index = i;
+            }
+        }
+    }
+    if (best_index >= 0) {
+        auto &entry = vec[best_index];
+        entry.area = WestwoodRectUnion(area, entry.area);
+        entry.refresh = static_cast<unsigned char>(refresh || entry.refresh != 0);
+        return true;
+    }
+    if (count >= cap) return false;
+    vec[count++] = {area, static_cast<unsigned char>(refresh), {}};
+    return true;
+}
+
 inline bool BlitClip(BoxRect &drect, const BoxRect &dwindow, BoxRect &srect, const BoxRect &swindow) {
     if (drect.width == srect.width && drect.height == srect.height) {
         if (drect.x < 0) {
@@ -1188,6 +1268,28 @@ bool ParallelBlitRows(unsigned char *dst, int dpitch, const unsigned char *src, 
     return true;
 }
 
+inline void FillRow16(unsigned char *dst, int count, std::uint16_t value) {
+    __m128i const pixels = _mm_set1_epi16(static_cast<short>(value));
+    while (count >= 8) {
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), pixels);
+        dst += 16;
+        count -= 8;
+    }
+    for (int i = 0; i < count; ++i) {
+        std::memcpy(dst + 2 * i, &value, sizeof(value));
+    }
+}
+
+template<class Parallel>
+inline void FastFill16(std::uint16_t *dst, int count, std::uint16_t value, Parallel parallel) {
+    if (!dst || count <= 0) return;
+    auto fill = [dst, value](int begin, int end) {
+        FillRow16(reinterpret_cast<unsigned char *>(dst + begin), end - begin, value);
+    };
+    if (count >= 65536) parallel(count, fill);
+    else fill(0, count);
+}
+
 template<class Parallel>
 bool ParallelFillRows(unsigned char *dst, int pitch, int width, int height, int bpp, int color, Parallel parallel) {
     if (!dst || width <= 0 || width > 65536 || height < 32 || height > 65536 || (bpp != 1 && bpp != 2)) return false;
@@ -1208,24 +1310,10 @@ bool ParallelFillRows(unsigned char *dst, int pitch, int width, int height, int 
         return true;
     }
     auto const val16 = static_cast<std::uint16_t>(color);
-    std::uint32_t const val32 = (static_cast<std::uint32_t>(val16) << 16) | val16;
     parallel(height, [&](int y0, int y1) {
         for (int y = y0; y < y1; ++y) {
             auto *row = dst + static_cast<std::size_t>(y) * static_cast<std::size_t>(pitch);
-            int rem = width;
-            if ((reinterpret_cast<std::uintptr_t>(row) & 2u) != 0 && rem > 0) {
-                std::memcpy(row, &val16, sizeof(val16));
-                row += sizeof(val16);
-                --rem;
-            }
-            int pairs = rem >> 1;
-            for (int p = 0; p < pairs; ++p) {
-                std::memcpy(row, &val32, sizeof(val32));
-                row += sizeof(val32);
-            }
-            if ((rem & 1) != 0) {
-                std::memcpy(row, &val16, sizeof(val16));
-            }
+            FillRow16(row, width, val16);
         }
     });
     return true;
@@ -1267,21 +1355,64 @@ inline void WriteEight(WritePixel write) {
     write(7);
 }
 
-template<bool opaque>
-inline void TranslateAlpha8(std::uint16_t *dst, const unsigned char *src, const std::uint16_t *ab,
-                            unsigned zmask, const std::uint16_t *xlat, const std::uint16_t *xlat0,
-                            const std::uint16_t *aLUT) {
-    __m128i const a8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(ab));
-    bool const a_zero = _mm_movemask_epi8(_mm_cmpeq_epi16(a8, _mm_setzero_si128())) == 0xFFFF;
-    if (a_zero) {
-        WriteEight([&](int k) {
-            if ((zmask & (1u << (k * 2))) && (opaque || src[k])) dst[k] = xlat0[src[k]];
-        });
-    } else {
-        WriteEight([&](int k) {
-            if ((zmask & (1u << (k * 2))) && (opaque || src[k])) dst[k] = xlat[src[k] | aLUT[ab[k]]];
-        });
+enum class Encoding { Plain, Transparent, RLE };
+enum class Color { Translate, Darken, Alpha, TintedAlpha };
+enum class Depth { None, Read, Write };
+
+struct Buffer16 {
+    std::uint16_t *ptr;
+    std::uintptr_t end;
+    std::size_t bytes;
+
+    bool Fits(int length) const {
+        auto const start = reinterpret_cast<std::uintptr_t>(ptr);
+        return start <= end && static_cast<std::size_t>(length) <= (end - start) / 2u;
     }
+
+    void Advance(int count) {
+        auto const remaining = end - reinterpret_cast<std::uintptr_t>(ptr);
+        auto const step = static_cast<std::size_t>(count) * 2u;
+        if (step < remaining) {
+            ptr += count;
+        } else {
+            auto const extra = step - remaining;
+            ptr = reinterpret_cast<std::uint16_t *>(end - bytes + (extra < bytes ? extra : extra % bytes));
+        }
+    }
+};
+
+struct DepthRow {
+    int minimum;
+    Buffer16 buffer;
+    const signed char *shape = nullptr;
+};
+
+struct AlphaRow {
+    Buffer16 buffer;
+    const std::uint16_t *lut;
+    std::uint16_t tint = 0;
+};
+
+inline __m128i Select8(__m128i pass, __m128i replacement, __m128i original) {
+    return _mm_or_si128(_mm_and_si128(pass, replacement), _mm_andnot_si128(pass, original));
+}
+
+template<int Pct>
+inline std::uint16_t Lucent(std::uint16_t d, std::uint16_t s, std::uint16_t mask) {
+    static_assert(Pct == 25 || Pct == 50 || Pct == 75);
+    constexpr int shift = Pct == 50 ? 1 : 2;
+    int const dest = (d >> shift) & mask, source = (s >> shift) & mask;
+    return static_cast<std::uint16_t>((Pct == 75 ? 3 : 1) * dest + (Pct == 25 ? 3 : 1) * source);
+}
+
+template<int Pct>
+inline __m128i Lucent8(__m128i d, __m128i s, __m128i mask) {
+    constexpr int shift = Pct == 50 ? 1 : 2;
+    __m128i const dest = _mm_and_si128(_mm_srli_epi16(d, shift), mask);
+    __m128i const source = _mm_and_si128(_mm_srli_epi16(s, shift), mask);
+    __m128i const sum = _mm_add_epi16(dest, source);
+    if constexpr (Pct == 50) return sum;
+    return _mm_add_epi16(sum, _mm_slli_epi16(Pct == 75 ? dest : source, 1));
 }
 
 inline bool RleOpaque8(const unsigned char *src) {
@@ -1291,200 +1422,340 @@ inline bool RleOpaque8(const unsigned char *src) {
     return _mm_movemask_epi8(_mm_cmpeq_epi8(s8, _mm_setzero_si128())) == 0xFF00;
 }
 
-inline __m128i RleZPass8(const std::uint16_t *zb, const signed char *zs, __m128i zmin_v) {
-    __m128i const sign = _mm_set1_epi16(static_cast<short>(0x8000));
+inline __m128i ShapeDepth8(const signed char *zs, __m128i zmin_v) {
     __m128i const zs8 = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(zs));
     __m128i const zs16 = _mm_srai_epi16(_mm_unpacklo_epi8(_mm_setzero_si128(), zs8), 8);
-    __m128i const zadj = _mm_sub_epi16(zmin_v, zs16);
-    __m128i const z8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(zb));
-    return _mm_cmpgt_epi16(_mm_xor_si128(z8, sign), _mm_xor_si128(zadj, sign));
+    return _mm_sub_epi16(zmin_v, zs16);
 }
 
+template<Color Mode, int Pct>
+inline void Paint8(std::uint16_t *dst, const unsigned char *src, __m128i pass,
+                   const std::uint16_t *xlat, __m128i mask, const AlphaRow &alpha) {
+    int const lanes = _mm_movemask_epi8(pass);
+    if (!lanes) return;
+    auto *out = reinterpret_cast<__m128i *>(dst);
+    if constexpr (Mode == Color::Darken) {
+        __m128i const d = _mm_loadu_si128(out);
+        __m128i const dark = _mm_and_si128(_mm_srli_epi16(d, 1), mask);
+        _mm_storeu_si128(out, Select8(pass, dark, d));
+    } else {
+        alignas(16) std::uint16_t colors[8];
+        if constexpr (Mode == Color::Translate) {
+            WriteEight([&](int k) { colors[k] = xlat[src[k]]; });
+        } else {
+            auto const *ab = alpha.buffer.ptr;
+            __m128i const a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(ab));
+            if (_mm_movemask_epi8(_mm_cmpeq_epi16(a, _mm_setzero_si128())) == 0xFFFF) {
+                unsigned const base = alpha.lut[0];
+                WriteEight([&](int k) { colors[k] = xlat[src[k] | base]; });
+            } else if (lanes == 0xFFFF) {
+                WriteEight([&](int k) { colors[k] = xlat[src[k] | alpha.lut[ab[k]]]; });
+            } else {
+                std::memset(colors, 0, sizeof(colors));
+                for (unsigned bits = static_cast<unsigned>(lanes) & 0x5555u; bits; bits &= bits - 1) {
+                    int const k = std::countr_zero(bits) / 2;
+                    colors[k] = xlat[src[k] | alpha.lut[ab[k]]];
+                }
+            }
+        }
+        __m128i s = _mm_load_si128(reinterpret_cast<const __m128i *>(colors));
+        if constexpr (Mode == Color::TintedAlpha) {
+            s = _mm_or_si128(s, _mm_set1_epi16(static_cast<short>(alpha.tint)));
+        }
+        if constexpr (Pct != 0) {
+            __m128i const d = _mm_loadu_si128(out);
+            s = Select8(pass, Lucent8<Pct>(d, s, mask), d);
+        } else if (lanes != 0xFFFF) {
+            s = Select8(pass, s, _mm_loadu_si128(out));
+        }
+        _mm_storeu_si128(out, s);
+    }
+}
+
+template<Encoding Input, Color Mode, Depth Z = Depth::None, int Pct = 0>
+inline void Draw16(std::uint16_t *dst, const unsigned char *src, int length, int leadskip,
+                   const std::uint16_t *xlat, std::uint16_t mask = 0, DepthRow z = {}, AlphaRow alpha = {}) {
+    constexpr bool rle = Input == Encoding::RLE;
+    constexpr bool use_z = Z != Depth::None;
+    constexpr bool use_alpha = Mode == Color::Alpha || Mode == Color::TintedAlpha;
+    if (length <= 0) return;
+    if constexpr (rle) {
+        if (leadskip > 0) {
+            int const extra = RleSkipLeading(src, leadskip);
+            if (extra >= length) return;
+            dst += extra;
+            length -= extra;
+            if constexpr (use_z) z.buffer.Advance(extra);
+            if constexpr (use_alpha) alpha.buffer.Advance(extra);
+        }
+    } else if constexpr (use_z) {
+        if (z.minimum >= 65535) return;
+    }
+
+    auto paint = [&](unsigned char v, int i) {
+        int depth = z.minimum;
+        if constexpr (use_z) {
+            if constexpr (rle) depth -= int(z.shape[i]);
+            if (depth >= int(z.buffer.ptr[i])) return;
+        }
+        if constexpr (Mode == Color::Darken) {
+            dst[i] = static_cast<std::uint16_t>((dst[i] >> 1) & mask);
+        } else {
+            unsigned index = v;
+            if constexpr (use_alpha) index |= alpha.lut[alpha.buffer.ptr[i]];
+            auto color = xlat[index];
+            if constexpr (Mode == Color::TintedAlpha) color |= alpha.tint;
+            if constexpr (Pct != 0) color = Lucent<Pct>(dst[i], color, mask);
+            dst[i] = color;
+        }
+        if constexpr (Z == Depth::Write) z.buffer.ptr[i] = static_cast<std::uint16_t>(depth);
+    };
+
+    if ((use_z && !z.buffer.Fits(length)) || (use_alpha && !alpha.buffer.Fits(length))) {
+        while (length > 0) {
+            unsigned char const v = *src++;
+            int const run = rle && !v ? *src++ : 1;
+            if (v || Input == Encoding::Plain) paint(v, 0);
+            if (run >= length) break;
+            length -= run;
+            dst += run;
+            if constexpr (use_z) z.buffer.Advance(run);
+            if constexpr (use_z && rle) z.shape += run;
+            if constexpr (use_alpha) alpha.buffer.Advance(run);
+        }
+        return;
+    }
+
+    bool const vector_z = !use_z || !rle || (z.minimum >= 128 && z.minimum <= 65407);
+    __m128i const zero = _mm_setzero_si128();
+    __m128i const full = _mm_set1_epi16(-1);
+    __m128i const sign = _mm_set1_epi16(static_cast<short>(0x8000));
+    __m128i const zmin = _mm_set1_epi16(static_cast<short>(z.minimum));
+    __m128i const mask8 = _mm_set1_epi16(static_cast<short>(mask));
+    for (int i = 0; i < length;) {
+        if (length - i >= 8 && vector_z && (!rle || RleOpaque8(src))) {
+            auto const *block = src;
+            src += 8;
+            __m128i pass = full;
+            if constexpr (Input == Encoding::Transparent) {
+                __m128i const v = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(block));
+                __m128i const empty = _mm_cmpeq_epi8(v, zero);
+                if (_mm_movemask_epi8(empty) == 0xFFFF) {
+                    i += 8;
+                    continue;
+                }
+                pass = _mm_andnot_si128(_mm_unpacklo_epi8(empty, empty), full);
+            }
+            if constexpr (use_z) {
+                auto *zb = reinterpret_cast<__m128i *>(z.buffer.ptr + i);
+                __m128i depth = zmin;
+                if constexpr (rle) depth = ShapeDepth8(z.shape + i, zmin);
+                __m128i const old = _mm_loadu_si128(zb);
+                if (rle || z.minimum >= 0) {
+                    __m128i const closer = _mm_cmpgt_epi16(_mm_xor_si128(old, sign), _mm_xor_si128(depth, sign));
+                    pass = _mm_and_si128(pass, closer);
+                }
+                if constexpr (Z == Depth::Write) _mm_storeu_si128(zb, Select8(pass, depth, old));
+            }
+            auto row = alpha;
+            if constexpr (use_alpha) row.buffer.ptr += i;
+            Paint8<Mode, Pct>(dst + i, block, pass, xlat, mask8, row);
+            i += 8;
+        } else {
+            unsigned char const v = *src++;
+            if constexpr (rle) {
+                if (!v) {
+                    int const run = *src++;
+                    if (run >= length - i) break;
+                    i += run;
+                    continue;
+                }
+            }
+            if (v || Input == Encoding::Plain) paint(v, i);
+            ++i;
+        }
+    }
+}
+
+}
+
+inline void FastBlitPlainXlat16(std::uint16_t *dst, const unsigned char *src, int length,
+                                const std::uint16_t *xlat) {
+    using namespace blit_detail;
+    Draw16<Encoding::Plain, Color::Translate>(dst, src, length, 0, xlat);
 }
 
 inline void FastBlitTransXlat16(std::uint16_t *dst, const unsigned char *src, int length,
                                 const std::uint16_t *xlat) {
-    while (length >= 8) {
-        std::uint64_t s8;
-        std::memcpy(&s8, src, 8);
-        if (s8 != 0) {
-            blit_detail::WriteEight([&](int k) {
-                if (src[k]) dst[k] = xlat[src[k]];
-            });
-        }
-        src += 8;
-        dst += 8;
-        length -= 8;
-    }
-    for (int i = 0; i < length; ++i) {
-        if (src[i]) dst[i] = xlat[src[i]];
-    }
+    using namespace blit_detail;
+    Draw16<Encoding::Transparent, Color::Translate>(dst, src, length, 0, xlat);
+}
+
+inline void FastBlitTransDarken16(std::uint16_t *dst, const unsigned char *src, int length,
+                                  std::uint16_t mask) {
+    using namespace blit_detail;
+    Draw16<Encoding::Transparent, Color::Darken>(dst, src, length, 0, nullptr, mask);
+}
+
+inline void FastBlitTransXlatZRead16(std::uint16_t *dst, const unsigned char *src, int length,
+                                     int z_min, std::uint16_t *zb, std::uintptr_t z_end, std::size_t z_size,
+                                     const std::uint16_t *xlat) {
+    using namespace blit_detail;
+    Draw16<Encoding::Transparent, Color::Translate, Depth::Read>(
+        dst, src, length, 0, xlat, 0, {z_min, {zb, z_end, z_size}});
+}
+
+inline void FastBlitTransDarkenZRead16(std::uint16_t *dst, const unsigned char *src, int length,
+                                       int z_min, std::uint16_t *zb, std::uintptr_t z_end, std::size_t z_size,
+                                       std::uint16_t mask) {
+    using namespace blit_detail;
+    Draw16<Encoding::Transparent, Color::Darken, Depth::Read>(
+        dst, src, length, 0, nullptr, mask, {z_min, {zb, z_end, z_size}});
 }
 
 inline void FastBlitTransXlatAlphaZRead16(std::uint16_t *dst, const unsigned char *src, int length,
                                           int z_min, std::uint16_t *zb, std::uint16_t *ab,
                                           std::uintptr_t z_end, std::size_t z_size,
                                           std::uintptr_t a_end, std::size_t a_size,
-                                          const std::uint16_t *xlat, const std::uint16_t *aLUT) {
-    if (length <= 0) return;
-    std::size_t const bytes = static_cast<std::size_t>(length) * 2u;
-    bool const no_wrap = reinterpret_cast<std::uintptr_t>(zb) + bytes <= z_end
-        && reinterpret_cast<std::uintptr_t>(ab) + bytes <= a_end;
-    if (no_wrap) {
-        if (z_min >= 65535) return;
-        const std::uint16_t *const xlat0 = xlat + aLUT[0];
-        __m128i const sign = _mm_set1_epi16(static_cast<short>(0x8000));
-        __m128i const zmin_bias = _mm_set1_epi16(static_cast<short>(z_min ^ 0x8000));
-        int i = 0;
-        for (; i + 8 <= length; i += 8) {
-            std::uint64_t s8;
-            std::memcpy(&s8, src + i, 8);
-            if (s8 == 0) continue;
-            unsigned zmask = 0xFFFFu;
-            if (z_min >= 0) {
-                __m128i const z8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(zb + i));
-                __m128i const cmp = _mm_cmpgt_epi16(_mm_xor_si128(z8, sign), zmin_bias);
-                zmask = static_cast<unsigned>(_mm_movemask_epi8(cmp));
-                if (zmask == 0) continue;
-            }
-            blit_detail::TranslateAlpha8<false>(dst + i, src + i, ab + i, zmask, xlat, xlat0, aLUT);
-        }
-        for (; i < length; ++i) {
-            if (src[i] && z_min < zb[i]) dst[i] = xlat[src[i] | aLUT[ab[i]]];
-        }
-        return;
+                                          const std::uint16_t *xlat, const std::uint16_t *aLUT,
+                                          std::uint16_t tint = 0) {
+    using namespace blit_detail;
+    DepthRow const z{z_min, {zb, z_end, z_size}};
+    AlphaRow const alpha{{ab, a_end, a_size}, aLUT, tint};
+    if (tint) {
+        Draw16<Encoding::Transparent, Color::TintedAlpha, Depth::Read>(dst, src, length, 0, xlat, 0, z, alpha);
+    } else {
+        Draw16<Encoding::Transparent, Color::Alpha, Depth::Read>(dst, src, length, 0, xlat, 0, z, alpha);
     }
-    for (int i = 0; i < length; ++i) {
-        if (src[i] && z_min < *zb) dst[i] = xlat[src[i] | aLUT[*ab]];
-        zb = WrapBuf16(zb + 1, z_end, z_size);
-        ab = WrapBuf16(ab + 1, a_end, a_size);
-    }
+}
+
+inline void FastBlitTransXlatAlphaZReadWrite16(std::uint16_t *dst, const unsigned char *src, int length,
+                                               int z_min, std::uint16_t *zb, std::uint16_t *ab,
+                                               std::uintptr_t z_end, std::size_t z_size,
+                                               std::uintptr_t a_end, std::size_t a_size,
+                                               const std::uint16_t *xlat, const std::uint16_t *aLUT) {
+    using namespace blit_detail;
+    Draw16<Encoding::Transparent, Color::Alpha, Depth::Write>(
+        dst, src, length, 0, xlat, 0, {z_min, {zb, z_end, z_size}}, {{ab, a_end, a_size}, aLUT});
+}
+
+template<int Pct>
+inline void FastBlitTransLucentAlphaZRead16(std::uint16_t *dst, const unsigned char *src, int length,
+                                            int z_min, std::uint16_t *zb, std::uint16_t *ab,
+                                            std::uintptr_t z_end, std::size_t z_size,
+                                            std::uintptr_t a_end, std::size_t a_size,
+                                            const std::uint16_t *xlat, const std::uint16_t *aLUT,
+                                            std::uint16_t mask) {
+    using namespace blit_detail;
+    Draw16<Encoding::Transparent, Color::Alpha, Depth::Read, Pct>(
+        dst, src, length, 0, xlat, mask, {z_min, {zb, z_end, z_size}}, {{ab, a_end, a_size}, aLUT});
+}
+
+inline void FastRLEBlitTransXlat16(std::uint16_t *dst, const unsigned char *src, int length,
+                                   int leadskip, const std::uint16_t *xlat) {
+    using namespace blit_detail;
+    Draw16<Encoding::RLE, Color::Translate>(dst, src, length, leadskip, xlat);
+}
+
+inline void FastRLEBlitTransDarken16(std::uint16_t *dst, const unsigned char *src, int length,
+                                     int leadskip, std::uint16_t mask) {
+    using namespace blit_detail;
+    Draw16<Encoding::RLE, Color::Darken>(dst, src, length, leadskip, nullptr, mask);
+}
+
+template<int Pct>
+inline void FastRLEBlitTransLucent16(std::uint16_t *dst, const unsigned char *src, int length,
+                                     int leadskip, const std::uint16_t *xlat, std::uint16_t mask) {
+    using namespace blit_detail;
+    Draw16<Encoding::RLE, Color::Translate, Depth::None, Pct>(dst, src, length, leadskip, xlat, mask);
+}
+
+inline void FastRLEBlitTransXlatZRead16(std::uint16_t *dst, const unsigned char *src, int length,
+                                        int leadskip, int z_min, std::uint16_t *zb,
+                                        std::uintptr_t z_end, std::size_t z_size,
+                                        const signed char *zs, const std::uint16_t *xlat) {
+    using namespace blit_detail;
+    Draw16<Encoding::RLE, Color::Translate, Depth::Read>(
+        dst, src, length, leadskip, xlat, 0, {z_min, {zb, z_end, z_size}, zs});
 }
 
 inline void FastRLEBlitTransDarkenZRead16(std::uint16_t *dst, const unsigned char *src, int length,
                                           int leadskip, int z_min, std::uint16_t *zb,
                                           std::uintptr_t z_end, std::size_t z_size,
                                           const signed char *zs, std::uint16_t mask) {
-    if (leadskip > 0) {
-        int const tc = RleSkipLeading(src, leadskip);
-        dst += tc;
-        length -= tc;
-        zb = WrapBuf16(zb + tc, z_end, z_size);
-    }
-    if (length <= 0) return;
-    bool const no_zwrap = reinterpret_cast<std::uintptr_t>(zb) + static_cast<std::size_t>(length) * 2u <= z_end;
-    if (no_zwrap) {
-        bool const vector_z = z_min >= 128 && z_min <= 65407;
-        __m128i const zmin_v = _mm_set1_epi16(static_cast<short>(z_min));
-        __m128i const mask_v = _mm_set1_epi16(static_cast<short>(mask));
-        while (length > 0) {
-            if (length >= 8 && vector_z && blit_detail::RleOpaque8(src)) {
-                __m128i const cmp = blit_detail::RleZPass8(zb, zs, zmin_v);
-                __m128i const d8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(dst));
-                __m128i const dark = _mm_and_si128(_mm_srli_epi16(d8, 1), mask_v);
-                __m128i const res = _mm_or_si128(_mm_and_si128(cmp, dark), _mm_andnot_si128(cmp, d8));
-                _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), res);
-                src += 8;
-                dst += 8;
-                zb += 8;
-                zs += 8;
-                length -= 8;
-                continue;
-            }
-            unsigned char const v = *src++;
-            if (v == 0) {
-                int const run = *src++;
-                if (run >= length) break;
-                length -= run;
-                dst += run;
-                zb += run;
-                zs += run;
-            } else {
-                if (z_min - int(*zs++) < int(*zb++)) *dst = static_cast<std::uint16_t>((*dst >> 1) & mask);
-                ++dst;
-                --length;
-            }
-        }
-        return;
-    }
-    while (length > 0) {
-        unsigned char const v = *src++;
-        int const run = v ? 1 : *src++;
-        if (v && z_min - int(*zs) < int(*zb)) *dst = static_cast<std::uint16_t>((*dst >> 1) & mask);
-        if (run >= length) break;
-        length -= run;
-        dst += run;
-        zb = WrapBuf16(zb + run, z_end, z_size);
-        zs += run;
-    }
+    using namespace blit_detail;
+    Draw16<Encoding::RLE, Color::Darken, Depth::Read>(
+        dst, src, length, leadskip, nullptr, mask, {z_min, {zb, z_end, z_size}, zs});
+}
+
+template<int Pct>
+inline void FastRLEBlitTransLucentZRead16(std::uint16_t *dst, const unsigned char *src, int length,
+                                          int leadskip, int z_min, std::uint16_t *zb,
+                                          std::uintptr_t z_end, std::size_t z_size, const signed char *zs,
+                                          const std::uint16_t *xlat, std::uint16_t mask) {
+    using namespace blit_detail;
+    Draw16<Encoding::RLE, Color::Translate, Depth::Read, Pct>(
+        dst, src, length, leadskip, xlat, mask, {z_min, {zb, z_end, z_size}, zs});
+}
+
+inline void FastRLEBlitTransXlatAlpha16(std::uint16_t *dst, const unsigned char *src, int length,
+                                        int leadskip, std::uint16_t *ab, std::uintptr_t a_end, std::size_t a_size,
+                                        const std::uint16_t *xlat, const std::uint16_t *aLUT) {
+    using namespace blit_detail;
+    Draw16<Encoding::RLE, Color::Alpha>(dst, src, length, leadskip, xlat, 0, {}, {{ab, a_end, a_size}, aLUT});
+}
+
+template<int Pct>
+inline void FastRLEBlitTransLucentAlpha16(std::uint16_t *dst, const unsigned char *src, int length,
+                                          int leadskip, std::uint16_t *ab, std::uintptr_t a_end, std::size_t a_size,
+                                          const std::uint16_t *xlat, const std::uint16_t *aLUT, std::uint16_t mask) {
+    using namespace blit_detail;
+    Draw16<Encoding::RLE, Color::Alpha, Depth::None, Pct>(
+        dst, src, length, leadskip, xlat, mask, {}, {{ab, a_end, a_size}, aLUT});
 }
 
 inline void FastRLEBlitTransXlatAlphaZRead16(std::uint16_t *dst, const unsigned char *src, int length,
                                              int leadskip, int z_min, std::uint16_t *zb, std::uint16_t *ab,
                                              std::uintptr_t z_end, std::size_t z_size,
                                              std::uintptr_t a_end, std::size_t a_size, const signed char *zs,
-                                             const std::uint16_t *xlat, const std::uint16_t *aLUT) {
-    if (leadskip > 0) {
-        int const tc = RleSkipLeading(src, leadskip);
-        dst += tc;
-        length -= tc;
-        zb = WrapBuf16(zb + tc, z_end, z_size);
-        ab = WrapBuf16(ab + tc, a_end, a_size);
+                                             const std::uint16_t *xlat, const std::uint16_t *aLUT,
+                                             std::uint16_t tint = 0) {
+    using namespace blit_detail;
+    DepthRow const z{z_min, {zb, z_end, z_size}, zs};
+    AlphaRow const alpha{{ab, a_end, a_size}, aLUT, tint};
+    if (tint) {
+        Draw16<Encoding::RLE, Color::TintedAlpha, Depth::Read>(dst, src, length, leadskip, xlat, 0, z, alpha);
+    } else {
+        Draw16<Encoding::RLE, Color::Alpha, Depth::Read>(dst, src, length, leadskip, xlat, 0, z, alpha);
     }
-    if (length <= 0) return;
-    std::size_t const bytes = static_cast<std::size_t>(length) * 2u;
-    bool const no_wrap = reinterpret_cast<std::uintptr_t>(zb) + bytes <= z_end
-        && reinterpret_cast<std::uintptr_t>(ab) + bytes <= a_end;
-    if (no_wrap) {
-        const std::uint16_t *const xlat0 = xlat + aLUT[0];
-        bool const vector_z = z_min >= 128 && z_min <= 65407;
-        __m128i const zmin_v = _mm_set1_epi16(static_cast<short>(z_min));
-        while (length > 0) {
-            if (length >= 8 && vector_z && blit_detail::RleOpaque8(src)) {
-                __m128i const cmp = blit_detail::RleZPass8(zb, zs, zmin_v);
-                unsigned const zmask = static_cast<unsigned>(_mm_movemask_epi8(cmp));
-                if (zmask != 0) {
-                    blit_detail::TranslateAlpha8<true>(dst, src, ab, zmask, xlat, xlat0, aLUT);
-                }
-                src += 8;
-                dst += 8;
-                zb += 8;
-                ab += 8;
-                zs += 8;
-                length -= 8;
-                continue;
-            }
-            unsigned char const v = *src++;
-            if (v == 0) {
-                int const run = *src++;
-                if (run >= length) break;
-                length -= run;
-                dst += run;
-                zb += run;
-                ab += run;
-                zs += run;
-            } else {
-                if (z_min - int(*zs++) < int(*zb++)) {
-                    *dst = ab[0] == 0 ? xlat0[v] : xlat[v | aLUT[ab[0]]];
-                }
-                ++dst;
-                ++ab;
-                --length;
-            }
-        }
-        return;
+}
+
+inline void FastRLEBlitTransXlatAlphaZReadWrite16(std::uint16_t *dst, const unsigned char *src, int length,
+                                                  int leadskip, int z_min, std::uint16_t *zb, std::uint16_t *ab,
+                                                  std::uintptr_t z_end, std::size_t z_size,
+                                                  std::uintptr_t a_end, std::size_t a_size, const signed char *zs,
+                                                  const std::uint16_t *xlat, const std::uint16_t *aLUT,
+                                                  std::uint16_t tint = 0) {
+    using namespace blit_detail;
+    DepthRow const z{z_min, {zb, z_end, z_size}, zs};
+    AlphaRow const alpha{{ab, a_end, a_size}, aLUT, tint};
+    if (tint) {
+        Draw16<Encoding::RLE, Color::TintedAlpha, Depth::Write>(dst, src, length, leadskip, xlat, 0, z, alpha);
+    } else {
+        Draw16<Encoding::RLE, Color::Alpha, Depth::Write>(dst, src, length, leadskip, xlat, 0, z, alpha);
     }
-    while (length > 0) {
-        unsigned char const v = *src++;
-        int const run = v ? 1 : *src++;
-        if (v && z_min - int(*zs) < int(*zb)) *dst = xlat[v | aLUT[*ab]];
-        if (run >= length) break;
-        length -= run;
-        dst += run;
-        zb = WrapBuf16(zb + run, z_end, z_size);
-        ab = WrapBuf16(ab + run, a_end, a_size);
-        zs += run;
-    }
+}
+
+template<int Pct>
+inline void FastRLEBlitTransLucentAlphaZRead16(std::uint16_t *dst, const unsigned char *src, int length,
+                                               int leadskip, int z_min, std::uint16_t *zb, std::uint16_t *ab,
+                                               std::uintptr_t z_end, std::size_t z_size,
+                                               std::uintptr_t a_end, std::size_t a_size, const signed char *zs,
+                                               const std::uint16_t *xlat, const std::uint16_t *aLUT,
+                                               std::uint16_t mask) {
+    using namespace blit_detail;
+    Draw16<Encoding::RLE, Color::Alpha, Depth::Read, Pct>(
+        dst, src, length, leadskip, xlat, mask, {z_min, {zb, z_end, z_size}, zs}, {{ab, a_end, a_size}, aLUT});
 }
 
 class BulletVoxelCache {
@@ -1752,15 +2023,13 @@ public:
             + static_cast<std::size_t>(clip.x + draw.x);
         for (int y = 0; y < source.height; ++y) {
             int x = 0;
-            while (x + 8 <= source.width) {
-                std::uint64_t chunk;
-                std::memcpy(&chunk, pixels + x, sizeof(chunk));
-                if (chunk == 0) {
-                    x += 8;
-                    continue;
-                }
-                for (int end = x + 8; x < end; ++x) {
-                    if (pixels[x]) out[x] = translator[pixels[x]];
+            for (; x + 16 <= source.width; x += 16) {
+                __m128i const chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(pixels + x));
+                int const zeros = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, _mm_setzero_si128()));
+                if (zeros == 0xFFFF) continue;
+                for (unsigned lanes = 0xFFFFu ^ static_cast<unsigned>(zeros); lanes; lanes &= lanes - 1) {
+                    int const i = x + std::countr_zero(lanes);
+                    out[i] = translator[pixels[i]];
                 }
             }
             for (; x < source.width; ++x) {

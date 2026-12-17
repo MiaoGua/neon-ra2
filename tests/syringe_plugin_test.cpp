@@ -27,6 +27,8 @@
 #include "infatype.h"
 #include "unit.h"
 #include "anim.h"
+#include "terrain.h"
+#include "partsys.h"
 #include "bullet.h"
 #include "bullettype.h"
 #include "ionblast.h"
@@ -71,11 +73,71 @@ struct LayerLayoutProbe : LayerClass {
     static constexpr std::size_t OffActiveCount() { return offsetof(LayerLayoutProbe, ActiveCount); }
 };
 
+struct RadioLayoutProbe : RadioClass {
+    using RadioClass::RadioLinks;
+};
+
+struct RadioLinksLayoutProbe : decltype(RadioLayoutProbe::RadioLinks) {
+    static constexpr std::size_t OffVector() { return offsetof(RadioLinksLayoutProbe, Vector); }
+    static constexpr std::size_t OffLength() { return offsetof(RadioLinksLayoutProbe, VectorMax); }
+};
+
+template<class V>
+struct DetachVectorLayoutProbe : V {
+    static constexpr std::size_t OffVector() { return offsetof(DetachVectorLayoutProbe, Vector); }
+    static constexpr std::size_t OffCount() { return offsetof(DetachVectorLayoutProbe, ActiveCount); }
+    static constexpr bool Matches() { return OffVector() == 0x04 && OffCount() == 0x10; }
+};
+
+static_assert(offsetof(ObjectClass, Next) == 0x30 && offsetof(ObjectClass, Tag) == 0x34);
+static_assert(offsetof(ObjectClass, Parachute) == 0x88);
+static_assert(offsetof(RadioLayoutProbe, RadioLinks) + RadioLinksLayoutProbe::OffVector() == 0xE4);
+static_assert(offsetof(RadioLayoutProbe, RadioLinks) + RadioLinksLayoutProbe::OffLength() == 0xE8);
+static_assert(offsetof(TechnoClass, Cargo) == 0x114 && sizeof(CargoClass) == 8);
+static_assert(offsetof(TechnoClass, Transporter) == 0x11C && offsetof(TechnoClass, BehindAnim) == 0x12C);
+static_assert(offsetof(TechnoClass, DrainTarget) == 0x1CC && offsetof(TechnoClass, DrainingMe) == 0x1D0);
+static_assert(offsetof(TechnoClass, Disguised) == 0x1D8 && offsetof(TechnoClass, ArchivedTarget) == 0x218);
+static_assert(offsetof(TechnoClass, TemporalImUsing) == 0x274 && offsetof(TechnoClass, TemporalTargetingMe) == 0x278);
+static_assert(offsetof(TechnoClass, Airstrike) == 0x294 && offsetof(TechnoClass, DirectRockerLinkedUnit) == 0x2A8);
+static_assert(offsetof(TechnoClass, LocomotorTarget) == 0x2AC && offsetof(TechnoClass, LocomotorSource) == 0x2B0);
+static_assert(offsetof(TechnoClass, TarCom) == 0x2B4 && offsetof(TechnoClass, SuspendedTarCom) == 0x2B8);
+static_assert(offsetof(TechnoClass, CaptureManager) == 0x2BC && offsetof(TechnoClass, MindControlledByHouse) == 0x2CC);
+static_assert(offsetof(TechnoClass, SpawnManager) == 0x2D0 && offsetof(TechnoClass, SpawnOwner) == 0x2D4);
+static_assert(offsetof(TechnoClass, OriginallyOwnedByHouse) == 0x2E0 && offsetof(TechnoClass, BunkerLinkedItem) == 0x2E4);
+static_assert(offsetof(TechnoClass, ParticleSystems[7]) == 0x320 && offsetof(TechnoClass, Wave) == 0x324);
+static_assert(offsetof(TechnoClass, BeingManipulatedBy) == 0x428 && offsetof(TechnoClass, OldTeam) == 0x434);
+static_assert(offsetof(TechnoClass, CurrentTargets) == 0x458 && offsetof(TechnoClass, AttackedTargets) == 0x470);
+static_assert(offsetof(TechnoClass, QueueUpToEnter) == 0x500);
+static_assert(offsetof(FootClass, RouteQueue) == 0x588 && offsetof(FootClass, NavCom) == 0x5A4);
+static_assert(offsetof(FootClass, SuspendedNavCom) == 0x5A8 && offsetof(FootClass, NavQueue) == 0x5AC);
+static_assert(offsetof(FootClass, MegaDestination) == 0x5C8 && offsetof(FootClass, MegaTarget) == 0x5CC);
+static_assert(offsetof(FootClass, Team) == 0x5D4 && offsetof(FootClass, Member) == 0x5D8);
+static_assert(offsetof(FootClass, ParasiteEatingMe) == 0x694);
+static_assert(offsetof(UnitClass, Class) == 0x6C4 && offsetof(UnitClass, FollowingMe) == 0x6C8);
+static_assert(offsetof(BuildingClass, Factory) == 0x524 && offsetof(BuildingClass, WhomToRepay) == 0x540);
+static_assert(offsetof(BuildingClass, Anims[BANIM_PRODUCTION]) == 0x57C);
+static_assert(offsetof(BuildingClass, Anims[BANIM_SPECIAL_ONE]) == 0x584);
+static_assert(offsetof(BuildingClass, Upgrades) == 0x5EC && offsetof(BuildingClass, Upgrades[1]) == 0x5F0
+              && offsetof(BuildingClass, Upgrades[2]) == 0x5F4);
+static_assert(offsetof(BuildingClass, BuildingLight) == 0x600 && offsetof(BuildingClass, LightSource) == 0x614);
+static_assert(offsetof(BuildingClass, Overpowerers) == 0x66C && offsetof(BuildingClass, Occupants) == 0x684);
+static_assert(offsetof(AnimClass, Type) == 0xC8 && offsetof(AnimClass, Owner) == 0x180);
+static_assert(offsetof(BulletClass, WeaponType) == 0x130 && offsetof(BulletClass, NextAnim) == 0x154);
+static_assert(offsetof(TerrainClass, Class) == 0xC8);
+static_assert(offsetof(ParticleSystemClass, Class) == 0xAC && offsetof(ParticleSystemClass, SpawnFrames) == 0xE8);
+static_assert(DetachVectorLayoutProbe<decltype(TechnoClass::CurrentTargets)>::Matches());
+static_assert(DetachVectorLayoutProbe<decltype(TechnoClass::AttackedTargets)>::Matches());
+static_assert(DetachVectorLayoutProbe<decltype(FootClass::RouteQueue)>::Matches());
+static_assert(DetachVectorLayoutProbe<decltype(FootClass::NavQueue)>::Matches());
+static_assert(DetachVectorLayoutProbe<decltype(BuildingClass::Overpowerers)>::Matches());
+static_assert(DetachVectorLayoutProbe<decltype(BuildingClass::Occupants)>::Matches());
+
 static_assert(offsetof(ObjectClass, Strength) == 0x6C && offsetof(ObjectClass, IsInLimbo) == 0x81);
 static_assert(offsetof(ObjectClass, IsAnimAttached) == 0x84 && offsetof(ObjectClass, IsOnBridge) == 0x8C);
 static_assert(offsetof(ObjectClass, IsActive) == 0x90 && offsetof(TechnoClass, Cloak) == 0x220);
 static_assert(offsetof(ObjectClass, Layer) == 0x94 && offsetof(ObjectClass, Position) == 0x9C);
 static_assert(offsetof(TechnoClass, House) == 0x21C && offsetof(TechnoClass, Berzerk) == 0x298);
+static_assert(offsetof(TechnoClass, ParticleSystems) == 0x304);
 static_assert(offsetof(TechnoClass, DeployAnim) == 0x130 && offsetof(TechnoClass, DrainAnim) == 0x1D4
               && offsetof(TechnoClass, MindControlRingAnim) == 0x2C8);
 static_assert(offsetof(TechnoClass, IsInPlayfield) == 0x3D5 && offsetof(TechnoClass, IsOwnedByPlayer) == 0x41A
@@ -92,6 +154,7 @@ static_assert(offsetof(FootClass, PathDelay) == 0x640);
 static_assert(offsetof(UnitClass, TerrainPalette) == 0x6D3);
 static_assert(offsetof(AnimClass, OwnerObject) == 0xCC && offsetof(AnimClass, YSortAdjust) == 0x104);
 static_assert(RTTI_BULLET == 8);
+static_assert(RTTI_PARTICLESYSTEM == 24);
 static_assert(RTTI_OVERLAY == 20 && RTTI_PARTICLE == 22 && RTTI_SMUDGE == 29 && RTTI_VOXELANIM == 41);
 static_assert(offsetof(BulletClass, Class) == 0xAC && offsetof(BulletClass, TarCom) == 0x10C);
 static_assert(offsetof(BulletTypeClass, IsFloater) == 0x295 && offsetof(RulesClass, Gravity) == 0x16B8);
@@ -326,6 +389,17 @@ void Targeting() {
 }
 
 void AntiStutterBudgetAndCache() {
+    PluginSettings const defaults{};
+    Require(defaults.path_budget_us == 2000 && defaults.path_min_quota == 8, "path budget defaults changed");
+    RetailPaths clears{};
+    clears.fast_buffer_clear = defaults.EffectiveFastBufferClear();
+    Require(clears.AnyParallel() && clears.Mask() == (1u << 30), "buffer clears did not enable workers");
+    RetailPaths detach{};
+    detach.detach_object_fast = defaults.EffectiveDetachObjectFast();
+    Require(detach.AnyParallel() && detach.Mask() == (1ull << 31), "object detach did not enable workers");
+    RetailPaths dirty{};
+    dirty.fast_dirty_area = defaults.EffectiveFastDirtyArea();
+    Require(!dirty.AnyParallel() && dirty.Mask() == (1ull << 32), "dirty area feature mask or worker gate changed");
     PathBudgetTracker budget;
     budget.Configure(1000000, 3500, 4);
     int frame = 42;
@@ -496,6 +570,64 @@ void Presentation() {
     std::printf("3840x2160 CPU surfaces, 120 ticks: %u sidebar copies, 115 skipped, %.2f ms\n", submitted, ms);
 }
 
+void DirtyAreas() {
+    RetailDirtyArea vec[5]{};
+    int count = 0;
+    auto add = [&](BoxRect area, bool refresh = false) {
+        return TryRegisterDirtyArea(vec, count, static_cast<int>(std::size(vec)), area, refresh);
+    };
+    auto is_entry = [&](int i, BoxRect expected, bool refresh) {
+        auto const &r = vec[i].area;
+        return r.x == expected.x && r.y == expected.y && r.width == expected.width
+            && r.height == expected.height && vec[i].refresh == static_cast<unsigned char>(refresh);
+    };
+
+    BoxRect const center{0, 0, 10, 10};
+    Require(!add({0, 0, 0, 10}) && !add({0, 0, 10, -1}) && count == 0,
+            "invalid dirty area bypassed retail handling");
+    Require(!TryRegisterDirtyArea(nullptr, count, 0, center, false) && count == 0,
+            "empty dirty vector bypassed retail allocation");
+    Require(add(center) && add({10, 0, 4, 4}) && add({-4, 0, 4, 4}) && add({0, 10, 4, 4})
+            && add({0, -4, 4, 4}, true) && count == 5 && is_entry(0, center, false)
+            && is_entry(4, {0, -4, 4, 4}, true), "touching dirty rectangles merged");
+    Require(!add({40, 40, 2, 2}) && count == 5 && is_entry(4, {0, -4, 4, 4}, true),
+            "full dirty vector lost an entry instead of requesting growth");
+    Require(add(center) && add({2, 2, 3, 3}) && count == 5, "covered dirty area used another slot");
+    Require(!add(center, true) && count == 5 && is_entry(0, center, false),
+            "plain dirty area suppressed a shroud refresh");
+
+    count = 0;
+    Require(add({1, 1, 2, 2}) && add({5, 5, 2, 2}, true) && add({20, 20, 2, 2})
+            && add(center) && count == 3 && is_entry(0, {5, 5, 2, 2}, true)
+            && is_entry(1, {20, 20, 2, 2}, false) && is_entry(2, center, false),
+            "subsuming redraw lost a shroud refresh or changed survivor order");
+    Require(add({-1, -1, 12, 12}, true) && count == 2 && is_entry(0, {20, 20, 2, 2}, false)
+            && is_entry(1, {-1, -1, 12, 12}, true) && add(center, true) && count == 2,
+            "subsuming shroud refresh failed to replace covered dirty areas");
+
+    count = 0;
+    Require(add(center) && add(center, true) && add(center, true) && count == 2
+            && is_entry(0, center, false) && is_entry(1, center, true),
+            "equal dirty areas lost their distinct refresh flags");
+    Require(add({-1, -1, 12, 12}, true) && count == 1 && is_entry(0, {-1, -1, 12, 12}, true),
+            "adjacent subsumed dirty areas survived deletion");
+
+    count = 0;
+    Require(add(center) && add({9, 0, 10, 10}) && count == 2,
+            "dirty union merged without reducing total area");
+    for (bool refresh : {false, true}) {
+        vec[0] = {center, 0, {}};
+        vec[1] = {{8, 0, 10, 10}, static_cast<unsigned char>(!refresh), {}};
+        count = 2;
+        Require(TryRegisterDirtyArea(vec, count, 2, {5, 0, 10, 10}, refresh) && count == 2
+                && is_entry(0, center, false) && is_entry(1, {5, 0, 14, 10}, true),
+                "dirty merge lost the smallest union, retail expansion or shroud refresh");
+    }
+    count = 0;
+    Require(add(center) && add({5, 0, 10, 10}) && count == 1 && is_entry(0, {0, 0, 15, 10}, false),
+            "dirty merge reversed the retail union operands");
+}
+
 void SurfaceBlitAndFill() {
     BoxRect const u = WestwoodRectUnion({10, 20, 30, 40}, {25, 30, 30, 40});
     Require(u.x == 10 && u.y == 20 && u.width == 46 && u.height == 51, "Westwood dirty rect union +1 mismatch");
@@ -532,15 +664,16 @@ void SurfaceBlitAndFill() {
         Require(dst16[y * pitch16 + w * 2] == 0xAA, "parallel blit overwrote pitch padding");
     }
 
-    Require(ParallelFillRows(dst16.data() + 2, pitch16, w - 1, h, 2, 0x5A3C, parallel),
+    Require(ParallelFillRows(dst16.data() + 2, pitch16, w, h, 2, 0x5A3C, parallel),
             "unaligned 16-bit parallel fill rejected");
     for (int y = 0; y < h; ++y) {
         const auto *row = dst16.data() + y * pitch16 + 2;
-        for (int px = 0; px < w - 1; ++px) {
+        for (int px = 0; px < w; ++px) {
             std::uint16_t val = 0;
             std::memcpy(&val, row + px * 2, sizeof(val));
             Require(val == 0x5A3C, "parallel 16-bit fill value mismatch");
         }
+        Require(row[w * 2] == 0xAA && row[w * 2 + 1] == 0xAA, "16-bit fill overwrote pitch padding");
     }
 
     std::vector<unsigned char> dst8(static_cast<std::size_t>(1040) * 300, 0x11);
@@ -553,6 +686,54 @@ void SurfaceBlitAndFill() {
 }
 
 void FastBlittersBitExact() {
+    MTRuntime::Configure(4, true, false);
+    for (int count : {0, 1, 7, 8, 9, 15, 16, 31, 65535, 65536, 65543, 131075}) {
+        std::vector<std::uint16_t> actual(count + 10, 0xC136);
+        auto expected = actual;
+        std::uint16_t const value = count % 2 ? 0xFFFF : 0x035A;
+        std::fill_n(expected.begin() + 3, count, value);
+        int submissions = 0;
+        FastFill16(actual.data() + 3, count, value, [&](int n, auto work) {
+            ++submissions;
+            Require(n == count, "FastFill16 submitted a different number of words");
+            MTRuntime::Parallel_For(n, 8191, [&](int begin, int end, int) { work(begin, end); });
+        });
+        Require(submissions == int(count >= 65536) && actual == expected,
+                "FastFill16 dispatch, unaligned stores, tail or guards differ");
+    }
+    MTRuntime::Shutdown();
+
+    {
+        constexpr int width = 53, height = 3, pitch = 63;
+        std::array<unsigned char, 256> translator{};
+        for (int i = 0; i < 256; ++i) translator[i] = static_cast<unsigned char>(7 + 31 * i);
+        std::vector<unsigned char> packed;
+        std::vector<unsigned char> actual(pitch * (height + 2), 0xA6);
+        auto expected = actual;
+        for (int y = 0; y < height; ++y) {
+            auto const start = packed.size();
+            packed.insert(packed.end(), {0, 0});
+            for (int x = 0; x < width; ++x) {
+                bool const transparent = y == 1 || (y == 0 && (x <= 16 || (x <= 32 && x % 5 == 0)));
+                if (transparent) {
+                    packed.insert(packed.end(), {0, 1});
+                } else {
+                    auto const pixel = static_cast<unsigned char>(1 + (x * 47 + y) % 255);
+                    packed.push_back(pixel);
+                    if (x > 0) expected[(y + 1) * pitch + 2 + x - 1] = translator[pixel];
+                }
+            }
+            packed[start] = static_cast<unsigned char>(packed.size() - start);
+        }
+        VoxelPoseCache cache;
+        for (int pass = 0; pass < 2; ++pass) {
+            std::fill(actual.begin(), actual.end(), 0xA6);
+            Require(cache.TryBlit(actual.data(), 59, height + 2, pitch, {2, 1, 55, height}, {-1, 0, width, height},
+                                  packed.data(), packed.data() + packed.size(), translator.data())
+                    && actual == expected, "voxel zero blocks, translated lanes, clipped tail or padding differ");
+        }
+    }
+
     std::vector<std::uint16_t> xlat(65536), alpha_base(255 * 256);
     for (std::size_t i = 0; i < xlat.size(); ++i)
         xlat[i] = static_cast<std::uint16_t>(i * 40503u + 0x1357u);
@@ -561,7 +742,7 @@ void FastBlittersBitExact() {
             alpha_base[row * 256 + a] = static_cast<std::uint16_t>(((row + 13 * a) & 255) << 8);
     }
     auto const *alpha_row = RetailAlphaRow(alpha_base.data(), 1024);
-    constexpr std::uint16_t mask = 0x7BEF;
+    constexpr std::uint16_t mask = 0x7BEF, tint = 0x8421;
     constexpr int max_length = 73, max_skip = 9, max_zero_run = 13, guard = 8;
     constexpr int z_count = 83, a_count = 89;
     constexpr std::uint16_t depths[] = {0, 65535, 127, 128, 30000, 65407, 65408, 32768,
@@ -569,6 +750,7 @@ void FastBlittersBitExact() {
     std::array<std::uint16_t, z_count + max_zero_run> zbuf{};
     std::array<std::uint16_t, a_count + max_zero_run> abuf{};
     for (int i = 0; i < z_count; ++i) zbuf[i] = depths[i % std::size(depths)];
+    auto const initial_z = zbuf;
     auto const z_end = reinterpret_cast<std::uintptr_t>(zbuf.data() + z_count);
     auto const a_end = reinterpret_cast<std::uintptr_t>(abuf.data() + a_count);
     constexpr auto z_size = z_count * sizeof(std::uint16_t);
@@ -601,59 +783,149 @@ void FastBlittersBitExact() {
             if (leadskip && !src[leadskip - 1]) {
                 while (leading < length && !pixels[leading]) ++leading;
             }
-            auto plain = initial, alpha = initial, dark = initial, rle_alpha = initial;
+            auto plain = initial, trans = initial, dark = initial, trans_alpha = initial;
+            auto bit_xlat = initial, bit_dark = initial, bit_alpha = initial, bit_tinted = initial;
+            auto rle_xlat = initial, rle_dark = initial, rle_alpha = initial, rle_tinted = initial;
+            auto bit_z = initial_z, rle_z = initial_z;
             for (int i = 0; i < length; ++i) {
                 auto const pixel = pixels[i];
-                if (!pixel) continue;
-                int const z = zbuf[(z_start + i) % z_count];
-                int const a = abuf[(a_start + i) % a_count];
-                auto const color = xlat[pixel | alpha_base[130 * 256 + a]];
                 int const out = guard + i;
                 plain[out] = xlat[pixel];
-                if (z_min < z) alpha[out] = color;
-                if (z_min - int(zshape[i - leading]) < z) {
-                    dark[out] = static_cast<std::uint16_t>((initial[out] >> 1) & mask);
+                if (!pixel) continue;
+                int const zi = (z_start + i) % z_count;
+                int const z = initial_z[zi];
+                int const a = abuf[(a_start + i) % a_count];
+                auto const color = xlat[pixel | alpha_base[130 * 256 + a]];
+                trans[out] = xlat[pixel];
+                dark[out] = static_cast<std::uint16_t>((initial[out] >> 1) & mask);
+                trans_alpha[out] = color;
+                if (z_min < z) {
+                    bit_xlat[out] = trans[out];
+                    bit_dark[out] = dark[out];
+                    bit_alpha[out] = color;
+                    bit_tinted[out] = static_cast<std::uint16_t>(color | tint);
+                    bit_z[zi] = static_cast<std::uint16_t>(z_min);
+                }
+                int const adjusted = z_min - int(zshape[i - leading]);
+                if (adjusted < z) {
+                    rle_xlat[out] = trans[out];
+                    rle_dark[out] = dark[out];
                     rle_alpha[out] = color;
+                    rle_tinted[out] = static_cast<std::uint16_t>(color | tint);
+                    rle_z[zi] = static_cast<std::uint16_t>(adjusted);
                 }
             }
 
             auto dst_fast = initial;
-            auto compare = [&](const auto &dst_ref, const char *name) {
-                if (dst_fast == dst_ref) return;
-                auto const diff = std::mismatch(dst_fast.begin(), dst_fast.end(), dst_ref.begin());
-                char message[192];
-                std::snprintf(message, sizeof(message),
-                              "%s mismatch at pixel %td (run=%d length=%d leadskip=%d z_min=%d z=%d a=%d mixed=%d)",
-                              name, diff.first - dst_fast.begin() - guard, first_run, length, leadskip,
-                              z_min, z_start, a_start, int(mixed));
-                throw std::runtime_error(message);
+            auto const initial_a = abuf;
+            auto compare = [&](const auto &dst_ref, const char *name, const decltype(zbuf) *written_z = nullptr) {
+                auto const &expected_z = written_z ? *written_z : initial_z;
+                if (dst_fast != dst_ref || zbuf != expected_z || abuf != initial_a) {
+                    auto const diff = std::mismatch(dst_fast.begin(), dst_fast.end(), dst_ref.begin());
+                    auto const zdiff = std::mismatch(zbuf.begin(), zbuf.end(), expected_z.begin());
+                    char message[224];
+                    std::snprintf(message, sizeof(message),
+                        "%s mismatch (pixel=%td depth=%td alpha_changed=%d run=%d length=%d skip=%d z_min=%d z=%d a=%d mixed=%d)",
+                        name, diff.first - dst_fast.begin() - guard, zdiff.first - zbuf.begin(), int(abuf != initial_a),
+                        first_run, length, leadskip, z_min, z_start, a_start, int(mixed));
+                    throw std::runtime_error(message);
+                }
+                dst_fast = initial;
+                if (written_z) zbuf = initial_z;
             };
             auto *dst = dst_fast.data() + guard;
             auto *zb = zbuf.data() + z_start;
             auto *ab = abuf.data() + a_start;
-            FastBlitTransXlat16(dst, pixels, length, xlat.data());
-            compare(plain, "FastBlitTransXlat16");
-
-            dst_fast = initial;
+            auto const *zs = zshape.data();
+            auto const *encoded = rle.data();
+            auto const *palette = xlat.data();
+            FastBlitPlainXlat16(dst, pixels, length, palette);
+            compare(plain, "FastBlitPlainXlat16");
+            FastBlitTransXlat16(dst, pixels, length, palette);
+            compare(trans, "FastBlitTransXlat16");
+            FastBlitTransDarken16(dst, pixels, length, mask);
+            compare(dark, "FastBlitTransDarken16");
+            FastBlitTransXlatZRead16(dst, pixels, length, z_min, zb, z_end, z_size, palette);
+            compare(bit_xlat, "FastBlitTransXlatZRead16");
+            FastBlitTransDarkenZRead16(dst, pixels, length, z_min, zb, z_end, z_size, mask);
+            compare(bit_dark, "FastBlitTransDarkenZRead16");
             FastBlitTransXlatAlphaZRead16(dst, pixels, length, z_min, zb, ab, z_end, z_size,
-                                          a_end, a_size, xlat.data(), alpha_row);
-            compare(alpha, "FastBlitTransXlatAlphaZRead16");
+                                          a_end, a_size, palette, alpha_row);
+            compare(bit_alpha, "FastBlitTransXlatAlphaZRead16");
+            FastBlitTransXlatAlphaZRead16(dst, pixels, length, z_min, zb, ab, z_end, z_size,
+                                          a_end, a_size, palette, alpha_row, tint);
+            compare(bit_tinted, "FastBlitTransXlatAlphaZRead16 tinted");
+            FastBlitTransXlatAlphaZReadWrite16(dst, pixels, length, z_min, zb, ab, z_end, z_size,
+                                               a_end, a_size, palette, alpha_row);
+            compare(bit_alpha, "FastBlitTransXlatAlphaZReadWrite16", &bit_z);
 
-            dst_fast = initial;
-            FastRLEBlitTransDarkenZRead16(dst, rle.data(), length, leadskip, z_min, zb,
-                                          z_end, z_size, zshape.data(), mask);
-            compare(dark, "FastRLEBlitTransDarkenZRead16");
-
-            dst_fast = initial;
-            FastRLEBlitTransXlatAlphaZRead16(dst, rle.data(), length, leadskip, z_min, zb, ab,
-                                             z_end, z_size, a_end, a_size, zshape.data(), xlat.data(), alpha_row);
+            FastRLEBlitTransXlat16(dst, encoded, length, leadskip, palette);
+            compare(trans, "FastRLEBlitTransXlat16");
+            FastRLEBlitTransDarken16(dst, encoded, length, leadskip, mask);
+            compare(dark, "FastRLEBlitTransDarken16");
+            FastRLEBlitTransXlatZRead16(dst, encoded, length, leadskip, z_min, zb, z_end, z_size, zs, palette);
+            compare(rle_xlat, "FastRLEBlitTransXlatZRead16");
+            FastRLEBlitTransDarkenZRead16(dst, encoded, length, leadskip, z_min, zb, z_end, z_size, zs, mask);
+            compare(rle_dark, "FastRLEBlitTransDarkenZRead16");
+            FastRLEBlitTransXlatAlpha16(dst, encoded, length, leadskip, ab, a_end, a_size, palette, alpha_row);
+            compare(trans_alpha, "FastRLEBlitTransXlatAlpha16");
+            FastRLEBlitTransXlatAlphaZRead16(dst, encoded, length, leadskip, z_min, zb, ab,
+                                             z_end, z_size, a_end, a_size, zs, palette, alpha_row);
             compare(rle_alpha, "FastRLEBlitTransXlatAlphaZRead16");
+            FastRLEBlitTransXlatAlphaZRead16(dst, encoded, length, leadskip, z_min, zb, ab,
+                                             z_end, z_size, a_end, a_size, zs, palette, alpha_row, tint);
+            compare(rle_tinted, "FastRLEBlitTransXlatAlphaZRead16 tinted");
+            FastRLEBlitTransXlatAlphaZReadWrite16(dst, encoded, length, leadskip, z_min, zb, ab,
+                                                  z_end, z_size, a_end, a_size, zs, palette, alpha_row);
+            compare(rle_alpha, "FastRLEBlitTransXlatAlphaZReadWrite16", &rle_z);
+            FastRLEBlitTransXlatAlphaZReadWrite16(dst, encoded, length, leadskip, z_min, zb, ab,
+                                                  z_end, z_size, a_end, a_size, zs, palette, alpha_row, tint);
+            compare(rle_tinted, "FastRLEBlitTransXlatAlphaZReadWrite16 tinted", &rle_z);
+
+            auto check_lucent = [&]<int Pct>() {
+                std::uint16_t const m = Pct == 50 ? (mixed ? 0x3DEF : 0x7BEF) : (mixed ? 0x1CE7 : 0x39E7);
+                auto blend = [m](int d, int s) {
+                    if constexpr (Pct == 50) return static_cast<std::uint16_t>(((d >> 1) & m) + ((s >> 1) & m));
+                    if constexpr (Pct == 25) return static_cast<std::uint16_t>(((d >> 2) & m) + 3 * ((s >> 2) & m));
+                    return static_cast<std::uint16_t>(3 * ((d >> 2) & m) + ((s >> 2) & m));
+                };
+                auto translated = initial, alpha = initial, shaped = initial, shaped_alpha = initial, flat_alpha = initial;
+                for (int i = 0; i < length; ++i) {
+                    if (!pixels[i]) continue;
+                    int const out = i + guard;
+                    int const z = initial_z[(z_start + i) % z_count];
+                    translated[out] = blend(initial[out], trans[out]);
+                    alpha[out] = blend(initial[out], trans_alpha[out]);
+                    if (z_min < z) flat_alpha[out] = alpha[out];
+                    if (z_min - int(zshape[i - leading]) < z) {
+                        shaped[out] = translated[out];
+                        shaped_alpha[out] = alpha[out];
+                    }
+                }
+                FastBlitTransLucentAlphaZRead16<Pct>(dst, pixels, length, z_min, zb, ab,
+                                                      z_end, z_size, a_end, a_size, palette, alpha_row, m);
+                compare(flat_alpha, "FastBlitTransLucentAlphaZRead16");
+                FastRLEBlitTransLucent16<Pct>(dst, encoded, length, leadskip, palette, m);
+                compare(translated, "FastRLEBlitTransLucent16");
+                FastRLEBlitTransLucentZRead16<Pct>(dst, encoded, length, leadskip, z_min, zb,
+                                                    z_end, z_size, zs, palette, m);
+                compare(shaped, "FastRLEBlitTransLucentZRead16");
+                FastRLEBlitTransLucentAlpha16<Pct>(dst, encoded, length, leadskip, ab,
+                                                    a_end, a_size, palette, alpha_row, m);
+                compare(alpha, "FastRLEBlitTransLucentAlpha16");
+                FastRLEBlitTransLucentAlphaZRead16<Pct>(dst, encoded, length, leadskip, z_min, zb, ab,
+                                                         z_end, z_size, a_end, a_size, zs, palette, alpha_row, m);
+                compare(shaped_alpha, "FastRLEBlitTransLucentAlphaZRead16");
+            };
+            check_lucent.operator()<75>();
+            check_lucent.operator()<50>();
+            check_lucent.operator()<25>();
         };
 
         for (bool mixed : {false, true}) {
             for (int i = 0; i < a_count; ++i)
                 abuf[i] = static_cast<std::uint16_t>(mixed && i % 3 ? (i * 53) & 255 : 0);
-            for (int z_min : {-10, 0, 127, 128, 30000, 65407, 65408, 65535})
+            for (int z_min : {-10, 0, 127, 128, 30000, 65407, 65408, 65535, 65536})
                 for (int leadskip : {0, 3, 9})
                     for (int z_start : {1, z_count - 3})
                         for (int a_start : {3, a_count - 5})
@@ -1085,9 +1357,12 @@ constexpr Signature signatures[] = {
     {rle_blit_hook,         7, "MTRLEBlitFast",    {0x8B, 0xAC, 0x24, 0x90, 0x00, 0x00, 0x00}},
     {detach_anim_hook,      5, "MTDetachAnimFast", {0xA1, 0xBC, 0xF5, 0xB0, 0x00}},
     {select_band_pre_hook,  6, "MTSelectBandPre",  {0x8B, 0x0D, 0x24, 0x73, 0x88, 0x00}},
-    {select_band_post_hook, 6, "MTSelectBandPost", {0x8B, 0x55, 0x00, 0x57, 0x6A, 0x00}}
+    {select_band_post_hook, 6, "MTSelectBandPost", {0x8B, 0x55, 0x00, 0x57, 0x6A, 0x00}},
+    {zbuffer_set_hook, 5, "MTZBufferSet", {0x8B, 0x54, 0x24, 0x04, 0x53}},
+    {abuffer_set_hook, 5, "MTABufferSet", {0x8B, 0x54, 0x24, 0x04, 0x53}},
+    {register_dirty_area_hook, 9, "MTRegisterDirtyArea", {0x83, 0xEC, 0x58, 0x8B, 0x0D, 0x88, 0xCE, 0xB0, 0x00}}
 };
-static_assert(std::size(signatures) == 48);
+static_assert(std::size(signatures) == 51);
 
 struct Interval { unsigned begin, end; };
 constexpr Interval protected_sites[] = {
@@ -1275,6 +1550,9 @@ std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
                      "MTRLEBlitFast return instructions differ");
         check_return(0x725A47u, {0x5F, 0x5E, 0x5D, 0x5B, 0x59, 0xC3},
                      "MTDetachAnimFast return instructions differ");
+        check_return(0x7BCB43u, {0xC2, 0x0C, 0x00}, "MTZBufferSet return instructions differ");
+        check_return(0x410EC3u, {0xC2, 0x0C, 0x00}, "MTABufferSet return instructions differ");
+        check_return(0x6D2B3Fu, {0xC2, 0x14, 0x00}, "MTRegisterDirtyArea return instructions differ");
         std::uint32_t hash = 2166136261u;
         for (unsigned i = 0; i < s.Misc.VirtualSize; ++i)
             hash = (hash ^ static_cast<unsigned char>(file[s.PointerToRawData + i])) * 16777619u;
@@ -1318,7 +1596,8 @@ void CheckPatchedRetail(const void *mapped, const IMAGE_SECTION_HEADER &section,
             && paths.unlimited_select && paths.arcing_fix && paths.fast_walk_fix
             && paths.ground_frame_cache && paths.smooth_path_budget
             && paths.ground_spiral_fast && paths.ground_tile_cache
-            && paths.fast_blitters && paths.detach_anim_fast,
+            && paths.fast_blitters && paths.detach_anim_fast && paths.fast_buffer_clear
+            && paths.detach_object_fast && paths.fast_dirty_area,
             ("InspectRetail disabled required features with " + label).c_str());
 }
 
@@ -1366,7 +1645,8 @@ void RetailBenchmark(const fs::path &path) {
             && original_paths.unlimited_control && original_paths.unlimited_select && original_paths.arcing_fix
             && original_paths.fast_walk_fix && original_paths.ground_frame_cache && original_paths.smooth_path_budget
             && original_paths.ground_spiral_fast && original_paths.ground_tile_cache
-            && original_paths.fast_blitters && original_paths.detach_anim_fast
+            && original_paths.fast_blitters && original_paths.detach_anim_fast && original_paths.fast_buffer_clear
+            && original_paths.detach_object_fast && original_paths.fast_dirty_area
             && !original_paths.owner_check, "retail paths disabled");
     Require(hooked_paths.stable && hooked_paths.whole_loop && hooked_paths.sidebar
             && hooked_paths.dsurface_blit && hooked_paths.xsurface_blit && hooked_paths.xsurface_fill
@@ -1377,14 +1657,15 @@ void RetailBenchmark(const fs::path &path) {
             && hooked_paths.unlimited_control && hooked_paths.unlimited_select && hooked_paths.arcing_fix
             && hooked_paths.fast_walk_fix && hooked_paths.ground_frame_cache && hooked_paths.smooth_path_budget
             && hooked_paths.ground_spiral_fast && hooked_paths.ground_tile_cache
-            && hooked_paths.fast_blitters && hooked_paths.detach_anim_fast,
+            && hooked_paths.fast_blitters && hooked_paths.detach_anim_fast && hooked_paths.fast_buffer_clear
+            && hooked_paths.detach_object_fast && hooked_paths.fast_dirty_area,
             "installed Syringe hook bytes invalidated InspectRetail split hashes");
     for (unsigned va : {0x5190DFu, infantry_draw_hook + 6u, 0x519291u})
-        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1u << 18)),
+        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 18)),
                 "modified infantry code did not disable just the infantry draw hook");
-    Require(inspect_cfg(defaults, 0x56D230u).Mask() == (original_paths.Mask() & ~(1u << 19)),
+    Require(inspect_cfg(defaults, 0x56D230u).Mask() == (original_paths.Mask() & ~(1ull << 19)),
             "modified zone lookup did not disable just the zone filter");
-    Require(inspect_cfg(defaults, 0x646E90u).Mask() == (original_paths.Mask() & ~(1u << 20)),
+    Require(inspect_cfg(defaults, 0x646E90u).Mask() == (original_paths.Mask() & ~(1ull << 20)),
             "modified mission code did not disable just unlimited control");
     for (unsigned va : {0x6DA665u, 0x6DA66Eu})
         Require(inspect_cfg(defaults, va, true).unlimited_select, "Ares GroupAs disabled unlimited selection");
@@ -1392,29 +1673,50 @@ void RetailBenchmark(const fs::path &path) {
         Require(inspect_cfg(defaults, va, true).unlimited_select, "Phobos Select_Rubber_Band disabled unlimited selection");
     for (unsigned va : {0x4ABCC0u, 0x4ABCFBu, 0x6D9EF6u, reset_selectables_hook - 1u,
                         reset_selectables_hook + 10u, 0x6DA664u, 0x6DA66Fu})
-        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1u << 21)),
+        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 21)),
                 "modified selectable code did not disable just unlimited selection");
     for (unsigned va = 0x6FECB2u; va < 0x6FECB8u; ++va)
         Require(inspect_cfg(defaults, va, true).arcing_fix, "Phobos ApplyGravity disabled the arcing fix");
     for (unsigned va : {0x48A8D7u, 0x6FECB1u, 0x6FECB8u, arcing_fire_hook - 1u, arcing_fire_hook + 7u})
-        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1u << 22)),
+        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 22)),
                 "modified projectile code did not disable just the arcing fix");
-    Require(inspect_cfg(defaults, 0x75BD30u).Mask() == (original_paths.Mask() & ~(1u << 23)),
+    Require(inspect_cfg(defaults, 0x75BD30u).Mask() == (original_paths.Mask() & ~(1ull << 23)),
             "modified walk code did not disable just the fast walk fix");
-    Require(inspect_cfg(defaults, 0x42C905u).Mask() == (original_paths.Mask() & ~(1u << 25)),
+    Require(inspect_cfg(defaults, 0x42C905u).Mask() == (original_paths.Mask() & ~(1ull << 25)),
             "modified pathfinding code did not disable just the smooth path budget");
-    Require(inspect_cfg(defaults, 0x6F9388u).Mask() == (original_paths.Mask() & ~(1u << 26)),
+    Require(inspect_cfg(defaults, 0x6F9388u).Mask() == (original_paths.Mask() & ~(1ull << 26)),
             "modified ground spiral code did not disable just the ground spiral fast path");
-    Require(inspect_cfg(defaults, 0x437858u).Mask() == (original_paths.Mask() & ~(1u << 28)),
+    Require(inspect_cfg(defaults, 0x437858u).Mask() == (original_paths.Mask() & ~(1ull << 28)),
             "modified blitter code did not disable just the fast blitters");
-    Require(inspect_cfg(defaults, 0x725A24u).Mask() == (original_paths.Mask() & ~(1u << 29)),
+    Require(inspect_cfg(defaults, 0x725A24u).Mask() == (original_paths.Mask() & ~(1ull << 29)),
             "modified animation detach code did not disable just the fast animation detach path");
+    for (unsigned va : {zbuffer_set_hook + 5u, 0x7BCB45u, abuffer_set_hook + 5u, 0x410EC5u})
+        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 30)),
+                "modified buffer clear code did not disable just the fast buffer clears");
+    for (unsigned va : {0x5F5230u, 0x65AAC0u, 0x51AA10u, 0x7446E0u, 0x44E8F0u, 0x425150u,
+                        0x4684E0u, 0x71CFD0u, 0x62FE90u, 0x7077C0u, 0x707A46u, 0x707A51u,
+                        0x707B08u, 0x707B0Fu, 0x707B18u, 0x707B1Fu, 0x707CADu, 0x4D9960u,
+                        0x4D99A9u, 0x4D99B0u, 0x4D9A82u, 0x4D9A89u, 0x4D9BF4u})
+        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 31)),
+                "modified object detach code did not disable just the object filter");
+    for (unsigned va : {0x707A47u, 0x707A50u, 0x707B09u, 0x707B0Eu, 0x707B19u, 0x707B1Eu,
+                        0x4D99AAu, 0x4D99AFu, 0x4D9A83u, 0x4D9A88u})
+        Require(inspect_cfg(defaults, va).Mask() == original_paths.Mask(),
+                "Ares detach hook disabled a retail path");
+    for (unsigned va : {register_dirty_area_hook + 9u, 0x6D2B3Fu, 0x6D2B41u})
+        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 32)),
+                "modified dirty area code did not disable just the dirty area hook");
+    auto const vtable_patch = inspect_cfg(defaults, 0x7F5C70u, true);
+    Require(!vtable_patch.stable && vtable_patch.fast_sort_y && vtable_patch.layer_sort,
+            "unrelated vtable edit changed the Sort_Y gate or bypassed the scorer guard");
+    Require(!inspect_cfg(defaults, 0x5F6BD0u).fast_sort_y, "modified Sort_Y code accepted");
     Require(!inspect_cfg(defaults, bullet_create_hook + 6u).bullet_create_fast,
             "modified bullet creation code accepted");
     for (unsigned va : {bullet_voxel_hook + 6u, bullet_voxel_store_hook + 6u, 0x4AF2A0u, 0x753C70u})
         Require(!inspect_cfg(defaults, va).bullet_voxel_cache, "modified bullet voxel code accepted");
     for (unsigned va : {0x725917u, detach_bullet_hook + 5u})
-        Require(!inspect_cfg(defaults, va).detach_bullet_fast, "modified detach code accepted");
+        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~((1ull << 15) | (1ull << 31))),
+                "modified shared detach loop did not disable both detach paths");
     for (unsigned va : {0x53D850u, ionblast_draw_hook + 5u, 0x53D580u})
         Require(!inspect_cfg(defaults, va).ionblast_draw, "modified ion code accepted");
     Require(inspect_cfg(defaults, 0x725961u).detach_bullet_fast, "post-detach hook disabled bullet path");
@@ -1438,12 +1740,16 @@ void RetailBenchmark(const fs::path &path) {
     PluginSettings no_combat{};
     no_combat.enable_combat = false;
     auto const combat_gated = inspect_cfg(no_combat, 0);
-    Require(combat_gated.fast_blitters && !combat_gated.detach_anim_fast, "combat INI gating mismatch");
+    Require(combat_gated.fast_blitters && combat_gated.fast_buffer_clear && !combat_gated.detach_anim_fast
+            && !combat_gated.detach_object_fast && combat_gated.fast_dirty_area,
+            "combat INI gating mismatch");
 
     PluginSettings no_render{};
     no_render.enable_render = false;
     auto const render_gated = inspect_cfg(no_render, 0);
-    Require(!render_gated.fast_blitters && render_gated.detach_anim_fast, "render INI gating mismatch");
+    Require(!render_gated.fast_blitters && !render_gated.fast_buffer_clear && render_gated.detach_anim_fast
+            && render_gated.detach_object_fast && !render_gated.fast_dirty_area,
+            "render INI gating mismatch");
     no_render.enable_combat = false;
     no_render.enable_parallel_sight = false;
     auto gated = inspect_cfg(no_render, 0);
@@ -1454,7 +1760,8 @@ void RetailBenchmark(const fs::path &path) {
             && gated.reveal_area1 && gated.reveal_area3 && gated.unlimited_control && gated.unlimited_select
             && gated.arcing_fix && gated.fast_walk_fix && !gated.ground_frame_cache && gated.smooth_path_budget
             && !gated.ground_spiral_fast && !gated.ground_tile_cache
-            && !gated.fast_blitters && !gated.detach_anim_fast,
+            && !gated.fast_blitters && !gated.detach_anim_fast && !gated.fast_buffer_clear
+            && !gated.detach_object_fast && !gated.fast_dirty_area,
             "subsystem INI gating mismatch");
 
     using Unit = MockRetailTechno;
@@ -1648,7 +1955,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
     Require(handshake(&info) != S_OK, "MD did not take precedence");
     ini(L".\\RA2MD.INI", L"true");
     Require(handshake(&info) == S_OK, "MD override missing");
-    auto inspect_mod = reinterpret_cast<std::uint32_t (__cdecl *)(const void *, std::uint64_t)>(
+    auto inspect_mod = reinterpret_cast<std::uint64_t (__cdecl *)(const void *, std::uint64_t)>(
         GetProcAddress(handle, "MTSyringeInspectModule"));
     Require(inspect_mod != nullptr && inspect_mod(nullptr, 0) == 0, "MTSyringeInspectModule export missing");
     fs::remove(L".\\RA2MD.INI");
@@ -1670,8 +1977,9 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         expected.unlimited_control = expected.unlimited_select = expected.arcing_fix = expected.fast_walk_fix = true;
         expected.ground_frame_cache = expected.smooth_path_budget = true;
         expected.ground_spiral_fast = expected.ground_tile_cache = true;
-        expected.fast_blitters = expected.detach_anim_fast = true;
-        Require(expected.Mask() == 0x3FFFFFFDu && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
+        expected.fast_blitters = expected.detach_anim_fast = expected.fast_buffer_clear = true;
+        expected.detach_object_fast = expected.fast_dirty_area = true;
+        Require(expected.Mask() == 0x1FFFFFFFDull && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
                 "DLL MTSyringeInspectModule disabled retail gamemd.exe features");
         for (const auto &ext : external_dlls) {
             Require(fs::exists(ext), "external Syringe plugin DLL not found");
@@ -1689,21 +1997,21 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         no_render_expected.sidebar = no_render_expected.dsurface_blit = no_render_expected.xsurface_blit = false;
         no_render_expected.xsurface_fill = no_render_expected.voxel_cache = no_render_expected.layer_sort = false;
         no_render_expected.fast_sort_y = false;
-        no_render_expected.fast_blitters = false;
+        no_render_expected.fast_blitters = no_render_expected.fast_buffer_clear = no_render_expected.fast_dirty_area = false;
         no_render_expected.bullet_voxel_cache = no_render_expected.ionblast_draw = no_render_expected.infantry_draw_fast = false;
         Require((no_render_expected.Mask() & (1u << 17)) != 0
                 && inspect_mod(mapped_base, disk_bytes) == no_render_expected.Mask(),
                 "DLL MTSyringeInspectModule ignored RA2MD.INI render gate");
         fs::remove(L".\\RA2MD.INI");
-        auto check_gate = [&](const wchar_t *key, unsigned bit, unsigned dependent_bits = 0u) {
+        auto check_gate = [&](const wchar_t *key, unsigned bit, std::uint64_t dependent_bits = 0) {
             Require(WritePrivateProfileStringW(L"MultiThreading", key, L"false", L".\\RA2MD.INI") != FALSE,
                     "individual hook INI write failed");
-            Require(inspect_mod(mapped_base, disk_bytes) == (expected.Mask() & ~((1u << bit) | dependent_bits)),
+            Require(inspect_mod(mapped_base, disk_bytes) == (expected.Mask() & ~((1ull << bit) | dependent_bits)),
                     "individual hook INI gate mismatch");
             fs::remove(L".\\RA2MD.INI");
         };
         check_gate(L"EnableSyringeBulletVoxelCache", 14);
-        check_gate(L"EnableSyringeDetachBulletFast", 15);
+        check_gate(L"EnableSyringeDetachBulletFast", 15, 1ull << 31);
         check_gate(L"EnableSyringeIonBlastDraw", 16);
         check_gate(L"EnableSyringeBulletCreateFast", 17);
         check_gate(L"EnableInfantryDrawFast", 18);
@@ -1711,16 +2019,19 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         check_gate(L"EnableUnlimitedSelect", 21);
         check_gate(L"EnableArcingFix", 22);
         check_gate(L"EnableFastWalkFix", 23);
-        check_gate(L"EnableGroundFrameCache", 24, (1u << 26) | (1u << 27));
+        check_gate(L"EnableGroundFrameCache", 24, (1ull << 26) | (1ull << 27));
         check_gate(L"EnableSmoothPathBudget", 25);
         check_gate(L"EnableGroundSpiralFast", 26);
         check_gate(L"EnableGroundTileCache", 27);
         check_gate(L"EnableFastBlitters", 28);
         check_gate(L"EnableDetachAnimFast", 29);
+        check_gate(L"EnableFastBufferClear", 30);
+        check_gate(L"EnableDetachObjectFast", 31);
+        check_gate(L"EnableFastDirtyArea", 32);
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"true", L".\\RA2MD.INI") != FALSE
                 && WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"false", L".\\RA2ModernMT.ini") != FALSE,
                 "arcing fix INI writes failed");
-        Require(inspect_mod(mapped_base, disk_bytes) == (expected.Mask() & ~(1u << 22)),
+        Require(inspect_mod(mapped_base, disk_bytes) == (expected.Mask() & ~(1ull << 22)),
                 "RA2ModernMT.ini did not override RA2MD.INI");
         fs::remove(L".\\RA2ModernMT.ini");
         fs::remove(L".\\RA2MD.INI");
@@ -1737,6 +2048,7 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         Targeting();
         AntiStutterBudgetAndCache();
         Presentation();
+        DirtyAreas();
         SurfaceBlitAndFill();
         FastBlittersBitExact();
         VoxelCacheAndSort();

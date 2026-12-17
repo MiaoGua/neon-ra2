@@ -47,3 +47,6 @@
 725A2E = MTDetachAnimFast, 5
 4ABCE0 = MTSelectBandPre, 6
 4ABCF5 = MTSelectBandPost, 6
+7BCAF0 = MTZBufferSet, 5
+410E70 = MTABufferSet, 5
+6D2790 = MTRegisterDirtyArea, 9
