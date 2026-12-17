@@ -1997,7 +1997,7 @@ bool ObjectNeedsDetach(Address obj, Address target, unsigned rtti, bool all) {
 
 void DetachTrackedObjects(Address target, unsigned rtti, bool all) {
     using DetachFn = void (__thiscall *)(Address, Address, bool);
-    constexpr Address tracker_count = 0x00B0F740, tracker_vec = 0x00B0F734;
+    constexpr Address tracker_count = 0x00B0F730, tracker_vec = 0x00B0F724;
     int const count = Read<int>(tracker_count);
     auto const *vec = Read<const Address *>(tracker_vec);
     if (count <= 0 || !vec) return;
@@ -2052,7 +2052,13 @@ void DetachTrackedObjects(Address target, unsigned rtti, bool all) {
             if (!obj) continue;
             Method<DetachFn>(obj, 0x28)(obj, target, all);
             resume_index = i + 1;
-            if (!unchanged()) return serial(resume_index);
+            if (!unchanged()) {
+                int const live_count = Read<int>(tracker_count);
+                if (live_count < count) {
+                    resume_index = std::max(0, resume_index - (count - live_count));
+                }
+                return serial(resume_index);
+            }
         }
     }
 }

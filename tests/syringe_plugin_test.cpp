@@ -1548,6 +1548,10 @@ std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
                      "MTBitBlitFast return instructions differ");
         check_return(0x437EE0u, {0x8B, 0x6C, 0x24, 0x1C, 0x8B, 0x55, 0x00, 0x8B},
                      "MTRLEBlitFast return instructions differ");
+        check_return(0x0072593Eu, {0xA1, 0x30, 0xF7, 0xB0, 0x00},
+                     "ObjectPtrTracker count address differs");
+        check_return(0x00725947u, {0x8B, 0x0D, 0x24, 0xF7, 0xB0, 0x00},
+                     "ObjectPtrTracker vector address differs");
         check_return(0x725A47u, {0x5F, 0x5E, 0x5D, 0x5B, 0x59, 0xC3},
                      "MTDetachAnimFast return instructions differ");
         check_return(0x7BCB43u, {0xC2, 0x0C, 0x00}, "MTZBufferSet return instructions differ");
