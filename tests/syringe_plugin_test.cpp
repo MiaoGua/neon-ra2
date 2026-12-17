@@ -45,6 +45,8 @@
 #include "layer.h"
 #include "cell.h"
 #include "map.h"
+#include "passblty.hh"
+#include "sun.h"
 #include "astar.h"
 #include "rules.h"
 #include "event.h"
@@ -177,6 +179,7 @@ static_assert(offsetof(TechnoTypeClass, Speed) == 0x67C && offsetof(TechnoTypeCl
 static_assert(offsetof(TechnoTypeClass, AttackFriendlies) == 0x6C0 && offsetof(InfantryClass, Class) == 0x6C0);
 static_assert(offsetof(InfantryTypeClass, IsEngineer) == 0xEC3);
 static_assert(offsetof(HouseClass, HeapID) == 0x30 && offsetof(HouseClass, Enemy) == 0x5600);
+static_assert(MAP_TOTAL_REGIONS == 16900 && offsetof(HouseClass, Regions) == 0x57E4);
 static_assert(offsetof(ObjectClass, EstimatedHealth) == 0x70 && offsetof(TechnoTypeClass, VHPScan) == 0x394
               && offsetof(TechnoTypeClass, DistributedFire) == 0x6B0 && offsetof(HouseClass, Difficulty) == 0x184);
 static_assert(sizeof(DifficultyClass) == 0x50
@@ -213,6 +216,7 @@ static_assert(LayerLayoutProbe::OffVector() == 0x04 && LayerLayoutProbe::OffActi
 static_assert(offsetof(CellClass, CellID) == 0x24 && offsetof(CellClass, Height) == 0x11B);
 static_assert(offsetof(CellClass, ShadowFrame) == 0x120 && offsetof(CellClass, VisibilityChanged) == 0x138);
 static_assert(offsetof(PathStruct, Start) == 0 && offsetof(PathStruct, Cost) == 4 && offsetof(PathStruct, Length) == 8);
+static_assert(TRAVERSAL_PASSABLE == 1 && PASSABLE_CRUSH == 1);
 static_assert(sizeof(SubzoneTrackingStruct) == 36 && offsetof(SubzoneTrackingStruct, ParentSubzoneID) == 0x18
               && offsetof(SubzoneTrackingStruct, Passability) == 0x1C);
 static_assert(sizeof(SubzoneConnectionStruct) == 8 && offsetof(SubzoneConnectionStruct, SubzoneID) == 0
@@ -711,6 +715,44 @@ void AntiStutterBudgetAndCache() {
     Require(tiles.Find(key, frame + 3, max_age), "ground tile cache missed a refreshed entry");
     tiles.Clear();
     Require(!tiles.Find(key, frame + 3, max_age), "ground tile cache retained targets after clear");
+}
+
+void ThreatRegionBounds() {
+    constexpr int region_count = 16900, guard = 132, sentinel = 0x55AA55AA;
+    std::vector<int> buf(region_count + 2 * guard, sentinel);
+    int *const regions = buf.data() + guard;
+    auto check_guards = [&] {
+        auto intact = [](int value) { return value == sentinel; };
+        Require(std::all_of(buf.data(), regions, intact),
+                "threat adjustment overwrote HouseClass::AIGeneral or an earlier guard word");
+        Require(std::all_of(regions + region_count, buf.data() + buf.size(), intact),
+                "threat adjustment overwrote a trailing guard word");
+    };
+
+    std::fill_n(regions, region_count, 0);
+    SafeAdjustThreatRegions(regions, region_count, 0, 20, false);
+    check_guards();
+    Require(regions[0] == 20 && regions[1] == 10 && regions[130] == 10
+            && regions[131] == 5 && regions[129] == 5, "first region threat weights differ");
+
+    std::fill_n(regions, region_count, 0);
+    SafeAdjustThreatRegions(regions, region_count, 16899, 20, false);
+    check_guards();
+    Require(regions[16899] == 20 && regions[16898] == 10 && regions[16769] == 10
+            && regions[16768] == 5 && regions[16770] == 5, "last region threat weights differ");
+
+    std::fill_n(regions, region_count, 0);
+    SafeAdjustThreatRegions(regions, region_count, 500, 40, false);
+    check_guards();
+    std::vector<int> expected(region_count, 0);
+    expected[500] = 40;
+    expected[370] = expected[499] = expected[501] = expected[630] = 20;
+    expected[369] = expected[371] = expected[629] = expected[631] = 10;
+    Require(std::equal(expected.begin(), expected.end(), regions), "interior threat stencil differs");
+    SafeAdjustThreatRegions(regions, region_count, 500, 100, true);
+    check_guards();
+    Require(std::all_of(regions, regions + region_count, [](int value) { return value == 0; }),
+            "threat subtraction did not clamp the stencil to zero");
 }
 
 void PathCaches() {
@@ -2202,14 +2244,16 @@ constexpr Signature signatures[] = {
     {reg_subzone_hook,      7, "MTRegSubzone",     {0x83, 0xEC, 0x50, 0x8B, 0x44, 0x24, 0x54}},
     {find_path_hier_hook,   6, "MTFastHierPath",   {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8}},
     {basic_path_reuse_hook, 7, "MTBasicPathReuse", {0x8B, 0x8C, 0x24, 0xB8, 0x1F, 0x00, 0x00}},
-    {basic_path_store_hook, 9, "MTBasicPathStore", {0x8B, 0x4C, 0x24, 0x14, 0xB8, 0x18, 0x00, 0x00, 0x00}}
+    {basic_path_store_hook, 9, "MTBasicPathStore", {0x8B, 0x4C, 0x24, 0x14, 0xB8, 0x18, 0x00, 0x00, 0x00}},
+    {adjust_threat_hook, 6, "MTAdjustThreatSafe", {0x8B, 0x8A, 0xEC, 0x43, 0x82, 0x00}}
 };
-static_assert(std::size(signatures) == 66);
+static_assert(std::size(signatures) == 67);
 
 struct Interval { unsigned begin, end; };
 constexpr Interval protected_sites[] = {
     {0x40F271, 0x40F276}, {0x429E9B, 0x42A460},
     {0x4BA61B, 0x4BA621}, {0x4BD096, 0x4BD09C},
+    {0x4FA2E0, 0x4FA2E7},
     {0x551A30, 0x551A36}, {0x552F79, 0x552F7F}, {0x55B5FF, 0x55B606},
     {0x5673A0, 0x5673A5}, {0x5678E0, 0x5678E6}, {0x567DA0, 0x567DA5}, {0x568413, 0x568419},
     {0x5F96B0, 0x5F96B6}, {0x5FACDF, 0x5FACE5},
@@ -2413,6 +2457,8 @@ std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
         check_return(0x42C8F5u, {0xC2, 0x10, 0x00}, "MTFastHierPath return instructions differ");
         check_return(0x4D3EA5u, {0x8B, 0x55, 0x00, 0x6A, 0x01, 0x8B, 0xCD, 0xFF, 0x92, 0x24},
                      "MTBasicPathReuse return instructions differ");
+        check_return(0x4FA343u, {0x5F, 0x5E, 0x5D, 0x5B, 0xC2, 0x08, 0x00},
+                     "MTAdjustThreatSafe return instructions differ");
         std::uint32_t hash = 2166136261u;
         for (unsigned i = 0; i < s.Misc.VirtualSize; ++i)
             hash = (hash ^ static_cast<unsigned char>(file[s.PointerToRawData + i])) * 16777619u;
@@ -2460,7 +2506,7 @@ void CheckPatchedRetail(const void *mapped, const IMAGE_SECTION_HEADER &section,
             && paths.detach_object_fast && paths.fast_dirty_area
             && paths.parallel_blit_queue && paths.fast_lasers && paths.fast_radar && paths.fx_overdraw_dedup
             && paths.fast_alpha_shapes && paths.fast_vector_find
-            && paths.fast_hier_path && paths.long_route_cache,
+            && paths.fast_hier_path && paths.long_route_cache && paths.threat_bounds_fix,
             ("InspectRetail disabled required features with " + label).c_str());
 }
 
@@ -2513,7 +2559,7 @@ void RetailBenchmark(const fs::path &path) {
             && original_paths.parallel_blit_queue && original_paths.fast_lasers
             && original_paths.fast_radar && original_paths.fx_overdraw_dedup && original_paths.fast_alpha_shapes
             && original_paths.fast_vector_find && original_paths.fast_hier_path && original_paths.long_route_cache
-            && !original_paths.owner_check, "retail paths disabled");
+            && original_paths.threat_bounds_fix && !original_paths.owner_check, "retail paths disabled");
     Require(hooked_paths.stable && hooked_paths.whole_loop && hooked_paths.sidebar
             && hooked_paths.dsurface_blit && hooked_paths.xsurface_blit && hooked_paths.xsurface_fill
             && hooked_paths.voxel_cache && hooked_paths.layer_sort && hooked_paths.fast_sort_y
@@ -2527,9 +2573,10 @@ void RetailBenchmark(const fs::path &path) {
             && hooked_paths.detach_object_fast && hooked_paths.fast_dirty_area
             && hooked_paths.parallel_blit_queue && hooked_paths.fast_lasers
             && hooked_paths.fast_radar && hooked_paths.fx_overdraw_dedup && hooked_paths.fast_alpha_shapes
-            && hooked_paths.fast_vector_find && hooked_paths.fast_hier_path && hooked_paths.long_route_cache,
+            && hooked_paths.fast_vector_find && hooked_paths.fast_hier_path && hooked_paths.long_route_cache
+            && hooked_paths.threat_bounds_fix,
             "installed Syringe hook bytes invalidated InspectRetail split hashes");
-    Require(original_paths.Mask() == 0x1FFFFFFFFFDull && original_paths.Mask() == hooked_paths.Mask(),
+    Require(original_paths.Mask() == 0x3FFFFFFFFFDull && original_paths.Mask() == hooked_paths.Mask(),
             "default retail feature mask changed after installing hooks");
     for (unsigned va : {0x5190DFu, infantry_draw_hook + 6u, 0x519291u})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 18)),
@@ -2612,6 +2659,12 @@ void RetailBenchmark(const fs::path &path) {
     for (unsigned va : {0x4D3E10u, basic_path_reuse_hook + 7u, basic_path_store_hook + 9u})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 40)),
                 "modified basic path code did not disable just the long route cache");
+    for (unsigned va : {0x4FA2E7u, adjust_threat_hook + 6u, 0x4FA349u})
+        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 41)),
+                "modified threat adjustment code did not disable just the threat bounds fix");
+    for (unsigned va = 0x4FA2E0u; va < 0x4FA2E7u; ++va)
+        Require(inspect_cfg(defaults, va, true).threat_bounds_fix,
+                "Ares threat adjustment hook disabled the threat bounds fix");
     auto const vtable_patch = inspect_cfg(defaults, 0x7F5C70u, true);
     Require(!vtable_patch.stable && vtable_patch.fast_sort_y && vtable_patch.layer_sort,
             "unrelated vtable edit changed the Sort_Y gate or bypassed the scorer guard");
@@ -2650,7 +2703,7 @@ void RetailBenchmark(const fs::path &path) {
             && !combat_gated.detach_object_fast && !combat_gated.fast_vector_find && combat_gated.fast_dirty_area
             && combat_gated.parallel_blit_queue && combat_gated.fast_lasers
             && combat_gated.fast_radar && combat_gated.fx_overdraw_dedup && combat_gated.fast_alpha_shapes
-            && combat_gated.fast_hier_path && combat_gated.long_route_cache,
+            && combat_gated.fast_hier_path && combat_gated.long_route_cache && combat_gated.threat_bounds_fix,
             "combat INI gating mismatch");
 
     PluginSettings no_render{};
@@ -2660,7 +2713,7 @@ void RetailBenchmark(const fs::path &path) {
             && render_gated.detach_object_fast && render_gated.fast_vector_find && !render_gated.fast_dirty_area
             && !render_gated.parallel_blit_queue && !render_gated.fast_lasers
             && !render_gated.fast_radar && !render_gated.fx_overdraw_dedup && !render_gated.fast_alpha_shapes
-            && render_gated.fast_hier_path && render_gated.long_route_cache,
+            && render_gated.fast_hier_path && render_gated.long_route_cache && render_gated.threat_bounds_fix,
             "render INI gating mismatch");
     no_render.enable_combat = false;
     no_render.enable_parallel_sight = false;
@@ -2671,7 +2724,7 @@ void RetailBenchmark(const fs::path &path) {
             && !gated.bullet_create_fast && !gated.infantry_draw_fast && !gated.zone_filter
             && gated.reveal_area1 && gated.reveal_area3 && gated.unlimited_control && gated.unlimited_select
             && gated.arcing_fix && gated.fast_walk_fix && !gated.ground_frame_cache && gated.smooth_path_budget
-            && gated.fast_hier_path && gated.long_route_cache
+            && gated.fast_hier_path && gated.long_route_cache && gated.threat_bounds_fix
             && !gated.ground_spiral_fast && !gated.ground_tile_cache
             && !gated.fast_blitters && !gated.detach_anim_fast && !gated.fast_buffer_clear
             && !gated.detach_object_fast && !gated.fast_vector_find && !gated.fast_dirty_area && !gated.parallel_blit_queue
@@ -2894,8 +2947,8 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         expected.detach_object_fast = expected.fast_dirty_area = true;
         expected.parallel_blit_queue = expected.fast_lasers = expected.fast_radar = expected.fx_overdraw_dedup = true;
         expected.fast_alpha_shapes = expected.fast_vector_find = true;
-        expected.fast_hier_path = expected.long_route_cache = true;
-        Require(expected.Mask() == 0x1FFFFFFFFFDull && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
+        expected.fast_hier_path = expected.long_route_cache = expected.threat_bounds_fix = true;
+        Require(expected.Mask() == 0x3FFFFFFFFFDull && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
                 "DLL MTSyringeInspectModule disabled retail gamemd.exe features");
         for (const auto &ext : external_dlls) {
             Require(fs::exists(ext), "external Syringe plugin DLL not found");
@@ -2955,6 +3008,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         check_gate(L"EnableFastVectorFind", 38);
         check_gate(L"EnableFastHierPath", 39);
         check_gate(L"EnableLongRouteCache", 40);
+        check_gate(L"EnableThreatBoundsFix", 41);
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"true", L".\\RA2MD.INI") != FALSE
                 && WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"false", L".\\RA2ModernMT.ini") != FALSE,
                 "arcing fix INI writes failed");
@@ -2976,6 +3030,7 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         FastVectorFind();
         FastBuildingAnimFind();
         AntiStutterBudgetAndCache();
+        ThreatRegionBounds();
         PathCaches();
         Presentation();
         DirtyAreas();

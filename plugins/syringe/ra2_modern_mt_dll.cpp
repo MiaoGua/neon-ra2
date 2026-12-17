@@ -104,9 +104,10 @@ extern "C" {
         {reg_subzone_hook, 7, "MTRegSubzone"},
         {find_path_hier_hook, 6, "MTFastHierPath"},
         {basic_path_reuse_hook, 7, "MTBasicPathReuse"},
-        {basic_path_store_hook, 9, "MTBasicPathStore"}
+        {basic_path_store_hook, 9, "MTBasicPathStore"},
+        {adjust_threat_hook, 6, "MTAdjustThreatSafe"}
     };
-    static_assert(std::size(MTSyringeHooks) == 66);
+    static_assert(std::size(MTSyringeHooks) == 67);
     extern __declspec(allocate(".syexe00")) const SyringeHost MTRetailHost = {0x098465B3, "gamemd"};
 }
 #pragma comment(linker, "/include:_MTSyringeHooks")
@@ -185,6 +186,7 @@ PluginSettings ReadSettings() {
     s.enable_fast_vector_find = flag(L"EnableFastVectorFind", true);
     s.enable_fast_hier_path = flag(L"EnableFastHierPath", true);
     s.enable_long_route_cache = flag(L"EnableLongRouteCache", true);
+    s.enable_threat_bounds_fix = flag(L"EnableThreatBoundsFix", true);
     for (auto file : {mo, md, mt}) {
         s.workers = static_cast<int>(GetPrivateProfileIntW(section, L"WorkerThreads", s.workers, file));
         s.path_budget_us = static_cast<int>(GetPrivateProfileIntW(section, L"SmoothPathBudgetUs", s.path_budget_us, file));
@@ -313,7 +315,7 @@ const RetailPaths &Features() {
             || paths.smooth_path_budget || paths.fast_blitters || paths.detach_anim_fast || paths.fast_buffer_clear
             || paths.detach_object_fast || paths.fast_dirty_area || paths.parallel_blit_queue
             || paths.fast_lasers || paths.fast_radar || paths.fx_overdraw_dedup || paths.fast_alpha_shapes
-            || paths.fast_vector_find || paths.fast_hier_path || paths.long_route_cache) {
+            || paths.fast_vector_find || paths.fast_hier_path || paths.long_route_cache || paths.threat_bounds_fix) {
             HMODULE pinned{};
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                     reinterpret_cast<LPCWSTR>(&MTSyringeHooks), &pinned)) {
@@ -1351,8 +1353,8 @@ int SearchHierLevel(const HierLevel &level, const HierLevel *coarser, int lvl, A
             if (static_cast<unsigned>(to_sub) >= static_cast<unsigned>(level.bound)) continue;
             Address const to_tr = level.track_vec + static_cast<unsigned>(to_sub) * 36u;
             int const pass = Read<int>(to_tr, 0x1C);
-            if (static_cast<unsigned>(pass) >= 8u || pass_table[pass] != 0) continue;
-            if (coarser && pass != 4) {
+            if (static_cast<unsigned>(pass) >= 8u || pass_table[pass] != 1) continue;
+            if (coarser && pass != 1) {
                 int const parent_sub = Read<short>(to_tr, 0x18);
                 if (static_cast<unsigned>(parent_sub) >= static_cast<unsigned>(coarser->entry_count)
                     || coarser->final_ids[parent_sub] != unique_id) continue;
@@ -1552,6 +1554,13 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTBasicPathStore(SyringeRegist
                        Read<int>(0x00A8ED84), Read<Address>(foot, 0x5A4), Read<Address>(foot, 0x21C),
                        dest.x, dest.y, mzone, speed, path1_start.x, path1_start.y, workpath, path1_len);
     return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTAdjustThreatSafe(SyringeRegisters *r) {
+    if (!r || r->origin != adjust_threat_hook || !Features().threat_bounds_fix || !r->EBP) return 0;
+    auto *regions = reinterpret_cast<int *>(r->EBP + 0x57E4u);
+    SafeAdjustThreatRegions(regions, 16900, static_cast<int>(r->EBX), static_cast<int>(r->ESI), r->EDI != 0);
+    return 0x004FA343u;
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTFindPathStart(SyringeRegisters *r) {

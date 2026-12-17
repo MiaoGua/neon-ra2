@@ -131,6 +131,7 @@ inline constexpr std::uint32_t reg_subzone_hook = 0x5851B0u;
 inline constexpr std::uint32_t find_path_hier_hook = 0x42C290u;
 inline constexpr std::uint32_t basic_path_reuse_hook = 0x4D3E2Cu;
 inline constexpr std::uint32_t basic_path_store_hook = 0x4D3E7Eu;
+inline constexpr std::uint32_t adjust_threat_hook = 0x4FA307u;
 
 inline constexpr std::uint32_t retail_image_base = 0x00400000;
 inline constexpr std::uint32_t retail_min_image_size = 0x00793000;
@@ -217,6 +218,7 @@ struct PluginSettings {
     bool enable_fast_vector_find = true;
     bool enable_fast_hier_path = true;
     bool enable_long_route_cache = true;
+    bool enable_threat_bounds_fix = true;
 
     bool EffectiveTargeting() const { return enable_combat && targeting; }
     bool EffectiveOwnerCheck() const { return EffectiveTargeting() && owner_check; }
@@ -253,6 +255,7 @@ struct PluginSettings {
     bool EffectiveFastVectorFind() const { return enable_combat && enable_fast_vector_find; }
     bool EffectiveFastHierPath() const { return enable_fast_hier_path; }
     bool EffectiveLongRouteCache() const { return enable_long_route_cache; }
+    bool EffectiveThreatBoundsFix() const { return enable_threat_bounds_fix; }
 };
 
 struct RetailPaths {
@@ -284,6 +287,7 @@ struct RetailPaths {
     bool fast_vector_find = false;
     bool fast_hier_path = false;
     bool long_route_cache = false;
+    bool threat_bounds_fix = false;
 
     bool AnyParallel() const {
         return whole_loop || sidebar || dsurface_blit || xsurface_blit || xsurface_fill
@@ -311,7 +315,7 @@ struct RetailPaths {
             | (std::uint64_t(fast_lasers) << 34) | (std::uint64_t(fast_radar) << 35)
             | (std::uint64_t(fx_overdraw_dedup) << 36) | (std::uint64_t(fast_alpha_shapes) << 37)
             | (std::uint64_t(fast_vector_find) << 38) | (std::uint64_t(fast_hier_path) << 39)
-            | (std::uint64_t(long_route_cache) << 40);
+            | (std::uint64_t(long_route_cache) << 40) | (std::uint64_t(threat_bounds_fix) << 41);
     }
 };
 
@@ -500,6 +504,9 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(0x4D3E10u, basic_path_reuse_hook) == 0x5B998210u
         && span(basic_path_reuse_hook + 7, basic_path_store_hook) == 0xDFAE0F61u
         && span(basic_path_store_hook + 9, 0x4D3ED8u) == 0x429048FBu;
+    p.threat_bounds_fix = s.EffectiveThreatBoundsFix()
+        && span(0x4FA2E7u, adjust_threat_hook) == 0xF7E21837u
+        && span(adjust_threat_hook + 6, 0x4FA34Au) == 0xF2823C4Fu;
     return p;
 }
 
@@ -509,6 +516,20 @@ RetailPaths InspectRetail(bool target, bool present, Hash hash, Word word) {
     s.targeting = target;
     s.present = present;
     return InspectRetail(s, hash, word);
+}
+
+inline void SafeAdjustThreatRegions(int *regions, int region_count, int region, int abs_threat, bool neg) {
+    static constexpr int offsets[9] = {-131, -130, -129, -1, 0, 1, 129, 130, 131};
+    static constexpr int shifts[9] = {2, 1, 2, 1, 0, 1, 2, 1, 2};
+    if (!regions || region_count <= 0) return;
+    for (int lp = 0; lp < 9; ++lp) {
+        std::int64_t const idx = std::int64_t(region) + offsets[lp];
+        if (idx < 0 || idx >= region_count) continue;
+        int const delta = abs_threat >> shifts[lp];
+        int val = regions[idx] + (neg ? -delta : delta);
+        if (val < 0) val = 0;
+        regions[idx] = val;
+    }
 }
 
 struct HierHeapItem {

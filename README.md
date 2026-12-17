@@ -29,7 +29,7 @@
 - **每对象独立确定性随机数与深度空闲休眠**（`src/mt_world_opt.cpp`）：基于 `SplitMix64` 的每对象回合 RNG、深度 Idle Sleep 与共享弹体动画索引，大幅降低静止或待机单位的每帧轮询开销。
 
 ### 5. Ares 3.0 / Phobos / 心灵终结（Mental Omega 3.3.6）即装即用插件（`RA2ModernMT.dll`）
-- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.7.0**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **66 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，不通过跳板执行相对调用或分支。
+- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.7.1**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **67 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，不通过跳板执行相对调用或分支。
 - **解压即用**：直接将 `RA2ModernMT.dll`、`RA2ModernMT.dll.inj` 与可选的 `RA2ModernMT.ini` 解压到**原版心灵终结根目录**即可通过 `MentalOmegaClient.exe` 自动加载，无需修改 `RA2MO.ini` 或 `ddraw.ini`（内置 `EnableAutoMultiCore=true` 自动解除 `cnc-ddraw` 单核锁并开启 1ms Windows 高精度定时器，所有优化与修复默认开启）。
 - **已内置性能优化与原版顽疾修复**（均可在 `RA2ModernMT.ini` 中独立开关，原生 `neon-ra2` 引擎亦同步修复）：
   - **29 种 16 位 SSE2 位块传输器**（`EnableFastBlitters`）覆盖 `Bit_Blit`（`0x437878`）的 10 种模式和 `RLE_Blit`（`0x437D8F`）的 19 种模式。支持着色精灵、体素阴影、写入 Z 缓冲的建筑，以及 25%、50%、75% 半透明特效。每张图只选择一次传输器，深度或透明度缓冲区回绕时按像素处理。
@@ -55,6 +55,7 @@
   - **突破大部队操作与框选上限**：解除 `OutList`（128）每帧指令丢弃上限与 `Tactical::SelectableObjects`（500 → 32,768）同屏框选上限（`EnableUnlimitedControl` / `EnableUnlimitedSelect`）。
   - **修复 `Arcing=yes` 低打高落点偏移**：移除原版 `height > 0` 硬编码 45° 与离散欧拉下坠误差，低打高自动补足初速并从高台上方落弹（`EnableArcingFix`）。
   - **修复高速步兵 / 机甲原地抽搐鬼畜**：动态扩展到达阈值并夹紧单帧步长，彻底消除高速步兵/机甲跨越子格点来回振荡（`EnableFastWalkFix`）。
+  - **修复威胁值更新越界**（`EnableThreatBoundsFix=true`）在 `HouseClass::Adjust_Threat`（`0x4FA307`）中跳过越界的区域下标，防止写入 `Regions[-1]` 时覆盖 `HouseClass::AIGeneral`，导致游戏在 `0x4F855D` 处崩溃。
 
 ---
 
