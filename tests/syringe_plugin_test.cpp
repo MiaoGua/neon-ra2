@@ -1058,7 +1058,7 @@ constexpr Signature signatures[] = {
     {outlist_mission6_hook,  10, "MTOutListMission6",  {0x81, 0x3D, 0xC8, 0x02, 0xA8, 0x00, 0x80, 0x00, 0x00, 0x00}},
     {outlist_techno_hook,    10, "MTOutListTechno",    {0x81, 0x3D, 0xC8, 0x02, 0xA8, 0x00, 0x80, 0x00, 0x00, 0x00}},
     {queue_ai_normal_hook,    7, "MTQueueAINormal",    {0xF6, 0x05, 0xF8, 0xD5, 0xA8, 0x00, 0x01}},
-    {queue_ai_multi_hook,     5, "MTQueueAIMulti",     {0xE8, 0x23, 0x00, 0x00, 0x00}},
+    {queue_ai_multi_hook,     5, "MTQueueAIMulti",     {0xA1, 0x38, 0xB2, 0xA8, 0x00}},
     {add_selectable_hook,     6, "MTAddSelectable",    {0x8B, 0x81, 0xB0, 0x0D, 0x00, 0x00}},
     {detach_selectable_hook,  5, "MTDetachSelectable", {0xB8, 0xC8, 0xCE, 0xB0, 0x00}},
     {rubber_band_extra_hook,  6, "MTRubberBandExtra",  {0x5F, 0x5E, 0x5D, 0x33, 0xC0, 0x5B}},
@@ -1081,11 +1081,11 @@ constexpr Signature signatures[] = {
     {drive_path_delay1_hook, 6, "MTDrivePathDelay1", {0x8B, 0x90, 0x40, 0x06, 0x00, 0x00}},
     {drive_path_delay2_hook, 6, "MTDrivePathDelay2", {0x8B, 0xB1, 0x40, 0x06, 0x00, 0x00}},
     {ground_spiral_hook, 6, "MTGroundSpiralSkip", {0x8B, 0x4C, 0x24, 0x38, 0x33, 0xC0}},
-    {bit_blit_hook, 8, "MTBitBlitFast", {0x85, 0xF6, 0x0F, 0x8E, 0x06, 0x01, 0x00, 0x00}},
-    {rle_blit_hook, 8, "MTRLEBlitFast", {0x85, 0xC0, 0x0F, 0x8E, 0x55, 0x01, 0x00, 0x00}},
+    {bit_blit_hook,         7, "MTBitBlitFast",    {0x8B, 0x8C, 0x24, 0x80, 0x00, 0x00, 0x00}},
+    {rle_blit_hook,         7, "MTRLEBlitFast",    {0x8B, 0xAC, 0x24, 0x90, 0x00, 0x00, 0x00}},
     {detach_anim_hook,      5, "MTDetachAnimFast", {0xA1, 0xBC, 0xF5, 0xB0, 0x00}},
     {select_band_pre_hook,  6, "MTSelectBandPre",  {0x8B, 0x0D, 0x24, 0x73, 0x88, 0x00}},
-    {select_band_post_hook, 5, "MTSelectBandPost", {0xE8, 0x5B, 0x14, 0x26, 0x00}}
+    {select_band_post_hook, 6, "MTSelectBandPost", {0x8B, 0x55, 0x00, 0x57, 0x6A, 0x00}}
 };
 static_assert(std::size(signatures) == 48);
 
@@ -1196,6 +1196,20 @@ void VerifyExternalHookBufferSelfTest() {
 }
 
 std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
+    for (const auto &sig : signatures) {
+        Require(sig.size >= 5 && sig.size <= sizeof(sig.bytes), "invalid hook signature size");
+        auto const opcode = sig.bytes[0];
+        Require(opcode != 0xE8 && opcode != 0xE9 && opcode != 0xEB, "hook starts with a relative call or jump");
+        // Only the arrival hooks resolve their conditional branches directly.
+        bool const arrival = sig.address == walk_arrive_hook || sig.address == mech_arrive_hook;
+        for (unsigned i = 0; i + 1 < sig.size; ++i) {
+            auto const next = sig.bytes[i + 1];
+            if (sig.bytes[i] == 0x0F && (next & 0xF0) == 0x80) {
+                Require(arrival && i == 3 && (next == 0x8D || next == 0x8E),
+                        "unexpected relative conditional branch in hook");
+            }
+        }
+    }
     if (!fs::exists(path)) {
         std::puts("Retail image absent, skipped on-disk signatures");
         return {};
@@ -1220,8 +1234,7 @@ std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
             auto pos = static_cast<std::uint64_t>(s.PointerToRawData) + off;
             Require(pos + sig.size <= file.size(), "truncated retail hook instructions");
             // The full .text hash covers the infantry hook, and InspectRetail verifies its surrounding code.
-            Require(sig.size <= sizeof(sig.bytes) && !std::memcmp(file.data() + pos, sig.bytes, sig.size),
-                    "retail hook instructions differ");
+            Require(!std::memcmp(file.data() + pos, sig.bytes, sig.size), "retail hook instructions differ");
         }
         Require(s.Misc.VirtualSize <= s.SizeOfRawData && s.PointerToRawData < file.size()
                 && s.Misc.VirtualSize <= file.size() - s.PointerToRawData, "truncated retail code");
@@ -1377,7 +1390,7 @@ void RetailBenchmark(const fs::path &path) {
         Require(inspect_cfg(defaults, va, true).unlimited_select, "Ares GroupAs disabled unlimited selection");
     for (unsigned va = 0x4ABCEBu; va < 0x4ABCF0u; ++va)
         Require(inspect_cfg(defaults, va, true).unlimited_select, "Phobos Select_Rubber_Band disabled unlimited selection");
-    for (unsigned va : {0x4ABCC0u, 0x4ABCF5u, 0x6D9EF6u, reset_selectables_hook - 1u,
+    for (unsigned va : {0x4ABCC0u, 0x4ABCFBu, 0x6D9EF6u, reset_selectables_hook - 1u,
                         reset_selectables_hook + 10u, 0x6DA664u, 0x6DA66Fu})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1u << 21)),
                 "modified selectable code did not disable just unlimited selection");
@@ -1570,8 +1583,21 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
                 Require(entry != nullptr, "hook export missing");
                 SyringeRegisters regs{};
                 regs.origin = sig->address;
-                Require(reinterpret_cast<unsigned (__cdecl *)(SyringeRegisters *)>(entry)(&regs) == 0,
-                        "hook touched non-game process");
+                auto const hook = reinterpret_cast<unsigned (__cdecl *)(SyringeRegisters *)>(entry);
+                if (sig->address == walk_arrive_hook || sig->address == mech_arrive_hook) {
+                    bool const walk = sig->address == walk_arrive_hook;
+                    unsigned const threshold = walk ? 17u : 16u;
+                    for (unsigned distance : {0u, threshold - 1u, 0xFFFFFFFFu}) {
+                        regs.EAX = distance;
+                        Require(hook(&regs) == (walk ? 0x0075BD79u : 0x005B11E6u),
+                                "arrival fallback missed the signed fall-through path");
+                    }
+                    regs.EAX = threshold;
+                    Require(hook(&regs) == (walk ? 0x0075BF85u : 0x005B14AAu),
+                            "arrival fallback missed the movement branch at the threshold");
+                } else {
+                    Require(hook(&regs) == 0, "hook touched non-game process");
+                }
                 std::uint64_t const bit = 1ull << (sig - signatures);
                 Require(!(found & bit), "duplicate hook");
                 found |= bit;

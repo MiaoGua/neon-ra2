@@ -83,7 +83,7 @@ inline constexpr std::uint32_t outlist_mission4_hook = 0x646EF5u;
 inline constexpr std::uint32_t outlist_mission6_hook = 0x646FD2u;
 inline constexpr std::uint32_t outlist_techno_hook = 0x6FFE55u;
 inline constexpr std::uint32_t queue_ai_normal_hook = 0x647586u;
-inline constexpr std::uint32_t queue_ai_multi_hook = 0x6475C8u;
+inline constexpr std::uint32_t queue_ai_multi_hook = 0x6475F0u;
 inline constexpr std::uint32_t reset_selectables_hook = 0x6D3D21u;
 inline constexpr std::uint32_t add_selectable_hook = 0x6D9EF0u;
 inline constexpr std::uint32_t detach_selectable_hook = 0x6DA564u;
@@ -91,7 +91,7 @@ inline constexpr std::uint32_t rubber_band_extra_hook = 0x6DA14Bu;
 inline constexpr std::uint32_t select_at_extra_hook = 0x6DA4ABu;
 inline constexpr std::uint32_t select_these_extra_hook = 0x6DA71Au;
 inline constexpr std::uint32_t select_band_pre_hook = 0x4ABCE0u;
-inline constexpr std::uint32_t select_band_post_hook = 0x4ABCF0u;
+inline constexpr std::uint32_t select_band_post_hook = 0x4ABCF5u;
 inline constexpr std::uint32_t selectable_count_hook = 0x6DC420u;
 inline constexpr std::uint32_t selectable_object_hook = 0x6DC430u;
 inline constexpr std::uint32_t calc_pitch_hook = 0x48A8D0u;
@@ -107,8 +107,8 @@ inline constexpr std::uint32_t walk_path_delay1_hook = 0x75AF2Au;
 inline constexpr std::uint32_t walk_path_delay2_hook = 0x75B8ECu;
 inline constexpr std::uint32_t drive_path_delay1_hook = 0x4B2825u;
 inline constexpr std::uint32_t drive_path_delay2_hook = 0x4B3699u;
-inline constexpr std::uint32_t bit_blit_hook = 0x43786Cu;
-inline constexpr std::uint32_t rle_blit_hook = 0x437D87u;
+inline constexpr std::uint32_t bit_blit_hook = 0x437878u;
+inline constexpr std::uint32_t rle_blit_hook = 0x437D8Fu;
 inline constexpr std::uint32_t detach_anim_hook = 0x725A2Eu;
 
 inline constexpr std::uint32_t retail_image_base = 0x00400000;
@@ -344,13 +344,13 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(outlist_mission6_hook + 10, 0x64703Eu) == 0x1DCC37BFu
         && span(outlist_techno_hook + 10, 0x6FFEB6u) == 0x9EED31E4u
         && span(0x6474DCu, queue_ai_normal_hook) == 0x41C7977Cu
-        && span(queue_ai_normal_hook + 7, queue_ai_multi_hook) == 0x17F393CEu
-        && span(queue_ai_multi_hook + 5, 0x6475D6u) == 0x0C8AF98Du;
+        && span(queue_ai_normal_hook + 7, 0x6475D6u) == 0xBEE637B1u
+        && span(queue_ai_multi_hook + 5, 0x647610u) == 0x19CBA493u;
     p.unlimited_select = s.EffectiveUnlimitedSelect()
         // Phobos can redirect the Select_Rubber_Band call without disabling selection.
         && span(0x4ABCC0u, select_band_pre_hook) == 0x9F120F7Eu
         && span(select_band_pre_hook + 6, 0x4ABCEBu) == 0x4C1D8587u
-        && span(select_band_post_hook + 5, 0x4ABD15u) == 0xF7CDFA0Cu
+        && span(select_band_post_hook + 6, 0x4ABD15u) == 0xF736D093u
         && span(0x6D3D10u, reset_selectables_hook) == 0x3D062DD7u
         && span(reset_selectables_hook + 10, 0x6D3D40u) == 0x85BC1C8Cu
         && span(add_selectable_hook + 6, 0x6D9F7Bu) == 0x1BC1DEEEu
@@ -390,10 +390,10 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(0x4B3690u, drive_path_delay2_hook) == 0x9D32DA14u
         && span(drive_path_delay2_hook + 6, 0x4B36BCu) == 0xB258439Eu;
     p.fast_blitters = s.EffectiveFastBlitters()
-        && span(0x437858u, bit_blit_hook) == 0xA9C1D55Eu
-        && span(bit_blit_hook + 8, 0x4378F0u) == 0xFDF5366Cu
-        && span(0x437D70u, rle_blit_hook) == 0xB86D868Au
-        && span(rle_blit_hook + 8, 0x437E24u) == 0xDFD950A4u;
+        && span(0x437858u, bit_blit_hook) == 0x88BB7BF6u
+        && span(bit_blit_hook + 7, 0x4378F0u) == 0xBD7AE02Au
+        && span(0x437D70u, rle_blit_hook) == 0x0F635E7Cu
+        && span(rle_blit_hook + 7, 0x437E24u) == 0xEA1F8D83u;
     p.detach_anim_fast = s.EffectiveDetachAnimFast()
         && span(0x725A24u, detach_anim_hook) == 0xFEEC9F6Bu
         && span(detach_anim_hook + 5, 0x725A4Du) == 0x6D3EA122u;

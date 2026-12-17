@@ -82,11 +82,11 @@ extern "C" {
         {walk_path_delay2_hook, 6, "MTWalkPathDelay2"},
         {drive_path_delay1_hook, 6, "MTDrivePathDelay1"},
         {drive_path_delay2_hook, 6, "MTDrivePathDelay2"},
-        {bit_blit_hook, 8, "MTBitBlitFast"},
-        {rle_blit_hook, 8, "MTRLEBlitFast"},
+        {bit_blit_hook, 7, "MTBitBlitFast"},
+        {rle_blit_hook, 7, "MTRLEBlitFast"},
         {detach_anim_hook, 5, "MTDetachAnimFast"},
         {select_band_pre_hook, 6, "MTSelectBandPre"},
-        {select_band_post_hook, 5, "MTSelectBandPost"}
+        {select_band_post_hook, 6, "MTSelectBandPost"}
     };
     extern __declspec(allocate(".syexe00")) const SyringeHost MTRetailHost = {0x098465B3, "gamemd"};
 }
@@ -1151,7 +1151,10 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTArcingFireFix(SyringeRegiste
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTWalkArrive(SyringeRegisters *r) {
-    if (!r || r->origin != walk_arrive_hook || !Features().fast_walk_fix || !r->ECX) return 0;
+    if (!r || r->origin != walk_arrive_hook) return 0;
+    if (!Features().fast_walk_fix || !r->ECX) {
+        return static_cast<int>(r->EAX) < 17 ? 0x0075BD79u : 0x0075BF85u;
+    }
     using QueryBool = bool (__thiscall *)(Address);
     bool const emp = Method<QueryBool>(r->ECX, 0x37C)(r->ECX);
     int const speed = emp ? 0 : Method<QueryInt>(r->ECX, 0x538)(r->ECX);
@@ -1173,7 +1176,10 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTWalkStepClamp(SyringeRegiste
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTMechArrive(SyringeRegisters *r) {
-    if (!r || r->origin != mech_arrive_hook || !Features().fast_walk_fix || !r->ECX) return 0;
+    if (!r || r->origin != mech_arrive_hook) return 0;
+    if (!Features().fast_walk_fix || !r->ECX) {
+        return static_cast<int>(r->EAX) < 16 ? 0x005B11E6u : 0x005B14AAu;
+    }
     using QueryBool = bool (__thiscall *)(Address);
     bool const emp = Method<QueryBool>(r->ECX, 0x37C)(r->ECX);
     int const speed = emp ? 0 : Method<QueryInt>(r->ECX, 0x538)(r->ECX);
