@@ -29,10 +29,15 @@
 - **每对象独立确定性随机数与深度空闲休眠**（`src/mt_world_opt.cpp`）：基于 `SplitMix64` 的每对象回合 RNG、深度 Idle Sleep 与共享弹体动画索引，大幅降低静止或待机单位的每帧轮询开销。
 
 ### 5. Ares 3.0 / Phobos / 心灵终结（Mental Omega 3.3.6）即装即用插件（`RA2ModernMT.dll`）
-- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.4.0**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **51 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，不通过跳板执行相对调用或分支。
+- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.5.0**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **58 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，不通过跳板执行相对调用或分支。
 - **解压即用**：直接将 `RA2ModernMT.dll`、`RA2ModernMT.dll.inj` 与可选的 `RA2ModernMT.ini` 解压到**原版心灵终结根目录**即可通过 `MentalOmegaClient.exe` 自动加载，无需修改 `RA2MO.ini` 或 `ddraw.ini`（内置 `EnableAutoMultiCore=true` 自动解除 `cnc-ddraw` 单核锁并开启 1ms Windows 高精度定时器，所有优化与修复默认开启）。
 - **已内置性能优化与原版顽疾修复**（均可在 `RA2ModernMT.ini` 中独立开关，原生 `neon-ra2` 引擎亦同步修复）：
   - **29 种 16 位 SSE2 位块传输器**（`EnableFastBlitters`）覆盖 `Bit_Blit`（`0x437878`）的 10 种模式和 `RLE_Blit`（`0x437D8F`）的 19 种模式。支持着色精灵、体素阴影、写入 Z 缓冲的建筑，以及 25%、50%、75% 半透明特效。每张图只选择一次传输器，深度或透明度缓冲区回绕时按像素处理。
+  - **4K 大部队并行绘制**（`EnableParallelBlitQueue`）在已锁定的 16 位合成表面上收集绘制命令。8 核配置最多同时调度 16 条水平带，每条带内按原顺序绘制单位、阴影和特效。命令不足 24 条、覆盖高度不足 64 行或深度数据可能跨带冲突时串行执行。图层切换和直接绘图前会先清空队列。
+  - **半透明特效叠层限制**（`EnableFxOverdrawDedup`）在并行绘制队列生效时，对同一帧内起点落在同一 4×4 像素区块、源图和调色表相同的半透明 RLE 特效，最多绘制 6 层。第 7 层起跳过绘制可能改变最终颜色。需要逐像素保留所有叠层时可设为 `false`。
+  - **激光与拖尾加速**（`EnableFastLasers`）在 `DrawRGBMultiplyingLine`（`0x4BDF00`）先清空待绘制队列，随后在已锁定的 16 位合成表面上免锁直写裁剪后的线段与高光溢出像素（同步加速所有 `IsLaser` 武器、Phobos `LaserTrail` 与电弧/辐射光束）。
+  - **雷达脏格去重**（`EnableFastRadar`）通过 512×512 的代次表以 O(1) 时间识别重复格子。雷达切换或列表缩短时重新标记已有格子，容量不足或坐标越界时交由原版处理。
+  - 以上四项默认开启，均受 `EnableMultithreadedRender` 控制。关闭 `EnableFastBlitters` 也会关闭并行绘制队列与半透明特效叠层限制。
   - **卷屏缓冲区清理**（`EnableFastBufferClear`）使用 SSE2 每次填充 8 个 16 位 Z 或 A 缓冲区元素。单次填充达到 65,536 个元素时可由渲染线程池并行处理。体素姿态缓存每次可跳过 16 个连续透明像素。
   - **脏矩形登记加速**（`EnableFastDirtyArea`）在 `Tactical::Register_Dirty_Area` 中先用包围盒排除不相交的区域，保留原版矩形合并与迷雾刷新规则。空间不足时由原版代码扩容。
   - **地面索敌**按阵营共享每帧的 32×32 空间位图与区域缓存（`EnableGroundFrameCache`）。警戒螺旋扫描（`EnableGroundSpiralFast`）先通过空间位图跳过无目标区域并按包围盒过滤，配合 4×4 区块共享的前四名候选目标缓存（`EnableGroundTileCache`）大幅降低索敌开销。

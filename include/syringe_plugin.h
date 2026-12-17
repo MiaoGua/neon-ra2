@@ -113,6 +113,13 @@ inline constexpr std::uint32_t detach_anim_hook = 0x725A2Eu;
 inline constexpr std::uint32_t zbuffer_set_hook = 0x7BCAF0u;
 inline constexpr std::uint32_t abuffer_set_hook = 0x410E70u;
 inline constexpr std::uint32_t register_dirty_area_hook = 0x6D2790u;
+inline constexpr std::uint32_t begin_object_pass_hook = 0x6D8DB0u;
+inline constexpr std::uint32_t flush_object_layer_hook = 0x6D9430u;
+inline constexpr std::uint32_t flush_object_post_hook = 0x6D95AFu;
+inline constexpr std::uint32_t auto_flush_fill_hook = 0x4BB620u;
+inline constexpr std::uint32_t auto_flush_line_hook = 0x4BA770u;
+inline constexpr std::uint32_t fast_rgb_line_hook = 0x4BDF00u;
+inline constexpr std::uint32_t radar_background_hook = 0x6551C0u;
 
 inline constexpr std::uint32_t retail_image_base = 0x00400000;
 inline constexpr std::uint32_t retail_min_image_size = 0x00793000;
@@ -191,6 +198,10 @@ struct PluginSettings {
     bool enable_fast_buffer_clear = true;
     bool enable_detach_object_fast = true;
     bool enable_fast_dirty_area = true;
+    bool enable_parallel_blit_queue = true;
+    bool enable_fast_lasers = true;
+    bool enable_fast_radar = true;
+    bool enable_fx_overdraw_dedup = true;
 
     bool EffectiveTargeting() const { return enable_combat && targeting; }
     bool EffectiveOwnerCheck() const { return EffectiveTargeting() && owner_check; }
@@ -219,6 +230,10 @@ struct PluginSettings {
     bool EffectiveFastBufferClear() const { return enable_render && enable_fast_buffer_clear; }
     bool EffectiveDetachObjectFast() const { return enable_combat && enable_detach_object_fast; }
     bool EffectiveFastDirtyArea() const { return enable_render && enable_fast_dirty_area; }
+    bool EffectiveParallelBlitQueue() const { return enable_render && fast_blitters && enable_parallel_blit_queue; }
+    bool EffectiveFastLasers() const { return enable_render && enable_fast_lasers; }
+    bool EffectiveFastRadar() const { return enable_render && enable_fast_radar; }
+    bool EffectiveFxOverdrawDedup() const { return enable_render && fast_blitters && enable_fx_overdraw_dedup; }
 };
 
 struct RetailPaths {
@@ -242,10 +257,14 @@ struct RetailPaths {
     bool fast_buffer_clear = false;
     bool detach_object_fast = false;
     bool fast_dirty_area = false;
+    bool parallel_blit_queue = false;
+    bool fast_lasers = false;
+    bool fast_radar = false;
+    bool fx_overdraw_dedup = false;
 
     bool AnyParallel() const {
         return whole_loop || sidebar || dsurface_blit || xsurface_blit || xsurface_fill
-            || layer_sort || parallel_sight || fast_buffer_clear || detach_object_fast;
+            || layer_sort || parallel_sight || fast_buffer_clear || detach_object_fast || parallel_blit_queue;
     }
 
     std::uint64_t Mask() const {
@@ -265,7 +284,9 @@ struct RetailPaths {
             | (std::uint64_t(ground_spiral_fast) << 26) | (std::uint64_t(ground_tile_cache) << 27)
             | (std::uint64_t(fast_blitters) << 28) | (std::uint64_t(detach_anim_fast) << 29)
             | (std::uint64_t(fast_buffer_clear) << 30) | (std::uint64_t(detach_object_fast) << 31)
-            | (std::uint64_t(fast_dirty_area) << 32);
+            | (std::uint64_t(fast_dirty_area) << 32) | (std::uint64_t(parallel_blit_queue) << 33)
+            | (std::uint64_t(fast_lasers) << 34) | (std::uint64_t(fast_radar) << 35)
+            | (std::uint64_t(fx_overdraw_dedup) << 36);
     }
 };
 
@@ -433,6 +454,15 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(abuffer_set_hook + 5, 0x410EC6u) == 0xBE5DBD08u;
     p.fast_dirty_area = s.EffectiveFastDirtyArea()
         && span(register_dirty_area_hook + 9, 0x6D2B42u) == 0xA5C9289Bu;
+    p.parallel_blit_queue = p.fast_blitters && s.EffectiveParallelBlitQueue()
+        && span(begin_object_pass_hook + 6, 0x6D9427u) == 0x49A28189u
+        && span(flush_object_layer_hook + 6, flush_object_post_hook) == 0x0444C8E2u
+        && span(flush_object_post_hook + 5, 0x6D97BBu) == 0x1DCF4FD0u
+        && span(auto_flush_fill_hook + 6, 0x4BB650u) == 0x64C027A4u
+        && span(auto_flush_line_hook + 7, 0x4BA7A0u) == 0x7BDB0FB8u;
+    p.fast_lasers = s.EffectiveFastLasers() && span(fast_rgb_line_hook + 7, 0x4BE9B7u) == 0x2D8AA7B7u;
+    p.fast_radar = s.EffectiveFastRadar() && span(radar_background_hook + 6, 0x65524Au) == 0xFE15D9F4u;
+    p.fx_overdraw_dedup = p.fast_blitters && s.EffectiveFxOverdrawDedup();
     return p;
 }
 
@@ -1756,6 +1786,714 @@ inline void FastRLEBlitTransLucentAlphaZRead16(std::uint16_t *dst, const unsigne
     using namespace blit_detail;
     Draw16<Encoding::RLE, Color::Alpha, Depth::Read, Pct>(
         dst, src, length, leadskip, xlat, mask, {z_min, {zb, z_end, z_size}, zs}, {{ab, a_end, a_size}, aLUT});
+}
+
+enum class BlitOp : std::uint8_t {
+    BitPlainXlat, BitTransXlat, BitTransDarken, BitTransXlatZRead, BitTransDarkenZRead,
+    BitTransXlatAlphaZRead, BitTransXlatAlphaZReadWrite, BitTransLucent75AlphaZRead,
+    BitTransLucent50AlphaZRead, BitTransLucent25AlphaZRead,
+    RleTransXlat, RleTransDarken, RleTransLucent75, RleTransLucent50, RleTransLucent25,
+    RleTransXlatZRead, RleTransDarkenZRead, RleTransLucent75ZRead, RleTransLucent50ZRead,
+    RleTransLucent25ZRead, RleTransXlatAlpha, RleTransLucent75Alpha, RleTransLucent50Alpha,
+    RleTransLucent25Alpha, RleTransXlatAlphaZRead, RleTransXlatAlphaZReadWrite,
+    RleTransLucent75AlphaZRead, RleTransLucent50AlphaZRead, RleTransLucent25AlphaZRead
+};
+
+struct BlitCmd {
+    BlitOp op{};
+    int y0 = 0, height = 0, width = 0, leadskip = 0;
+    unsigned char *dbuffer = nullptr;
+    int dstride = 0;
+    const unsigned char *sbuffer = nullptr;
+    std::size_t scratch_offset = 0;
+    int sstride = 0;
+    const std::uint16_t *xlat = nullptr, *aLUT = nullptr;
+    std::uint16_t mask = 0, tint = 0;
+    bool use_z = false, use_alpha = false, shaped = false, copied_bit = false;
+    std::uint16_t *zb = nullptr, *ab = nullptr;
+    std::uintptr_t z_end = 0, a_end = 0;
+    std::size_t z_size = 0, a_size = 0;
+    int z_pitch = 0, a_pitch = 0;
+    const signed char *zs = nullptr;
+    int z_shapew = 0;
+    int current_z = 0, z_frac = 0, z_den = 0, z_num = 0, z_inc = 0;
+};
+
+class ParallelBlitQueue {
+    static constexpr std::size_t ScratchLimit = 16u * 1024u * 1024u;
+    std::vector<BlitCmd> cmds_;
+    std::vector<unsigned char> scratch_;
+    unsigned char *base_ = nullptr;
+    int height_ = 0, stride_ = 0, min_y_ = 0, max_y_ = 0;
+    bool active_ = false;
+
+    void Clear() {
+        cmds_.clear();
+        scratch_.clear();
+        min_y_ = height_;
+        max_y_ = 0;
+    }
+
+    bool FitsRow(const BlitCmd &cmd) const {
+        int y0;
+        if (cmd.width <= 0 || !TargetContains(cmd.dbuffer, cmd.dstride, cmd.height, y0) || y0 != cmd.y0)
+            return false;
+        auto const x = reinterpret_cast<std::uintptr_t>(cmd.dbuffer)
+            - reinterpret_cast<std::uintptr_t>(base_) - std::size_t(y0) * stride_;
+        return std::size_t(cmd.width) <= (std::size_t(stride_) - x) / 2;
+    }
+
+    bool Push(const BlitCmd &cmd) {
+        try {
+            cmds_.push_back(cmd);
+        } catch (...) {
+            return false;
+        }
+        min_y_ = std::min(min_y_, cmd.y0);
+        max_y_ = std::max(max_y_, cmd.y0 + cmd.height);
+        return true;
+    }
+
+    // A writable Z ring must map distinct screen rows to disjoint depth samples.
+    bool IndependentDepthRows() const {
+        auto const writer = std::find_if(cmds_.begin(), cmds_.end(), [](const BlitCmd &c) {
+            return c.op == BlitOp::BitTransXlatAlphaZReadWrite || c.op == BlitOp::RleTransXlatAlphaZReadWrite;
+        });
+        if (writer == cmds_.end()) return true;
+        auto const size = writer->z_size;
+        if (writer->z_pitch <= 0 || size > writer->z_end
+            || std::uint64_t(max_y_ - min_y_) * writer->z_pitch * 2 > size) return false;
+        auto const start = writer->z_end - size;
+        auto const pitch = std::size_t(writer->z_pitch) * 2;
+        std::optional<std::size_t> origin;
+        for (auto const &c : cmds_) {
+            if (!c.use_z) continue;
+            if (c.z_end != writer->z_end || c.z_size != size || c.z_pitch != writer->z_pitch) return false;
+            auto const pos = reinterpret_cast<std::uintptr_t>(c.zb) - start;
+            auto const x = reinterpret_cast<std::uintptr_t>(c.dbuffer)
+                - reinterpret_cast<std::uintptr_t>(base_) - std::size_t(c.y0) * stride_;
+            if (pos >= size || x + std::size_t(c.width) * 2 > pitch) return false;
+            auto const offset = std::size_t(c.y0 - min_y_) * pitch + x;
+            auto const first = pos >= offset ? pos - offset : size - (offset - pos);
+            if (origin && *origin != first) return false;
+            origin = first;
+        }
+        return true;
+    }
+
+    static std::uint16_t *NextRow(std::uint16_t *ptr, int pitch, std::uintptr_t end, std::size_t size) {
+        auto const next = reinterpret_cast<std::uintptr_t>(ptr) + std::size_t(pitch) * sizeof(*ptr);
+        return WrapBuf16(reinterpret_cast<std::uint16_t *>(next), end, size);
+    }
+
+    static void Advance(BlitCmd &c) {
+        c.dbuffer += c.dstride;
+        if (c.op >= BlitOp::RleTransXlat) {
+            std::uint16_t bytes;
+            std::memcpy(&bytes, c.sbuffer, sizeof(bytes));
+            c.sbuffer += bytes;
+        } else {
+            c.sbuffer += c.sstride;
+        }
+        if (c.use_z) {
+            c.zb = NextRow(c.zb, c.z_pitch, c.z_end, c.z_size);
+            if (c.shaped) {
+                c.zs += c.z_shapew;
+            } else {
+                c.z_frac += c.z_den;
+                if (c.z_frac >= c.z_num) {
+                    c.current_z += c.z_inc;
+                    c.z_frac -= c.z_num;
+                }
+            }
+        }
+        if (c.use_alpha) c.ab = NextRow(c.ab, c.a_pitch, c.a_end, c.a_size);
+    }
+
+public:
+    void BeginPass(unsigned char *base, int height, int stride) {
+        base_ = base;
+        height_ = height;
+        stride_ = stride;
+        active_ = base && height > 0 && stride > 0
+            && std::uint64_t(height) * stride <= UINTPTR_MAX - reinterpret_cast<std::uintptr_t>(base);
+        Clear();
+    }
+
+    void EndPass() { active_ = false; }
+    bool Active() const { return active_; }
+    bool HasPending() const { return !cmds_.empty(); }
+    unsigned char *Base() const { return base_; }
+
+    bool TargetContains(const unsigned char *dbuffer, int dstride, int height, int &out_y0) const {
+        if (!active_ || dstride != stride_ || dstride <= 0 || height <= 0 || height > height_) return false;
+        auto const dst = reinterpret_cast<std::uintptr_t>(dbuffer);
+        auto const base = reinterpret_cast<std::uintptr_t>(base_);
+        if (dst < base) return false;
+        auto const diff = dst - base;
+        auto const y0 = diff / std::size_t(dstride);
+        if (y0 > std::size_t(height_ - height) || diff % dstride >= std::size_t(dstride)) return false;
+        out_y0 = static_cast<int>(y0);
+        return true;
+    }
+
+    bool EnqueueBit(BlitCmd cmd, const unsigned char *src, int src_stride) {
+        if (!src || cmd.op >= BlitOp::RleTransXlat || !FitsRow(cmd)) return false;
+        auto const width = std::size_t(cmd.width);
+        auto const offset = scratch_.size();
+        if (std::size_t(cmd.height) > (ScratchLimit - offset) / width) return false;
+        try {
+            scratch_.resize(offset + width * cmd.height);
+        } catch (...) {
+            return false;
+        }
+        auto *out = scratch_.data() + offset;
+        if (src_stride == cmd.width) {
+            std::memcpy(out, src, width * cmd.height);
+        } else {
+            for (int y = 0; y < cmd.height; ++y) {
+                std::memcpy(out + y * width, src, width);
+                if (y + 1 < cmd.height) src += src_stride;
+            }
+        }
+        cmd.copied_bit = true;
+        cmd.sbuffer = nullptr;
+        cmd.scratch_offset = offset;
+        cmd.sstride = cmd.width;
+        if (Push(cmd)) return true;
+        scratch_.resize(offset);
+        return false;
+    }
+
+    bool EnqueueRle(BlitCmd cmd) {
+        if (!cmd.sbuffer || cmd.op < BlitOp::RleTransXlat || !FitsRow(cmd)) return false;
+        cmd.copied_bit = false;
+        return Push(cmd);
+    }
+
+    void ExecuteCmdRange(const BlitCmd &cmd, int ry0, int ry1) const {
+        if (ry0 < 0 || ry0 >= ry1 || ry1 > cmd.height) return;
+        BlitCmd c = cmd;
+        if (c.copied_bit) c.sbuffer = scratch_.data() + c.scratch_offset;
+        for (int y = 0; y < ry0; ++y) Advance(c);
+        int const n = c.width, skip = c.leadskip;
+        auto const *xlat = c.xlat;
+        auto rows = [&](auto draw) {
+            int const header = c.op >= BlitOp::RleTransXlat ? 2 : 0;
+            for (int y = ry0;;) {
+                draw(reinterpret_cast<std::uint16_t *>(c.dbuffer), c.sbuffer + header);
+                if (++y == ry1) break;
+                Advance(c);
+            }
+        };
+        auto bit_lucent = [&]<int Pct>() {
+            rows([&](auto *d, auto *s) {
+                FastBlitTransLucentAlphaZRead16<Pct>(d, s, n, c.current_z, c.zb, c.ab, c.z_end, c.z_size,
+                                                     c.a_end, c.a_size, xlat, c.aLUT, c.mask);
+            });
+        };
+        auto rle_lucent = [&]<int Pct, bool Z, bool Alpha>() {
+            rows([&](auto *d, auto *s) {
+                if constexpr (Z && Alpha) {
+                    FastRLEBlitTransLucentAlphaZRead16<Pct>(d, s, n, skip, c.current_z, c.zb, c.ab,
+                        c.z_end, c.z_size, c.a_end, c.a_size, c.zs, xlat, c.aLUT, c.mask);
+                } else if constexpr (Z) {
+                    FastRLEBlitTransLucentZRead16<Pct>(d, s, n, skip, c.current_z, c.zb, c.z_end,
+                                                       c.z_size, c.zs, xlat, c.mask);
+                } else if constexpr (Alpha) {
+                    FastRLEBlitTransLucentAlpha16<Pct>(d, s, n, skip, c.ab, c.a_end, c.a_size, xlat, c.aLUT, c.mask);
+                } else {
+                    FastRLEBlitTransLucent16<Pct>(d, s, n, skip, xlat, c.mask);
+                }
+            });
+        };
+        switch (c.op) {
+        case BlitOp::BitPlainXlat:
+            return rows([&](auto *d, auto *s) { FastBlitPlainXlat16(d, s, n, xlat); });
+        case BlitOp::BitTransXlat:
+            return rows([&](auto *d, auto *s) { FastBlitTransXlat16(d, s, n, xlat); });
+        case BlitOp::BitTransDarken:
+            return rows([&](auto *d, auto *s) { FastBlitTransDarken16(d, s, n, c.mask); });
+        case BlitOp::BitTransXlatZRead:
+            return rows([&](auto *d, auto *s) {
+                FastBlitTransXlatZRead16(d, s, n, c.current_z, c.zb, c.z_end, c.z_size, xlat);
+            });
+        case BlitOp::BitTransDarkenZRead:
+            return rows([&](auto *d, auto *s) {
+                FastBlitTransDarkenZRead16(d, s, n, c.current_z, c.zb, c.z_end, c.z_size, c.mask);
+            });
+        case BlitOp::BitTransXlatAlphaZRead:
+            return rows([&](auto *d, auto *s) {
+                FastBlitTransXlatAlphaZRead16(d, s, n, c.current_z, c.zb, c.ab, c.z_end, c.z_size,
+                                              c.a_end, c.a_size, xlat, c.aLUT, c.tint);
+            });
+        case BlitOp::BitTransXlatAlphaZReadWrite:
+            return rows([&](auto *d, auto *s) {
+                FastBlitTransXlatAlphaZReadWrite16(d, s, n, c.current_z, c.zb, c.ab, c.z_end, c.z_size,
+                                                   c.a_end, c.a_size, xlat, c.aLUT);
+            });
+        case BlitOp::BitTransLucent75AlphaZRead: return bit_lucent.operator()<75>();
+        case BlitOp::BitTransLucent50AlphaZRead: return bit_lucent.operator()<50>();
+        case BlitOp::BitTransLucent25AlphaZRead: return bit_lucent.operator()<25>();
+        case BlitOp::RleTransXlat:
+            return rows([&](auto *d, auto *s) { FastRLEBlitTransXlat16(d, s, n, skip, xlat); });
+        case BlitOp::RleTransDarken:
+            return rows([&](auto *d, auto *s) { FastRLEBlitTransDarken16(d, s, n, skip, c.mask); });
+        case BlitOp::RleTransLucent75: return rle_lucent.operator()<75, false, false>();
+        case BlitOp::RleTransLucent50: return rle_lucent.operator()<50, false, false>();
+        case BlitOp::RleTransLucent25: return rle_lucent.operator()<25, false, false>();
+        case BlitOp::RleTransXlatZRead:
+            return rows([&](auto *d, auto *s) {
+                FastRLEBlitTransXlatZRead16(d, s, n, skip, c.current_z, c.zb, c.z_end, c.z_size, c.zs, xlat);
+            });
+        case BlitOp::RleTransDarkenZRead:
+            return rows([&](auto *d, auto *s) {
+                FastRLEBlitTransDarkenZRead16(d, s, n, skip, c.current_z, c.zb, c.z_end, c.z_size, c.zs, c.mask);
+            });
+        case BlitOp::RleTransLucent75ZRead: return rle_lucent.operator()<75, true, false>();
+        case BlitOp::RleTransLucent50ZRead: return rle_lucent.operator()<50, true, false>();
+        case BlitOp::RleTransLucent25ZRead: return rle_lucent.operator()<25, true, false>();
+        case BlitOp::RleTransXlatAlpha:
+            return rows([&](auto *d, auto *s) {
+                FastRLEBlitTransXlatAlpha16(d, s, n, skip, c.ab, c.a_end, c.a_size, xlat, c.aLUT);
+            });
+        case BlitOp::RleTransLucent75Alpha: return rle_lucent.operator()<75, false, true>();
+        case BlitOp::RleTransLucent50Alpha: return rle_lucent.operator()<50, false, true>();
+        case BlitOp::RleTransLucent25Alpha: return rle_lucent.operator()<25, false, true>();
+        case BlitOp::RleTransXlatAlphaZRead:
+            return rows([&](auto *d, auto *s) {
+                FastRLEBlitTransXlatAlphaZRead16(d, s, n, skip, c.current_z, c.zb, c.ab, c.z_end, c.z_size,
+                                                 c.a_end, c.a_size, c.zs, xlat, c.aLUT, c.tint);
+            });
+        case BlitOp::RleTransXlatAlphaZReadWrite:
+            return rows([&](auto *d, auto *s) {
+                FastRLEBlitTransXlatAlphaZReadWrite16(d, s, n, skip, c.current_z, c.zb, c.ab, c.z_end, c.z_size,
+                                                      c.a_end, c.a_size, c.zs, xlat, c.aLUT, c.tint);
+            });
+        case BlitOp::RleTransLucent75AlphaZRead: return rle_lucent.operator()<75, true, true>();
+        case BlitOp::RleTransLucent50AlphaZRead: return rle_lucent.operator()<50, true, true>();
+        case BlitOp::RleTransLucent25AlphaZRead: return rle_lucent.operator()<25, true, true>();
+        }
+    }
+
+    template<class Parallel>
+    void Flush(int workers, Parallel parallel) {
+        if (cmds_.empty()) return;
+        struct Reset {
+            ParallelBlitQueue &queue;
+            ~Reset() { queue.Clear(); }
+        } reset{*this};
+        int const span = max_y_ - min_y_;
+        if (cmds_.size() < 24 || workers <= 1 || span < 64 || !IndependentDepthRows()) {
+            for (auto const &cmd : cmds_) ExecuteCmdRange(cmd, 0, cmd.height);
+            return;
+        }
+        int const bands = std::min({workers * 2, 16, std::max(1, span / 32)});
+        auto boundary = [&](int b) { return min_y_ + static_cast<int>(std::int64_t(span) * b / bands); };
+        parallel(bands, [&](int b0, int b1) {
+            for (int b = b0; b < b1; ++b) {
+                int const by0 = boundary(b), by1 = boundary(b + 1);
+                for (auto const &cmd : cmds_) {
+                    int const first = std::max(0, by0 - cmd.y0);
+                    int const last = std::min(cmd.height, by1 - cmd.y0);
+                    if (first < last) ExecuteCmdRange(cmd, first, last);
+                }
+            }
+        });
+    }
+};
+
+class FxOverdrawLimiter {
+    struct Slot {
+        std::uint32_t stamp;
+        std::uintptr_t src, xlat;
+        std::int16_t bx, by;
+        std::uint16_t count;
+    };
+    std::array<Slot, 4096> slots_{};
+    std::uint32_t stamp_ = 1;
+
+public:
+    void BeginFrame() {
+        if (++stamp_ == 0) {
+            slots_.fill({});
+            stamp_ = 1;
+        }
+    }
+
+    bool ShouldSkip(std::uintptr_t src, std::uintptr_t xlat, int px, int py, std::uint16_t max_layers = 6) {
+        int const bx = px >> 2, by = py >> 2;
+        if (bx < INT16_MIN || bx > INT16_MAX || by < INT16_MIN || by > INT16_MAX) return false;
+        auto hash = static_cast<unsigned>(src) ^ std::rotl(static_cast<unsigned>(xlat), 13);
+        hash = (hash ^ static_cast<unsigned>(bx)) * 16777619u;
+        hash = (hash ^ static_cast<unsigned>(by)) * 16777619u;
+        hash ^= hash >> 16;
+        for (unsigned probe = 0; probe < 4; ++probe) {
+            auto &slot = slots_[(hash + probe) & 4095u];
+            if (slot.stamp != stamp_) {
+                slot = {stamp_, src, xlat, static_cast<std::int16_t>(bx), static_cast<std::int16_t>(by), 0};
+            } else if (slot.src != src || slot.xlat != xlat || slot.bx != bx || slot.by != by) {
+                continue;
+            }
+            if (slot.count >= max_layers) return true;
+            ++slot.count;
+            return false;
+        }
+        return false;
+    }
+};
+
+class RadarDirtyDeduper {
+    std::vector<std::uint16_t> stamps_;
+    std::uint16_t gen_ = 1;
+    int last_count_ = 0;
+    std::uintptr_t last_radar_ = 0;
+
+    static int Index(std::uint32_t cell) {
+        auto const cx = static_cast<std::int16_t>(cell & 0xFFFFu);
+        auto const cy = static_cast<std::int16_t>(cell >> 16);
+        if (static_cast<unsigned>(cx) >= 512u || static_cast<unsigned>(cy) >= 512u) return -1;
+        return (int(cy) << 9) | int(cx);
+    }
+
+public:
+    int TryAdd(std::uintptr_t radar, std::uint32_t *vec, int &count, int cap, std::uint32_t packed_cell) {
+        int const idx = Index(packed_cell);
+        if (idx < 0) return -1;
+        if (!vec || count < 0 || count > cap) {
+            last_count_ = INT32_MAX;
+            return -1;
+        }
+        if (stamps_.empty()) {
+            try {
+                stamps_.resize(512u * 512u);
+            } catch (...) {
+                return -1;
+            }
+        }
+        if (radar != last_radar_ || count == 0 || count < last_count_) {
+            if (++gen_ == 0) {
+                std::fill(stamps_.begin(), stamps_.end(), std::uint16_t(0));
+                gen_ = 1;
+            }
+            last_radar_ = radar;
+            last_count_ = 0;
+        }
+        for (; last_count_ < count; ++last_count_) {
+            int const prior = Index(vec[last_count_]);
+            if (prior >= 0) stamps_[prior] = gen_;
+        }
+        if (stamps_[idx] == gen_) return 1;
+        if (count == cap) {
+            last_count_ = INT32_MAX;
+            return -1;
+        }
+        vec[count++] = packed_cell;
+        stamps_[idx] = gen_;
+        last_count_ = count;
+        return 2;
+    }
+};
+
+struct ChannelShifts {
+    int r_right, r_left, g_right, g_left, b_right, b_left;
+};
+
+struct RingBuf16 {
+    std::uintptr_t start, end;
+    std::size_t size;
+    int width, offset, bounds_y, scroll;
+
+    bool Valid() const {
+        return start && start < end && end - start == size && width > 0
+            && size >= static_cast<std::size_t>(width) * 2u;
+    }
+
+    std::uintptr_t WrapOverflow(std::uintptr_t p) const {
+        if (p >= end) p -= size;
+        return p;
+    }
+
+    std::uintptr_t WrapUnderflow(std::uintptr_t p) const {
+        if (p < start) p += size;
+        return p;
+    }
+
+    std::uint16_t *OffsetAt(int x, int y) const {
+        auto const py = static_cast<std::int64_t>(y) - bounds_y;
+        if (!Valid() || py < 0 || x < 0 || x >= width) return nullptr;
+        auto const bytes = (static_cast<std::uint64_t>(py) * width + x) * 2u;
+        if (bytes >= size) return nullptr;
+        auto const addr = WrapOverflow(start + static_cast<std::uintptr_t>(bytes) + offset);
+        if (addr < start || addr >= end) return nullptr;
+        return reinterpret_cast<std::uint16_t *>(addr);
+    }
+};
+
+inline int ComputeCode(double x, double y, const BoxRect &r) {
+    int code = 0;
+    if (x < r.x) code |= 1;
+    if (x >= double(r.x) + r.width) code |= 2;
+    if (y < r.y) code |= 4;
+    if (y >= double(r.y) + r.height) code |= 8;
+    return code;
+}
+
+inline bool ClipLineToRect(int &x0_out, int &y0_out, int &x1_out, int &y1_out, const BoxRect &rect) {
+    if (!rect.Valid()) return false;
+    double x0 = x0_out, y0 = y0_out, x1 = x1_out, y1 = y1_out;
+    int code0 = ComputeCode(x0, y0, rect), code1 = ComputeCode(x1, y1, rect);
+    if ((code0 | code1) == 0) return true;
+    if ((code0 & code1) != 0) return false;
+
+    double const slope_y = y1 != y0 ? (x1 - x0) / (y1 - y0) : 0.0;
+    double const slope_x = x1 != x0 ? (y1 - y0) / (x1 - x0) : 0.0;
+    for (int i = 0; i < 16; ++i) {
+        int const code = code0 ? code0 : code1;
+        double x, y;
+        if (code & 4) {
+            y = rect.y;
+            x = x0 + (y - y0) * slope_y;
+        } else if (code & 8) {
+            y = double(rect.y) + rect.height - 1;
+            x = x0 + (y - y0) * slope_y;
+        } else if (code & 2) {
+            x = double(rect.x) + rect.width - 1;
+            y = y0 + (x - x0) * slope_x;
+        } else {
+            x = rect.x;
+            y = y0 + (x - x0) * slope_x;
+        }
+        if (code0) {
+            x0 = x;
+            y0 = y;
+            code0 = ComputeCode(x, y, rect);
+        } else {
+            x1 = x;
+            y1 = y;
+            code1 = ComputeCode(x, y, rect);
+        }
+        if ((code0 | code1) == 0) {
+            x0_out = static_cast<int>(x0);
+            y0_out = static_cast<int>(y0);
+            x1_out = static_cast<int>(x1);
+            y1_out = static_cast<int>(y1);
+            return true;
+        }
+        if ((code0 & code1) != 0) return false;
+    }
+    return false;
+}
+
+inline bool ClipRGBLineWithDepth(int &sx, int &sy, int &ex, int &ey, int &start_depth, int &end_depth,
+                                 const BoxRect &clipped) {
+    sx += clipped.x;
+    sy += clipped.y;
+    ex += clipped.x;
+    ey += clipped.y;
+    if (sx > ex) {
+        std::swap(sx, ex);
+        std::swap(sy, ey);
+        std::swap(start_depth, end_depth);
+    }
+    int const px = sx, py = sy, ux = ex, uy = ey, z1 = start_depth, z2 = end_depth;
+    if (!ClipLineToRect(sx, sy, ex, ey, clipped)) return false;
+    if (sx == px && sy == py && ex == ux && ey == uy) return true;
+
+    // Both depths use truncated distances measured from the opposite original endpoint.
+    auto distance = [](int x0, int y0, int x1, int y1) {
+        double const dx = double(x0) - x1, dy = double(y0) - y1;
+        return static_cast<int>(std::sqrt(dy * dy + dx * dx));
+    };
+    int const full = distance(px, py, ux, uy);
+    if (full > 0) {
+        auto amount = [&](int length) {
+            return std::abs(static_cast<int>(double(length) / double(full) * double(z1 - z2)));
+        };
+        if (ex != ux || ey != uy) {
+            int const amt = amount(distance(px, py, ex, ey));
+            end_depth = z1 < z2 ? z1 + amt : z1 - amt;
+        }
+        if (sx != px || sy != py) {
+            int const amt = amount(distance(sx, sy, ux, uy));
+            start_depth = z2 > z1 ? z2 - amt : z2 + amt;
+        }
+    }
+    return true;
+}
+
+inline std::uint16_t BrightenPixel16(std::uint16_t pixel, int red_add, int green_add, int blue_add,
+                                     const ChannelShifts &sh) {
+    int red = ((pixel >> sh.r_right) << sh.r_left) & 0xFF;
+    int green = ((pixel >> sh.g_right) << sh.g_left) & 0xFF;
+    int blue = ((pixel >> sh.b_right) << sh.b_left) & 0xFF;
+    red += red_add;
+    green += green_add;
+    blue += blue_add;
+
+    int excess = 0, full = 0;
+    if (red >= 255) {
+        full = 1;
+        excess = red - 255;
+    }
+    if (green >= 255) {
+        ++full;
+        excess += green - 255;
+    }
+    if (blue >= 255) {
+        ++full;
+        excess += blue - 255;
+    }
+    if (full != 0 && full < 3) {
+        if (full == 1) excess >>= 1;
+        if (red < 255) red += excess;
+        if (green < 255) green += excess;
+        if (blue < 255) blue += excess;
+    }
+    if (blue > 255) blue = 255;
+    if (green > 255) green = 255;
+    if (red > 255) red = 255;
+    return static_cast<std::uint16_t>(((red >> sh.r_left) << sh.r_right)
+        | ((green >> sh.g_left) << sh.g_right) | ((blue >> sh.b_left) << sh.b_right));
+}
+
+inline bool FastDrawRGBMultiplyingLine16(unsigned char *base, int width, int height, int pitch,
+                                         const BoxRect &cliprect, int sx, int sy, int ex, int ey,
+                                         const unsigned char *color, float intensity, int zstart, int zend,
+                                         const RingBuf16 &zring, const RingBuf16 &aring,
+                                         const ChannelShifts &sh, bool &drew) {
+    drew = false;
+    if (!base || !color || width <= 0 || height <= 0 || pitch / 2 < width
+        || (reinterpret_cast<std::uintptr_t>(base) & 1u) || (pitch & 1)
+        || std::uint64_t(pitch) * height > UINTPTR_MAX - reinterpret_cast<std::uintptr_t>(base)
+        || !std::isfinite(intensity) || intensity < 0.0f || intensity > (INT32_MAX / UINT16_MAX) / 255.0f)
+        return false;
+    auto valid_shifts = [](int right, int left) {
+        return right >= 0 && right <= 15 && left >= 0 && left <= 8;
+    };
+    if (!valid_shifts(sh.r_right, sh.r_left) || !valid_shifts(sh.g_right, sh.g_left)
+        || !valid_shifts(sh.b_right, sh.b_left)) return false;
+    auto valid_ring = [](const RingBuf16 &ring) {
+        auto const row_bytes = std::size_t(ring.width) * 2u;
+        return ring.Valid() && !(ring.start & 1u) && !(ring.end & 1u) && !(ring.offset & 1)
+            && ring.start >= row_bytes && UINTPTR_MAX - ring.end >= row_bytes;
+    };
+    if (!valid_ring(zring) || !valid_ring(aring) || aring.width != zring.width) return false;
+
+    int const r = static_cast<int>(color[0] * intensity);
+    int const g = static_cast<int>(color[1] * intensity);
+    int const b = static_cast<int>(color[2] * intensity);
+    if (r < 8 && g < 8 && b < 8) return true;
+
+    if (!cliprect.Valid()) return true;
+    if (cliprect.x == INT32_MIN || cliprect.y == INT32_MIN
+        || std::int64_t(cliprect.x) + cliprect.width > INT32_MAX
+        || std::int64_t(cliprect.y) + cliprect.height > INT32_MAX) return false;
+    BoxRect const clipped = IntersectRect({0, 0, width, height}, cliprect);
+    if (!clipped.Valid()) return true;
+    auto safe_coord = [](int v) { return v >= -INT32_MAX / 4 && v <= INT32_MAX / 4; };
+    if (!safe_coord(sx) || !safe_coord(sy) || !safe_coord(ex) || !safe_coord(ey)
+        || clipped.x > INT32_MAX / 2 || clipped.y > INT32_MAX / 2
+        || std::abs(std::int64_t(zend) - zstart) > INT32_MAX / 2) return false;
+    if (!ClipRGBLineWithDepth(sx, sy, ex, ey, zstart, zend, clipped)) return true;
+
+    auto *zb = zring.OffsetAt(sx, sy);
+    auto *ab = aring.OffsetAt(sx, sy);
+    if (!zb || !ab) return false;
+    auto *buffer = base + std::size_t(sy) * pitch + std::size_t(sx) * 2u;
+    int const dx = ex - sx, dy = ey - sy, dz = zend - zstart;
+    int row_pitch = pitch, zwidth = zring.width, zwrap = -1;
+    if (dy < 0) {
+        row_pitch = -row_pitch;
+        zwidth = -zwidth;
+        zwrap = 1;
+    }
+    int const zstep = dz < 0 ? -1 : 1, abs_dy = std::abs(dy), abs_dz = std::abs(dz);
+    int const dx2 = 2 * dx, dy2 = 2 * abs_dy, dz2 = 2 * abs_dz;
+    auto z = static_cast<std::uint16_t>(std::int64_t(zstart)
+        + static_cast<short>(std::int64_t(zring.bounds_y) + zring.scroll) - sy - clipped.y);
+
+    auto wrap_y = [zwidth](std::uint16_t *&p, const RingBuf16 &ring) {
+        auto const next = reinterpret_cast<std::uintptr_t>(p) + static_cast<std::uintptr_t>(zwidth) * 2u;
+        p = reinterpret_cast<std::uint16_t *>(zwidth > 0 ? ring.WrapOverflow(next) : ring.WrapUnderflow(next));
+    };
+    // Alpha stays in the starting column as depth advances horizontally.
+    auto step_x = [&] {
+        zb = reinterpret_cast<std::uint16_t *>(zring.WrapOverflow(reinterpret_cast<std::uintptr_t>(zb) + 2u));
+    };
+    auto plot = [&](std::uint16_t *dst) {
+        int const alpha = *ab;
+        if (z < *zb && alpha != 0)
+            *dst = BrightenPixel16(*dst, (alpha * r) >> 7, (alpha * g) >> 7, (alpha * b) >> 7, sh);
+    };
+
+    if (abs_dz > dx && abs_dz > abs_dy) {
+        int xdelta = dy2 - abs_dz;
+        int ydelta = dx2 - abs_dz;
+        int offset = 0;
+        for (int i = abs_dz; i != 0; --i) {
+            plot(reinterpret_cast<std::uint16_t *>(buffer + offset));
+            if (xdelta > 0) {
+                buffer += row_pitch;
+                xdelta -= dz2;
+                wrap_y(zb, zring);
+                wrap_y(ab, aring);
+                z += zwrap;
+            }
+            if (ydelta > 0) {
+                step_x();
+                offset += 2;
+                ydelta -= dz2;
+            }
+            z += zstep;
+            ydelta += dx2;
+            xdelta += dy2;
+        }
+    } else if (dx > abs_dy) {
+        int ydelta = dy2 - dx;
+        int zdelta = dz2 - dx;
+        for (int i = 0; i < dx; ++i) {
+            plot(reinterpret_cast<std::uint16_t *>(buffer) + i);
+            if (ydelta > 0) {
+                buffer += row_pitch;
+                ydelta -= dx2;
+                wrap_y(zb, zring);
+                wrap_y(ab, aring);
+                z += zwrap;
+            }
+            if (zdelta > 0) {
+                z += zstep;
+                zdelta -= dx2;
+            }
+            step_x();
+            ydelta += dy2;
+            zdelta += dz2;
+        }
+    } else {
+        int xdelta = dx2 - abs_dy;
+        int zdelta = dz2 - abs_dy;
+        int offset = 0;
+        for (int i = abs_dy; i != 0; --i) {
+            plot(reinterpret_cast<std::uint16_t *>(buffer + offset));
+            if (xdelta > 0) {
+                step_x();
+                offset += 2;
+                xdelta -= dy2;
+            }
+            if (zdelta > 0) {
+                z += zstep;
+                zdelta -= dy2;
+            }
+            xdelta += dx2;
+            zdelta += dz2;
+            buffer += row_pitch;
+            wrap_y(zb, zring);
+            wrap_y(ab, aring);
+            z += zwrap;
+        }
+    }
+    drew = true;
+    return true;
 }
 
 class BulletVoxelCache {
