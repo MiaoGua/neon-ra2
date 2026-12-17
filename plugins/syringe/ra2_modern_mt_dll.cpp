@@ -98,9 +98,15 @@ extern "C" {
         {fast_rgb_line_hook, 7, "MTFastRGBLine"},
         {radar_background_hook, 6, "MTRadarBackground"},
         {alpha_shape_draw_hook, 5, "MTAlphaShapeDraw"},
-        {vector_find_ptr_hook, 6, "MTVectorFindPtr"}
+        {vector_find_ptr_hook, 6, "MTVectorFindPtr"},
+        {astar_reset_hook, 8, "MTAStarReset"},
+        {unreg_subzone_hook, 7, "MTUnregSubzone"},
+        {reg_subzone_hook, 7, "MTRegSubzone"},
+        {find_path_hier_hook, 6, "MTFastHierPath"},
+        {basic_path_reuse_hook, 7, "MTBasicPathReuse"},
+        {basic_path_store_hook, 9, "MTBasicPathStore"}
     };
-    static_assert(std::size(MTSyringeHooks) == 60);
+    static_assert(std::size(MTSyringeHooks) == 66);
     extern __declspec(allocate(".syexe00")) const SyringeHost MTRetailHost = {0x098465B3, "gamemd"};
 }
 #pragma comment(linker, "/include:_MTSyringeHooks")
@@ -177,6 +183,8 @@ PluginSettings ReadSettings() {
     s.enable_fx_overdraw_dedup = flag(L"EnableFxOverdrawDedup", true);
     s.enable_fast_alpha_shapes = flag(L"EnableFastAlphaShapes", true);
     s.enable_fast_vector_find = flag(L"EnableFastVectorFind", true);
+    s.enable_fast_hier_path = flag(L"EnableFastHierPath", true);
+    s.enable_long_route_cache = flag(L"EnableLongRouteCache", true);
     for (auto file : {mo, md, mt}) {
         s.workers = static_cast<int>(GetPrivateProfileIntW(section, L"WorkerThreads", s.workers, file));
         s.path_budget_us = static_cast<int>(GetPrivateProfileIntW(section, L"SmoothPathBudgetUs", s.path_budget_us, file));
@@ -236,6 +244,10 @@ RetailPaths InspectMappedModule(Address mapped_base, std::uint64_t disk_size, co
 
 static std::atomic<bool> g_AutoMultiCore{true};
 static PathBudgetTracker g_PathBudget;
+static std::atomic<std::uint64_t> g_MapTopologyEpoch{1};
+static thread_local HierPathCache g_HierCache;
+static thread_local HierMinHeap g_HierHeap;
+static thread_local LongRouteCache g_RouteCache;
 static thread_local GroundFrameCache g_GroundCache;
 static thread_local GroundTileCache g_TileCache;
 static thread_local int g_TileCacheLastFrame = -1;
@@ -301,7 +313,7 @@ const RetailPaths &Features() {
             || paths.smooth_path_budget || paths.fast_blitters || paths.detach_anim_fast || paths.fast_buffer_clear
             || paths.detach_object_fast || paths.fast_dirty_area || paths.parallel_blit_queue
             || paths.fast_lasers || paths.fast_radar || paths.fx_overdraw_dedup || paths.fast_alpha_shapes
-            || paths.fast_vector_find) {
+            || paths.fast_vector_find || paths.fast_hier_path || paths.long_route_cache) {
             HMODULE pinned{};
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                     reinterpret_cast<LPCWSTR>(&MTSyringeHooks), &pinned)) {
@@ -839,6 +851,29 @@ struct CellWord {
     short x, y;
 };
 
+Address LongRouteCell(short x, short y) {
+    using LookupCell = Address (__thiscall *)(Address, const CellWord *);
+    CellWord const cell{x, y};
+    Address const cptr = reinterpret_cast<LookupCell>(0x005657A0)(0x0087F7E8, &cell);
+    if (!cptr || (Read<std::uint32_t>(cptr, 0x140) & 0x100u) != 0) return 0;
+    return cptr;
+}
+
+bool EligibleLongRoute(Address foot, int path_offset, int avoidance, short dest_x, short dest_y,
+                       int &out_mzone, int &out_speed) {
+    int const session = Read<int>(0x00A8B238);
+    if ((session != 0 && session != 5) || !foot || path_offset != 0 || avoidance != 0) return false;
+    Address const vt = Read<Address>(foot);
+    if (vt != 0x7F5C70 && vt != 0x7EB058) return false;
+    if (vt == 0x7F5C70 && Read<Address>(foot, 0x6C8) != 0) return false;
+    if (Read<unsigned char>(foot, 0x8C) != 0) return false;
+    Address const tclass = Method<QueryType>(foot, 0x84)(foot);
+    if (!tclass || Read<unsigned char>(tclass, 0xC94) != 0 || !LongRouteCell(dest_x, dest_y)) return false;
+    out_mzone = Read<int>(tclass, 0x5B4);
+    out_speed = Read<int>(tclass, 0x67C);
+    return true;
+}
+
 struct SightRingEntry {
     short dx, dy, occ_x, occ_y;
     std::uint8_t req_sight;
@@ -1253,6 +1288,269 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTMechStepClamp(SyringeRegiste
     int const dy = Read<int>(r->EBX, 0x28) - Read<int>(linked, 0xA0);
     int const dist = static_cast<int>(std::hypot(double(dx), double(dy)));
     r->EAX = static_cast<unsigned>(ClampWalkStep(speed, dist));
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTAStarReset(SyringeRegisters *) {
+    g_MapTopologyEpoch.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTUnregSubzone(SyringeRegisters *) {
+    g_MapTopologyEpoch.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTRegSubzone(SyringeRegisters *) {
+    g_MapTopologyEpoch.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
+
+namespace {
+
+struct HierLevel {
+    int start, end, entry_count, bound;
+    int *final_ids, *working_ids;
+    float *costs;
+    Address track_vec;
+};
+
+struct HierNode {
+    int parent, subzone;
+    float score;
+    int depth;
+};
+static_assert(sizeof(HierNode) == 16);
+
+int SearchHierLevel(const HierLevel &level, const HierLevel *coarser, int lvl, Address node_pool,
+                    int unique_id, const int *pass_table, Address house, double threat_avoidance) {
+    static constexpr float kPassScore[8] = {1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f};
+    using QueryThreat = int (__thiscall *)(Address, Address, int, int, int);
+    auto &heap = g_HierHeap;
+    heap.Clear();
+    Write(node_pool, HierNode{-1, level.start, 0.0f, 0});
+    int node_count = 1;
+    level.working_ids[level.start] = unique_id;
+    level.costs[level.start] = 0.0f;
+    heap.Push(0.0f, 0u);
+
+    while (!heap.Empty()) {
+        auto const top = heap.Pop();
+        Address const best_node = node_pool + top.node_idx * sizeof(HierNode);
+        int const from_sub = Read<int>(best_node, 4);
+        if (from_sub == level.end) return static_cast<int>(top.node_idx);
+        if (top.score > level.costs[from_sub]) continue;
+        int const next_depth = Read<int>(best_node, 12) + 1;
+        Address const from_tr = level.track_vec + static_cast<unsigned>(from_sub) * 36u;
+        int const conn_count = Read<int>(from_tr, 0x10);
+        Address const conn_vec = Read<Address>(from_tr, 0x04);
+        if (!conn_vec) continue;
+        for (int c = 0; c < conn_count; ++c) {
+            Address const connection = conn_vec + c * 8u;
+            int const to_sub = Read<int>(connection);
+            if (static_cast<unsigned>(to_sub) >= static_cast<unsigned>(level.bound)) continue;
+            Address const to_tr = level.track_vec + static_cast<unsigned>(to_sub) * 36u;
+            int const pass = Read<int>(to_tr, 0x1C);
+            if (static_cast<unsigned>(pass) >= 8u || pass_table[pass] != 0) continue;
+            if (coarser && pass != 4) {
+                int const parent_sub = Read<short>(to_tr, 0x18);
+                if (static_cast<unsigned>(parent_sub) >= static_cast<unsigned>(coarser->entry_count)
+                    || coarser->final_ids[parent_sub] != unique_id) continue;
+            }
+            int threat = 0;
+            if (threat_avoidance > 0.00001) {
+                threat = static_cast<int>(reinterpret_cast<QueryThreat>(0x00585F40)(
+                    0x0087F7E8, house, lvl, from_sub, to_sub) * threat_avoidance);
+            }
+            double const extra = Read<unsigned char>(connection, 4) ? 0.001 : 0.0;
+            float const score = static_cast<float>(kPassScore[pass] + top.score + double(threat) + extra);
+            if (level.working_ids[to_sub] != unique_id || level.costs[to_sub] > score) {
+                if (node_count >= 10000) break;
+                Write(node_pool + node_count * sizeof(HierNode),
+                      HierNode{static_cast<int>(top.node_idx), to_sub, score, next_depth});
+                heap.Push(score, static_cast<std::uint32_t>(node_count));
+                level.working_ids[to_sub] = unique_id;
+                level.costs[to_sub] = score;
+                ++node_count;
+            }
+        }
+    }
+    return -1;
+}
+
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTFastHierPath(SyringeRegisters *r) {
+    if (!r || r->origin != find_path_hier_hook || !Features().fast_hier_path || !r->ECX || !r->ESP) return 0;
+    Address const from_ptr = Read<Address>(r->ESP, 4);
+    Address const to_ptr = Read<Address>(r->ESP, 8);
+    int const mzone = Read<int>(r->ESP, 12);
+    Address const foot = Read<Address>(r->ESP, 16);
+    if (!from_ptr || !to_ptr || static_cast<unsigned>(mzone) >= 12u) return 0;
+    for (unsigned lvl = 0; lvl < 3; ++lvl) {
+        if (Read<int>(r->ECX, 0x84u + lvl * 24u) != 0) return 0;
+    }
+
+    double threat_avoidance = 0.0;
+    Address house = 0;
+    if (foot) {
+        threat_avoidance = reinterpret_cast<double (__thiscall *)(Address)>(0x004DC760)(foot);
+        house = Read<Address>(foot, 0x21C);
+    }
+    bool const avoid_threats = threat_avoidance > 0.00001;
+    Address const cell_subzones = Read<Address>(0x0087F858);
+    Address const node_pool = Read<Address>(r->ECX, 0x64);
+    int const unique_id = Read<int>(r->ECX, 0x28);
+    if (!cell_subzones || !node_pool) return 0;
+    using CellIndex = int (__thiscall *)(Address, Address);
+    auto const cell_index = reinterpret_cast<CellIndex>(0x0056D3F0);
+    int const from_idx = cell_index(0x0087F7E8, from_ptr);
+    int const to_idx = cell_index(0x0087F7E8, to_ptr);
+    if (from_idx < 0 || to_idx < 0) return 0;
+
+    // Validate all three levels before changing the retail search state.
+    HierLevel levels[3];
+    for (unsigned lvl = 0; lvl < 3; ++lvl) {
+        auto &level = levels[lvl];
+        level.start = Read<std::int16_t>(cell_subzones, from_idx * 10u + lvl * 2u);
+        level.end = Read<std::int16_t>(cell_subzones, to_idx * 10u + lvl * 2u);
+        level.final_ids = Read<int *>(r->ECX, 0x40u + lvl * 4u);
+        level.working_ids = Read<int *>(r->ECX, 0x4Cu + lvl * 4u);
+        level.costs = Read<float *>(r->ECX, 0x58u + lvl * 4u);
+        level.track_vec = Read<Address>(0x0087F878u + lvl * 24u);
+        int const track_count = Read<int>(0x0087F884u + lvl * 24u);
+        level.entry_count = Read<int>(0x0087F85Cu + lvl * 4u);
+        level.bound = std::min(track_count, level.entry_count);
+        if (!level.final_ids || !level.working_ids || !level.costs || !level.track_vec
+            || level.start < 0 || level.start >= level.bound || level.end < 0 || level.end >= level.bound) return 0;
+    }
+
+    auto const epoch = g_MapTopologyEpoch.load(std::memory_order_relaxed);
+    g_HierCache.Sync(epoch, Read<int>(0x00A8ED84));
+    auto const *pass_table = reinterpret_cast<const int *>(0x0082A594u + static_cast<unsigned>(mzone) * 32u);
+    auto finish = [r](bool ok) {
+        r->EAX = ok ? 1u : 0u;
+        return 0x0042C8F5u;
+    };
+    for (int lvl = 2; lvl >= 0; --lvl) {
+        auto const &level = levels[lvl];
+        int const s_sub = level.start, e_sub = level.end, bound = level.bound;
+        auto *final_ids = level.final_ids;
+        auto *out_path = reinterpret_cast<std::uint16_t *>(r->ECX + 0xBCu + lvl * 1000u);
+        auto *out_count = reinterpret_cast<int *>(r->ECX + 0xC74u + lvl * 4u);
+        final_ids[s_sub] = unique_id;
+        final_ids[e_sub] = unique_id;
+        if (s_sub == e_sub) {
+            if (lvl == 0) {
+                Write<int>(node_pool, 0, 0x0C);
+                Write<int>(node_pool, s_sub, 0x04);
+            }
+            out_path[0] = static_cast<std::uint16_t>(s_sub);
+            *out_count = 1;
+            continue;
+        }
+        if (!avoid_threats) {
+            if (auto const *hit = g_HierCache.Find(lvl, epoch, bound, s_sub, e_sub, mzone)) {
+                if (!hit->ok) return finish(false);
+                for (int k = 0; k < hit->count; ++k) {
+                    int const sub = hit->path[k];
+                    if (sub >= bound) return finish(false);
+                    final_ids[sub] = unique_id;
+                    out_path[k] = hit->path[k];
+                }
+                *out_count = hit->count;
+                continue;
+            }
+        }
+
+        int best_idx = SearchHierLevel(level, lvl < 2 ? &levels[lvl + 1] : nullptr, lvl,
+                                       node_pool, unique_id, pass_table, house, threat_avoidance);
+        if (best_idx < 0) {
+            if (!avoid_threats) g_HierCache.Store(lvl, epoch, bound, s_sub, e_sub, mzone, false, nullptr, 0);
+            return finish(false);
+        }
+        int const path_count = Read<int>(node_pool + best_idx * sizeof(HierNode), 12) + 1;
+        if (path_count > 500) return finish(false);
+        for (int k = path_count - 1; k >= 0; --k) {
+            auto const node = Read<HierNode>(node_pool + best_idx * sizeof(HierNode));
+            final_ids[node.subzone] = unique_id;
+            out_path[k] = static_cast<std::uint16_t>(node.subzone);
+            best_idx = node.parent;
+        }
+        *out_count = path_count;
+        if (!avoid_threats) g_HierCache.Store(lvl, epoch, bound, s_sub, e_sub, mzone, true, out_path, path_count);
+    }
+    return finish(true);
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTBasicPathReuse(SyringeRegisters *r) {
+    if (!r || r->origin != basic_path_reuse_hook || !Features().long_route_cache || !r->EBP || !r->ESP) return 0;
+    Address const foot = r->EBP;
+    int const path_offset = static_cast<int>(r->EBX);
+    int const avoidance = Read<int>(r->ESP, 0x1FB8);
+    auto const dest = Read<CellWord>(r->ESP, 0x1FC0);
+    int mzone, speed;
+    if (!g_RouteCache.HasUnit(foot)) return 0;
+    if (!EligibleLongRoute(foot, path_offset, avoidance, dest.x, dest.y, mzone, speed)) {
+        g_RouteCache.Invalidate(foot);
+        return 0;
+    }
+
+    struct Coord;
+    using DestinationCoord = Coord *(__thiscall *)(Address, int *, Address);
+    int coord[3]{};
+    Method<DestinationCoord>(foot, 0x4C)(foot, coord, 0);
+    short const sx = static_cast<short>(coord[0] / 256);
+    short const sy = static_cast<short>(coord[1] / 256);
+    auto validate_step = [foot](int step_k, short x, short y, int dir) {
+        Address const cptr = LongRouteCell(x, y);
+        if (!cptr) return false;
+        using CanEnterCell = int (__thiscall *)(Address, Address, int, int, Address, bool);
+        int const mv = Method<CanEnterCell>(foot, 0x1AC)(foot, cptr, dir, -1, 0, true);
+        return step_k == 0 ? (mv == 0) : (mv == 0 || mv == 2 || mv == 6);
+    };
+
+    // The 24 direction slots precede FootClass::PathDelayTimer at 0x640.
+    auto *out_path24 = reinterpret_cast<int *>(foot + 0x5E0u);
+    int const seg_len = g_RouteCache.TryTakeSegment(
+        foot, Read<int>(foot, 0x10), g_MapTopologyEpoch.load(std::memory_order_relaxed), Read<int>(0x00A8ED84),
+        Read<Address>(foot, 0x5A4), Read<Address>(foot, 0x21C), dest.x, dest.y, mzone, speed,
+        sx, sy, out_path24, validate_step);
+    if (seg_len <= 0) return 0;
+
+    struct RetailPathStruct {
+        CellWord Start;
+        int Cost, Length;
+        int *Moves;
+        unsigned reserved[4];
+    };
+    static_assert(offsetof(RetailPathStruct, Length) == 8 && sizeof(RetailPathStruct) == 0x20);
+    static thread_local RetailPathStruct path{};
+    path = {{sx, sy}, 1, seg_len, out_path24, {}};
+    Address const sentinel = reinterpret_cast<Address>(&path);
+    Write<Address>(r->ESP, sentinel, 0x14);
+    r->EDI = sentinel;
+    return 0x004D3EA5u;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTBasicPathStore(SyringeRegisters *r) {
+    if (!r || r->origin != basic_path_store_hook || !Features().long_route_cache || !r->EBP || !r->ESP) return 0;
+    int const path1_len = Read<int>(r->ESP, 0x54);
+    Address const foot = r->EBP;
+    if (path1_len <= 24) {
+        if (g_RouteCache.HasUnit(foot)) g_RouteCache.Invalidate(foot);
+        return 0;
+    }
+    int const path_offset = static_cast<int>(r->EBX);
+    int const avoidance = Read<int>(r->ESP, 0x1FB8);
+    auto const dest = Read<CellWord>(r->ESP, 0x1FC0);
+    int mzone, speed;
+    if (!EligibleLongRoute(foot, path_offset, avoidance, dest.x, dest.y, mzone, speed)) return 0;
+    auto const path1_start = Read<CellWord>(r->ESP, 0x4C);
+    auto const *workpath = reinterpret_cast<const int *>(r->ESP + 0x6Cu);
+    g_RouteCache.Store(foot, Read<int>(foot, 0x10), g_MapTopologyEpoch.load(std::memory_order_relaxed),
+                       Read<int>(0x00A8ED84), Read<Address>(foot, 0x5A4), Read<Address>(foot, 0x21C),
+                       dest.x, dest.y, mzone, speed, path1_start.x, path1_start.y, workpath, path1_len);
     return 0;
 }
 

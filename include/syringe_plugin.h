@@ -125,6 +125,12 @@ inline constexpr std::uint32_t fast_rgb_line_hook = 0x4BDF00u;
 inline constexpr std::uint32_t radar_background_hook = 0x6551C0u;
 inline constexpr std::uint32_t alpha_shape_draw_hook = 0x421579u;
 inline constexpr std::uint32_t vector_find_ptr_hook = 0x4E0550u;
+inline constexpr std::uint32_t astar_reset_hook = 0x42C1C0u;
+inline constexpr std::uint32_t unreg_subzone_hook = 0x584E50u;
+inline constexpr std::uint32_t reg_subzone_hook = 0x5851B0u;
+inline constexpr std::uint32_t find_path_hier_hook = 0x42C290u;
+inline constexpr std::uint32_t basic_path_reuse_hook = 0x4D3E2Cu;
+inline constexpr std::uint32_t basic_path_store_hook = 0x4D3E7Eu;
 
 inline constexpr std::uint32_t retail_image_base = 0x00400000;
 inline constexpr std::uint32_t retail_min_image_size = 0x00793000;
@@ -209,6 +215,8 @@ struct PluginSettings {
     bool enable_fx_overdraw_dedup = true;
     bool enable_fast_alpha_shapes = true;
     bool enable_fast_vector_find = true;
+    bool enable_fast_hier_path = true;
+    bool enable_long_route_cache = true;
 
     bool EffectiveTargeting() const { return enable_combat && targeting; }
     bool EffectiveOwnerCheck() const { return EffectiveTargeting() && owner_check; }
@@ -243,6 +251,8 @@ struct PluginSettings {
     bool EffectiveFxOverdrawDedup() const { return enable_render && fast_blitters && enable_fx_overdraw_dedup; }
     bool EffectiveFastAlphaShapes() const { return enable_render && enable_fast_alpha_shapes; }
     bool EffectiveFastVectorFind() const { return enable_combat && enable_fast_vector_find; }
+    bool EffectiveFastHierPath() const { return enable_fast_hier_path; }
+    bool EffectiveLongRouteCache() const { return enable_long_route_cache; }
 };
 
 struct RetailPaths {
@@ -272,6 +282,8 @@ struct RetailPaths {
     bool fx_overdraw_dedup = false;
     bool fast_alpha_shapes = false;
     bool fast_vector_find = false;
+    bool fast_hier_path = false;
+    bool long_route_cache = false;
 
     bool AnyParallel() const {
         return whole_loop || sidebar || dsurface_blit || xsurface_blit || xsurface_fill
@@ -298,7 +310,8 @@ struct RetailPaths {
             | (std::uint64_t(fast_dirty_area) << 32) | (std::uint64_t(parallel_blit_queue) << 33)
             | (std::uint64_t(fast_lasers) << 34) | (std::uint64_t(fast_radar) << 35)
             | (std::uint64_t(fx_overdraw_dedup) << 36) | (std::uint64_t(fast_alpha_shapes) << 37)
-            | (std::uint64_t(fast_vector_find) << 38);
+            | (std::uint64_t(fast_vector_find) << 38) | (std::uint64_t(fast_hier_path) << 39)
+            | (std::uint64_t(long_route_cache) << 40);
     }
 };
 
@@ -478,6 +491,15 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(0x421534u, alpha_shape_draw_hook) == 0xF17788FBu
         && span(alpha_shape_draw_hook + 5, 0x421699u) == 0x91524D7Au;
     p.fast_vector_find = s.EffectiveFastVectorFind() && span(vector_find_ptr_hook + 6, 0x4E0576u) == 0x7EC09A71u;
+    bool const topo_ok = span(astar_reset_hook + 8, 0x42C280u) == 0x1FAC4429u
+        && span(unreg_subzone_hook + 7, 0x584E90u) == 0x73871307u
+        && span(reg_subzone_hook + 7, 0x5851F0u) == 0x8D1B19BBu;
+    p.fast_hier_path = s.EffectiveFastHierPath() && topo_ok
+        && span(find_path_hier_hook + 6, 0x42C8F8u) == 0xCA00999Du;
+    p.long_route_cache = s.EffectiveLongRouteCache() && topo_ok && map_idx_ok
+        && span(0x4D3E10u, basic_path_reuse_hook) == 0x5B998210u
+        && span(basic_path_reuse_hook + 7, basic_path_store_hook) == 0xDFAE0F61u
+        && span(basic_path_store_hook + 9, 0x4D3ED8u) == 0x429048FBu;
     return p;
 }
 
@@ -488,6 +510,274 @@ RetailPaths InspectRetail(bool target, bool present, Hash hash, Word word) {
     s.present = present;
     return InspectRetail(s, hash, word);
 }
+
+struct HierHeapItem {
+    float score;
+    std::uint32_t node_idx;
+};
+
+class HierMinHeap {
+    std::array<HierHeapItem, 10001> items_;
+    unsigned size_ = 0;
+
+public:
+    void Clear() { size_ = 0; }
+    bool Empty() const { return size_ == 0; }
+
+    void Push(float score, std::uint32_t idx) {
+        if (size_ == items_.size()) return;
+        unsigned pos = size_++;
+        while (pos) {
+            unsigned const parent = (pos - 1) / 2;
+            if (!(score < items_[parent].score)) break;
+            items_[pos] = items_[parent];
+            pos = parent;
+        }
+        items_[pos] = {score, idx};
+    }
+
+    HierHeapItem Pop() {
+        if (Empty()) return {};
+        auto const top = items_[0];
+        auto const tail = items_[--size_];
+        unsigned pos = 0;
+        while (pos * 2 + 1 < size_) {
+            unsigned child = pos * 2 + 1;
+            if (child + 1 < size_ && items_[child + 1].score < items_[child].score) ++child;
+            if (!(items_[child].score < tail.score)) break;
+            items_[pos] = items_[child];
+            pos = child;
+        }
+        items_[pos] = tail;
+        return top;
+    }
+};
+
+class HierPathCache {
+public:
+    static constexpr unsigned Slots = 512;
+
+    struct Entry {
+        std::uint64_t epoch = 0;
+        int level_count = 0;
+        int start = -1, end = -1, mzone = -1;
+        int count = 0;
+        bool ok = false;
+        std::array<std::uint16_t, 500> path{};
+    };
+
+    void Sync(std::uint64_t epoch, int frame) {
+        if (frame < last_frame_) ++local_epoch_;
+        last_frame_ = frame;
+        auto const key_epoch = KeyEpoch(epoch);
+        if (key_epoch != current_epoch_) {
+            current_epoch_ = key_epoch;
+            next_.fill(0);
+        }
+    }
+
+    const Entry *Find(int level, std::uint64_t epoch, int level_count, int start, int end, int mzone) const {
+        if (static_cast<unsigned>(level) >= levels_.size() || levels_[level].empty()) return nullptr;
+        auto const key_epoch = KeyEpoch(epoch);
+        if (key_epoch != current_epoch_) return nullptr;
+        unsigned const index = Index(start, end, mzone);
+        for (unsigned probe = 0; probe < 2; ++probe) {
+            auto const &slot = levels_[level][(index + probe) & (Slots - 1u)];
+            if (slot.epoch == key_epoch && slot.level_count == level_count
+                && slot.start == start && slot.end == end && slot.mzone == mzone) return &slot;
+        }
+        return nullptr;
+    }
+
+    void Store(int level, std::uint64_t epoch, int level_count, int start, int end, int mzone,
+               bool ok, const std::uint16_t *path, int count) {
+        if (static_cast<unsigned>(level) >= levels_.size() || level_count <= 0
+            || (ok && (!path || count <= 0 || count > 500))) return;
+        Sync(epoch, last_frame_);
+        auto &slots = levels_[level];
+        if (slots.empty()) {
+            try {
+                slots.resize(Slots);
+            } catch (...) {
+                return;
+            }
+        }
+        unsigned const index = Index(start, end, mzone);
+        Entry *target = nullptr;
+        for (unsigned probe = 0; probe < 2; ++probe) {
+            auto &slot = slots[(index + probe) & (Slots - 1u)];
+            if (slot.start == start && slot.end == end && slot.mzone == mzone && slot.level_count == level_count) {
+                target = &slot;
+                break;
+            }
+            if (!target && (slot.epoch != current_epoch_ || !slot.level_count)) target = &slot;
+        }
+        if (!target) {
+            target = &slots[(index + next_[level]) & (Slots - 1u)];
+            next_[level] ^= 1u;
+        }
+        target->epoch = current_epoch_;
+        target->level_count = level_count;
+        target->start = start;
+        target->end = end;
+        target->mzone = mzone;
+        target->ok = ok;
+        target->count = ok ? count : 0;
+        if (ok) std::copy_n(path, count, target->path.data());
+    }
+
+private:
+    std::array<std::vector<Entry>, 3> levels_;
+    std::array<unsigned, 3> next_{};
+    std::uint64_t local_epoch_ = 0, current_epoch_ = 0;
+    int last_frame_ = -1;
+
+    std::uint64_t KeyEpoch(std::uint64_t epoch) const { return epoch ^ (local_epoch_ << 32); }
+
+    static unsigned Index(int start, int end, int mzone) {
+        return ((start * 73856093u) ^ (end * 19349663u) ^ (mzone * 83492791u)) & (Slots - 1u);
+    }
+};
+
+static constexpr short AdjacentCellDx[8] = {0, 1, 1, 1, 0, -1, -1, -1};
+static constexpr short AdjacentCellDy[8] = {-1, -1, 0, 1, 1, 1, 0, -1};
+
+struct LongRouteEntry {
+    std::uintptr_t unit = 0, navcom = 0, house = 0;
+    int unique_id = 0, mzone = -1, speed = -1, last_frame = -1;
+    std::uint64_t epoch = 0;
+    short dest_x = 0, dest_y = 0;
+    int length = 0, cursor = 0;
+    std::array<std::int8_t, 512> steps{};
+    std::array<short, 512> cx{}, cy{};
+};
+
+class LongRouteCache {
+public:
+    static constexpr unsigned Slots = 1024;
+
+    void SyncFrame(int frame) {
+        if (frame < last_frame_) Clear();
+        last_frame_ = frame;
+    }
+
+    void Clear() {
+        for (auto &slot : slots_) slot.unit = 0;
+        last_frame_ = -1;
+    }
+
+    bool HasUnit(std::uintptr_t unit) const {
+        if (!unit || slots_.empty()) return false;
+        auto const index = ((unit >> 4) ^ (unit >> 14)) & (Slots - 1u);
+        for (unsigned probe = 0; probe < 4; ++probe) {
+            auto const &slot = slots_[(index + probe) & (Slots - 1u)];
+            if (slot.unit == unit) return true;
+        }
+        return false;
+    }
+
+    void Invalidate(std::uintptr_t unit) {
+        if (auto *entry = Lookup(unit, false)) entry->unit = 0;
+    }
+
+    void Store(std::uintptr_t unit, int unique_id, std::uint64_t epoch, int frame, std::uintptr_t navcom,
+               std::uintptr_t house, short dest_x, short dest_y, int mzone, int speed,
+               short start_x, short start_y, const int *workpath, int max_len) {
+        SyncFrame(frame);
+        if (!unit) return;
+        int const limit = workpath ? std::min(max_len, 511) : 0;
+        int valid = 0;
+        while (valid < limit && static_cast<unsigned>(workpath[valid]) < 8u) ++valid;
+        if (valid < 24) {
+            Invalidate(unit);
+            return;
+        }
+        if (slots_.empty()) {
+            try {
+                slots_.resize(Slots);
+            } catch (...) {
+                return;
+            }
+        }
+        auto &entry = *Lookup(unit, true);
+        entry.unit = unit;
+        entry.unique_id = unique_id;
+        entry.epoch = epoch;
+        entry.last_frame = frame;
+        entry.navcom = navcom;
+        entry.house = house;
+        entry.dest_x = dest_x;
+        entry.dest_y = dest_y;
+        entry.mzone = mzone;
+        entry.speed = speed;
+        entry.length = valid;
+        entry.cursor = 0;
+        entry.cx[0] = start_x;
+        entry.cy[0] = start_y;
+        for (int k = 0; k < valid; ++k) {
+            int const dir = workpath[k];
+            entry.steps[k] = static_cast<std::int8_t>(dir);
+            entry.cx[k + 1] = static_cast<short>(entry.cx[k] + AdjacentCellDx[dir]);
+            entry.cy[k + 1] = static_cast<short>(entry.cy[k] + AdjacentCellDy[dir]);
+        }
+    }
+
+    template<class ValidateStep>
+    int TryTakeSegment(std::uintptr_t unit, int unique_id, std::uint64_t epoch, int frame,
+                       std::uintptr_t navcom, std::uintptr_t house, short dest_x, short dest_y,
+                       int mzone, int speed, short cur_x, short cur_y, int *out_path24, ValidateStep validate_step) {
+        SyncFrame(frame);
+        auto *slot = Lookup(unit, false);
+        if (!slot) return 0;
+        auto &entry = *slot;
+        auto reject = [&] {
+            entry.unit = 0;
+            return 0;
+        };
+        if (!out_path24 || entry.unique_id != unique_id || entry.epoch != epoch || entry.navcom != navcom
+            || entry.house != house || entry.dest_x != dest_x || entry.dest_y != dest_y
+            || entry.mzone != mzone || entry.speed != speed || std::int64_t(frame) - entry.last_frame > 240)
+            return reject();
+
+        int match = -1;
+        int const last = std::min(entry.length - 1, entry.cursor + 32);
+        for (int i = entry.cursor + 1; i <= last; ++i) {
+            if (entry.cx[i] != cur_x || entry.cy[i] != cur_y) continue;
+            if (match != -1) return reject();
+            match = i;
+        }
+        if (match == -1) return reject();
+        int const remaining = entry.length - match;
+        if (remaining < 1) return reject();
+        int const segment = std::min(remaining, 23);
+        for (int k = 0; k < segment; ++k) {
+            int const i = match + k;
+            if (!validate_step(k, entry.cx[i + 1], entry.cy[i + 1], int(entry.steps[i]))) return reject();
+        }
+        std::copy_n(entry.steps.data() + match, segment, out_path24);
+        out_path24[segment] = -1;
+        entry.cursor = match;
+        entry.last_frame = frame;
+        return segment + 1;
+    }
+
+private:
+    std::vector<LongRouteEntry> slots_;
+    int last_frame_ = -1;
+
+    LongRouteEntry *Lookup(std::uintptr_t unit, bool for_store) {
+        if (!unit || slots_.empty()) return nullptr;
+        auto const index = ((unit >> 4) ^ (unit >> 14)) & (Slots - 1u);
+        LongRouteEntry *replacement = nullptr;
+        for (unsigned probe = 0; probe < 4; ++probe) {
+            auto &slot = slots_[(index + probe) & (Slots - 1u)];
+            if (slot.unit == unit) return &slot;
+            if (for_store && (!replacement || (replacement->unit
+                && (!slot.unit || slot.last_frame < replacement->last_frame)))) replacement = &slot;
+        }
+        return replacement;
+    }
+};
 
 class PathBudgetTracker {
     struct UnitSlot {

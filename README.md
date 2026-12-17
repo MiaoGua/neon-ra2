@@ -29,7 +29,7 @@
 - **每对象独立确定性随机数与深度空闲休眠**（`src/mt_world_opt.cpp`）：基于 `SplitMix64` 的每对象回合 RNG、深度 Idle Sleep 与共享弹体动画索引，大幅降低静止或待机单位的每帧轮询开销。
 
 ### 5. Ares 3.0 / Phobos / 心灵终结（Mental Omega 3.3.6）即装即用插件（`RA2ModernMT.dll`）
-- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.6.0**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **60 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，不通过跳板执行相对调用或分支。
+- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.7.0**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **66 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，不通过跳板执行相对调用或分支。
 - **解压即用**：直接将 `RA2ModernMT.dll`、`RA2ModernMT.dll.inj` 与可选的 `RA2ModernMT.ini` 解压到**原版心灵终结根目录**即可通过 `MentalOmegaClient.exe` 自动加载，无需修改 `RA2MO.ini` 或 `ddraw.ini`（内置 `EnableAutoMultiCore=true` 自动解除 `cnc-ddraw` 单核锁并开启 1ms Windows 高精度定时器，所有优化与修复默认开启）。
 - **已内置性能优化与原版顽疾修复**（均可在 `RA2ModernMT.ini` 中独立开关，原生 `neon-ra2` 引擎亦同步修复）：
   - **29 种 16 位 SSE2 位块传输器**（`EnableFastBlitters`）覆盖 `Bit_Blit`（`0x437878`）的 10 种模式和 `RLE_Blit`（`0x437D8F`）的 19 种模式。支持着色精灵、体素阴影、写入 Z 缓冲的建筑，以及 25%、50%、75% 半透明特效。每张图只选择一次传输器，深度或透明度缓冲区回绕时按像素处理。
@@ -45,6 +45,8 @@
   - **脏矩形登记加速**（`EnableFastDirtyArea`）在 `Tactical::Register_Dirty_Area` 中先用包围盒排除不相交的区域，保留原版矩形合并与迷雾刷新规则。空间不足时由原版代码扩容。
   - **地面索敌**按阵营共享每帧的 32×32 空间位图与区域缓存（`EnableGroundFrameCache`）。警戒螺旋扫描（`EnableGroundSpiralFast`）先通过空间位图跳过无目标区域并按包围盒过滤，配合 4×4 区块共享的前四名候选目标缓存（`EnableGroundTileCache`）大幅降低索敌开销。
   - **寻路帧预算**（`EnableSmoothPathBudget`）默认每帧预算为 3 ms（`SmoothPathBudgetUs=3000`），最低配额为 12 次（`SmoothPathMinQuota=12`）。拥堵时采用轮转调度，优先处理新指令，并提高多次推迟或等待过久的请求的优先级，避免单位过多时排在 `Logic[]` 末尾的新生单位因长期等不到寻路而停在原地。仅在单人任务和遭遇战中生效。
+  - **分层寻路加速**（`EnableFastHierPath=true`）在 `AStarClass::Find_Path_Hierarchical`（`0x42C290`）中用二叉最小堆直接存放分数和节点下标。三级 `HierPathCache` 分别按地图拓扑版本缓存寻路结果，子区域连接变化、寻路器重置或帧号回退时缓存失效。需要规避威胁时逐次计算，遇到禁用边时交由原版寻路。
+  - **长路线复用**（`EnableLongRouteCache=true`）仅在单人任务和遭遇战中启用 Carbon B+ M1。插件从 `FootClass::Basic_Path` 的 512 步平滑路径缓冲区保留最多 511 个方向，每次复用前用 `Can_Enter_Cell` 逐格验证接下来的最多 23 步。地图拓扑变化、读档导致帧号回退、单位 `UniqueID` 或目标变化时，旧路线失效。若前方 32 步内无法唯一定位当前格、途经桥梁或验证失败，插件会丢弃路线并恢复原版寻路。
   - **SSE2 指针查找**（`EnableFastVectorFind`）默认随 `EnableMultithreadedCombat` 开启。`DynamicVectorClass<AbstractClass *>::ID`（`0x4E0550`）每次比较 8 个指针，末尾不足 8 个时逐个比较。返回首个匹配项的下标，未找到时返回 `-1`。
   - **动画解绑加速**（`EnableDetachAnimFast`）由 `MTDetachAnimFast`（`0x725A2E`）独立串行扫描 `AnimPtrTracker`，提前 4 项预取动画数据，用 SSE2 检查建筑的动画槽，并检查其余动画引用。跳过未引用目标动画的建筑，仅在调用 `Detach` 后重新读取列表长度和存储地址。
   - **对象解绑并行预筛**（`EnableDetachObjectFast`）依赖 `EnableSyringeDetachBulletFast`。`ObjectPtrTracker` 达到 2,048 项时可由多个工作线程并行预筛。主线程按原顺序调用 `Detach`，列表长度或存储地址变化时恢复串行筛选。

@@ -12,11 +12,13 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
 
 #ifdef _M_IX86
+#include <bitset>
 #include <objbase.h>
 #include <ddraw.h>
 #include "always.h"
@@ -43,6 +45,7 @@
 #include "layer.h"
 #include "cell.h"
 #include "map.h"
+#include "astar.h"
 #include "rules.h"
 #include "event.h"
 #include "tactical.h"
@@ -113,6 +116,7 @@ struct DetachVectorLayoutProbe : V {
     static constexpr bool Matches() { return OffVector() == 0x04 && OffCount() == 0x10; }
 };
 
+static_assert(offsetof(AbstractClass, ID) == 0x10);
 static_assert(offsetof(ObjectClass, Next) == 0x30 && offsetof(ObjectClass, Tag) == 0x34);
 static_assert(offsetof(ObjectClass, Parachute) == 0x88);
 static_assert(offsetof(RadioLayoutProbe, RadioLinks) + RadioLinksLayoutProbe::OffVector() == 0xE4);
@@ -136,6 +140,7 @@ static_assert(offsetof(FootClass, RouteQueue) == 0x588 && offsetof(FootClass, Na
 static_assert(offsetof(FootClass, SuspendedNavCom) == 0x5A8 && offsetof(FootClass, NavQueue) == 0x5AC);
 static_assert(offsetof(FootClass, MegaDestination) == 0x5C8 && offsetof(FootClass, MegaTarget) == 0x5CC);
 static_assert(offsetof(FootClass, Team) == 0x5D4 && offsetof(FootClass, Member) == 0x5D8);
+static_assert(offsetof(FootClass, Path) == 0x5E0 && sizeof(FootClass::Path) == 24 * 4);
 static_assert(offsetof(FootClass, IsNewNavCom) == 0x68A);
 static_assert(offsetof(FootClass, ParasiteEatingMe) == 0x694);
 static_assert(offsetof(UnitClass, Class) == 0x6C4 && offsetof(UnitClass, FollowingMe) == 0x6C8);
@@ -168,6 +173,7 @@ static_assert(offsetof(TechnoClass, DeployAnim) == 0x130 && offsetof(TechnoClass
 static_assert(offsetof(TechnoClass, IsInPlayfield) == 0x3D5 && offsetof(TechnoClass, IsOwnedByPlayer) == 0x41A
               && offsetof(TechnoClass, IsDiscoveredByPlayer) == 0x41B);
 static_assert(offsetof(TechnoTypeClass, MZone) == 0x5B4 && offsetof(BuildingTypeClass, IsInvisibleInGame) == 0x1701);
+static_assert(offsetof(TechnoTypeClass, Speed) == 0x67C && offsetof(TechnoTypeClass, IsTrain) == 0xC94);
 static_assert(offsetof(TechnoTypeClass, AttackFriendlies) == 0x6C0 && offsetof(InfantryClass, Class) == 0x6C0);
 static_assert(offsetof(InfantryTypeClass, IsEngineer) == 0xEC3);
 static_assert(offsetof(HouseClass, HeapID) == 0x30 && offsetof(HouseClass, Enemy) == 0x5600);
@@ -206,6 +212,26 @@ static_assert(DSurfaceLayoutProbe::OffDesc() == 0x20);
 static_assert(LayerLayoutProbe::OffVector() == 0x04 && LayerLayoutProbe::OffActiveCount() == 0x10);
 static_assert(offsetof(CellClass, CellID) == 0x24 && offsetof(CellClass, Height) == 0x11B);
 static_assert(offsetof(CellClass, ShadowFrame) == 0x120 && offsetof(CellClass, VisibilityChanged) == 0x138);
+static_assert(offsetof(PathStruct, Start) == 0 && offsetof(PathStruct, Cost) == 4 && offsetof(PathStruct, Length) == 8);
+static_assert(sizeof(SubzoneTrackingStruct) == 36 && offsetof(SubzoneTrackingStruct, ParentSubzoneID) == 0x18
+              && offsetof(SubzoneTrackingStruct, Passability) == 0x1C);
+static_assert(sizeof(SubzoneConnectionStruct) == 8 && offsetof(SubzoneConnectionStruct, SubzoneID) == 0
+              && offsetof(SubzoneConnectionStruct, IsCrossBlock) == 4);
+static_assert(sizeof(CellSubzoneStruct) == 10);
+
+template<class T>
+constexpr bool MapSubzoneLayoutMatches() {
+    bool matches = true;
+    if constexpr (requires { &T::CellSubzones; })
+        matches &= offsetof(T, CellSubzones) == 0x70;
+    if constexpr (requires { &T::SubzoneTrackingEntryCount; })
+        matches &= offsetof(T, SubzoneTrackingEntryCount) == 0x74;
+    if constexpr (requires { &T::SubzoneTracking; })
+        matches &= offsetof(T, SubzoneTracking) == 0x8C;
+    return matches;
+}
+
+static_assert(MapSubzoneLayoutMatches<MapClass>());
 static_assert(offsetof(MapClass, PlayRect) + offsetof(Rect, Width) == 0xF4);
 static_assert(offsetof(MapClass, PlayRect) + offsetof(Rect, Height) == 0xF8);
 static_assert(offsetof(RulesClass, IsRevealByHeight) == 0x17EE);
@@ -474,6 +500,13 @@ void AntiStutterBudgetAndCache() {
     render.fast_radar = defaults.EffectiveFastRadar();
     render.fx_overdraw_dedup = defaults.EffectiveFxOverdrawDedup();
     Require(!render.AnyParallel() && render.Mask() == (7ull << 34), "serial render feature mask or worker gate changed");
+    PluginSettings path_settings{};
+    path_settings.enable_render = path_settings.enable_combat = false;
+    RetailPaths paths{};
+    paths.fast_hier_path = path_settings.EffectiveFastHierPath();
+    Require(paths.Mask() == (1ull << 39), "fast hierarchical path mask or subsystem gate changed");
+    paths.long_route_cache = path_settings.EffectiveLongRouteCache();
+    Require(paths.Mask() == ((1ull << 39) | (1ull << 40)), "long route cache mask or subsystem gate changed");
     PathBudgetTracker budget;
     budget.Configure(1000000, 3500, 4);
     int frame = 42;
@@ -678,6 +711,142 @@ void AntiStutterBudgetAndCache() {
     Require(tiles.Find(key, frame + 3, max_age), "ground tile cache missed a refreshed entry");
     tiles.Clear();
     Require(!tiles.Find(key, frame + 3, max_age), "ground tile cache retained targets after clear");
+}
+
+void PathCaches() {
+    auto heap = std::make_unique<HierMinHeap>();
+    heap->Push(1.0f, 0);
+    heap->Clear();
+    Require(heap->Empty(), "cleared hierarchical heap retained a node");
+    std::array<bool, 64> seen{};
+    auto score = [](std::uint32_t i) { return static_cast<float>((17 * i + 9) % 29) * 0.25f; };
+    for (std::uint32_t i = 0; i < seen.size(); ++i) heap->Push(score(i), i);
+    float previous = 0.0f;
+    for (std::size_t i = 0; i < seen.size(); ++i) {
+        Require(!heap->Empty(), "hierarchical heap ran out of nodes");
+        auto const item = heap->Pop();
+        Require(item.node_idx < seen.size() && !seen[item.node_idx], "invalid or repeated heap node");
+        Require(item.score == score(item.node_idx), "heap score detached from its node");
+        Require(item.score >= previous, "hierarchical heap scores decreased");
+        seen[item.node_idx] = true;
+        previous = item.score;
+    }
+    Require(heap->Empty() && std::all_of(seen.begin(), seen.end(), [](bool visited) { return visited; }),
+            "hierarchical heap did not return each node exactly once");
+
+    auto paths = std::make_unique<HierPathCache>();
+    std::uint64_t epoch = 7;
+    constexpr int frame = 100;
+    constexpr std::uint16_t nodes[][3] = {{3, 4, 9}, {3, 5, 9}, {3, 6, 9}};
+    paths->Sync(epoch, frame);
+    for (int level = 0; level < 3; ++level)
+        paths->Store(level, epoch, 32, 3, 9, 2, true, nodes[level], 3);
+    for (int level = 0; level < 3; ++level) {
+        auto const *hit = paths->Find(level, epoch, 32, 3, 9, 2);
+        Require(hit && hit->ok && hit->count == 3
+                && std::equal(std::begin(nodes[level]), std::end(nodes[level]), std::begin(hit->path)),
+                "hierarchical cache lost a path or mixed levels");
+        Require(!paths->Find(level, epoch, 33, 3, 9, 2), "hierarchical cache ignored a level count change");
+    }
+    paths->Sync(epoch + 1, frame);
+    for (int level = 0; level < 3; ++level) {
+        Require(!paths->Find(level, epoch, 32, 3, 9, 2) && !paths->Find(level, epoch + 1, 32, 3, 9, 2),
+                "hierarchical path survived a topology change");
+    }
+    ++epoch;
+    paths->Store(1, epoch, 32, 9, 3, 2, false, nullptr, 0);
+    auto const *miss = paths->Find(1, epoch, 32, 9, 3, 2);
+    Require(miss && !miss->ok && miss->count == 0, "hierarchical cache lost a negative result");
+    paths->Sync(epoch, frame - 1);
+    Require(!paths->Find(1, epoch, 32, 9, 3, 2), "negative path survived a frame rollback");
+
+    struct RouteRequest {
+        int unique_id = 42;
+        std::uint64_t epoch = 7;
+        int frame = 100;
+        std::uintptr_t navcom = 0x2000, house = 0x3000;
+        short dest_x = 70, dest_y = 10;
+        int mzone = 2, speed = 4;
+    };
+    constexpr RouteRequest route{};
+    constexpr std::uintptr_t unit = 0x1000;
+    auto routes = std::make_unique<LongRouteCache>();
+    std::array<int, 24> out{};
+    auto store = [&](const RouteRequest &r, const std::vector<int> &path) {
+        routes->Store(unit, r.unique_id, r.epoch, r.frame, r.navcom, r.house, r.dest_x, r.dest_y,
+                      r.mzone, r.speed, 10, 10, path.data(), static_cast<int>(path.size()));
+    };
+    auto take = [&](const RouteRequest &r, short x, auto validate) {
+        out.fill(-2);
+        return routes->TryTakeSegment(unit, r.unique_id, r.epoch, r.frame, r.navcom, r.house,
+                                      r.dest_x, r.dest_y, r.mzone, r.speed, x, 10, out.data(), validate);
+    };
+    auto accept = [](int, short, short, int) { return true; };
+    auto check_east = [&](short x, int steps) {
+        int calls = 0;
+        int const length = take(route, x, [&](int k, short next_x, short next_y, int dir) {
+            Require(k == calls && k < steps && next_x == x + 1 + k && next_y == 10 && dir == 2,
+                    "east route validated the wrong step or cell");
+            ++calls;
+            return true;
+        });
+        Require(length == steps + 1 && calls == steps, "east route length or validation count differed");
+        for (int k = 0; k < steps; ++k) Require(out[k] == 2, "east route changed direction");
+        Require(out[steps] == -1, "east route omitted its terminator");
+    };
+
+    std::vector<int> short_path(23, 2);
+    short_path.push_back(-1);
+    constexpr RouteRequest short_route{.dest_x = 33};
+    store(short_route, short_path);
+    Require(take(short_route, 15, accept) == 0, "cached a route shorter than 24 steps");
+
+    std::vector<int> east(60, 2);
+    east.push_back(-1);
+    store(route, east);
+    check_east(25, 23);
+    Require(take(route, 20, accept) == 0, "long route matched a previous cell");
+    Require(take(route, 48, accept) == 0, "backward movement left the route reusable");
+
+    // The loop visits (15, 10) at steps 5 and 9.
+    auto loop = east;
+    loop.insert(loop.begin() + 5, {0, 6, 4, 2});
+    store(route, loop);
+    Require(take(route, 15, accept) == 0, "long route accepted an ambiguous cell");
+
+    auto reject = [&](const RouteRequest &changed, const char *message) {
+        store(route, east);
+        Require(take(changed, 25, accept) == 0, message);
+        Require(take(route, 25, accept) == 0, "rejected route remained reusable with its original key");
+    };
+    reject({.unique_id = route.unique_id + 1}, "long route ignored a changed unit ID");
+    reject({.epoch = route.epoch + 1}, "long route ignored a topology change");
+    reject({.navcom = 0x4000}, "long route ignored a changed navigation command");
+    reject({.house = 0x5000}, "long route ignored a changed house");
+    reject({.dest_x = 71}, "long route ignored a changed destination X");
+    reject({.dest_y = 11}, "long route ignored a changed destination Y");
+    reject({.mzone = 3}, "long route ignored a changed movement zone");
+    reject({.speed = 5}, "long route ignored a changed speed");
+    reject({.frame = route.frame - 1}, "long route survived a frame rollback");
+    store(route, east);
+    Require(take({.frame = route.frame + 240}, 25, accept) == 24, "long route expired at 240 frames");
+    reject({.frame = route.frame + 241}, "long route survived beyond 240 frames");
+
+    for (int blocked : {0, 12}) {
+        store(route, east);
+        int calls = 0;
+        int const length = take(route, 25, [&](int k, short, short, int) {
+            Require(k == calls, "long route validated steps out of order");
+            ++calls;
+            return k != blocked;
+        });
+        Require(length == 0 && calls == blocked + 1, "long route did not stop at the blocked step");
+        Require(take(route, 25, accept) == 0, "blocked step left the route reusable");
+    }
+
+    store(route, east);
+    check_east(40, 23);
+    check_east(65, 5);
 }
 
 void Presentation() {
@@ -2027,13 +2196,19 @@ constexpr Signature signatures[] = {
     {fast_rgb_line_hook, 7, "MTFastRGBLine", {0x83, 0xEC, 0x6C, 0x53, 0x55, 0x56, 0x57}},
     {radar_background_hook, 6, "MTRadarBackground", {0x53, 0x56, 0x8B, 0x5C, 0x24, 0x0C}},
     {alpha_shape_draw_hook, 5, "MTAlphaShapeDraw", {0x8B, 0x59, 0x28, 0x2B, 0xD5}},
-    {vector_find_ptr_hook, 6, "MTVectorFindPtr", {0x8B, 0x51, 0x10, 0x33, 0xC0, 0x56}}
+    {vector_find_ptr_hook, 6, "MTVectorFindPtr", {0x8B, 0x51, 0x10, 0x33, 0xC0, 0x56}},
+    {astar_reset_hook,      8, "MTAStarReset",     {0x53, 0x56, 0x57, 0xBF, 0x10, 0xF8, 0x87, 0x00}},
+    {unreg_subzone_hook,    7, "MTUnregSubzone",   {0x83, 0xEC, 0x4C, 0x8B, 0x44, 0x24, 0x50}},
+    {reg_subzone_hook,      7, "MTRegSubzone",     {0x83, 0xEC, 0x50, 0x8B, 0x44, 0x24, 0x54}},
+    {find_path_hier_hook,   6, "MTFastHierPath",   {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8}},
+    {basic_path_reuse_hook, 7, "MTBasicPathReuse", {0x8B, 0x8C, 0x24, 0xB8, 0x1F, 0x00, 0x00}},
+    {basic_path_store_hook, 9, "MTBasicPathStore", {0x8B, 0x4C, 0x24, 0x14, 0xB8, 0x18, 0x00, 0x00, 0x00}}
 };
-static_assert(std::size(signatures) == 60);
+static_assert(std::size(signatures) == 66);
 
 struct Interval { unsigned begin, end; };
 constexpr Interval protected_sites[] = {
-    {0x40F271, 0x40F276}, {0x429E9B, 0x42C370},
+    {0x40F271, 0x40F276}, {0x429E9B, 0x42A460},
     {0x4BA61B, 0x4BA621}, {0x4BD096, 0x4BD09C},
     {0x551A30, 0x551A36}, {0x552F79, 0x552F7F}, {0x55B5FF, 0x55B606},
     {0x5673A0, 0x5673A5}, {0x5678E0, 0x5678E6}, {0x567DA0, 0x567DA5}, {0x568413, 0x568419},
@@ -2235,6 +2410,9 @@ std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
         check_return(0x421690u, {0x8B, 0x5C, 0x24, 0x28, 0xA1, 0x00, 0xA1, 0x88, 0x00},
                      "MTAlphaShapeDraw return instructions differ");
         check_return(0x4E0573u, {0xC2, 0x04, 0x00}, "MTVectorFindPtr return instructions differ");
+        check_return(0x42C8F5u, {0xC2, 0x10, 0x00}, "MTFastHierPath return instructions differ");
+        check_return(0x4D3EA5u, {0x8B, 0x55, 0x00, 0x6A, 0x01, 0x8B, 0xCD, 0xFF, 0x92, 0x24},
+                     "MTBasicPathReuse return instructions differ");
         std::uint32_t hash = 2166136261u;
         for (unsigned i = 0; i < s.Misc.VirtualSize; ++i)
             hash = (hash ^ static_cast<unsigned char>(file[s.PointerToRawData + i])) * 16777619u;
@@ -2281,7 +2459,8 @@ void CheckPatchedRetail(const void *mapped, const IMAGE_SECTION_HEADER &section,
             && paths.fast_blitters && paths.detach_anim_fast && paths.fast_buffer_clear
             && paths.detach_object_fast && paths.fast_dirty_area
             && paths.parallel_blit_queue && paths.fast_lasers && paths.fast_radar && paths.fx_overdraw_dedup
-            && paths.fast_alpha_shapes && paths.fast_vector_find,
+            && paths.fast_alpha_shapes && paths.fast_vector_find
+            && paths.fast_hier_path && paths.long_route_cache,
             ("InspectRetail disabled required features with " + label).c_str());
 }
 
@@ -2333,7 +2512,8 @@ void RetailBenchmark(const fs::path &path) {
             && original_paths.detach_object_fast && original_paths.fast_dirty_area
             && original_paths.parallel_blit_queue && original_paths.fast_lasers
             && original_paths.fast_radar && original_paths.fx_overdraw_dedup && original_paths.fast_alpha_shapes
-            && original_paths.fast_vector_find && !original_paths.owner_check, "retail paths disabled");
+            && original_paths.fast_vector_find && original_paths.fast_hier_path && original_paths.long_route_cache
+            && !original_paths.owner_check, "retail paths disabled");
     Require(hooked_paths.stable && hooked_paths.whole_loop && hooked_paths.sidebar
             && hooked_paths.dsurface_blit && hooked_paths.xsurface_blit && hooked_paths.xsurface_fill
             && hooked_paths.voxel_cache && hooked_paths.layer_sort && hooked_paths.fast_sort_y
@@ -2347,9 +2527,9 @@ void RetailBenchmark(const fs::path &path) {
             && hooked_paths.detach_object_fast && hooked_paths.fast_dirty_area
             && hooked_paths.parallel_blit_queue && hooked_paths.fast_lasers
             && hooked_paths.fast_radar && hooked_paths.fx_overdraw_dedup && hooked_paths.fast_alpha_shapes
-            && hooked_paths.fast_vector_find,
+            && hooked_paths.fast_vector_find && hooked_paths.fast_hier_path && hooked_paths.long_route_cache,
             "installed Syringe hook bytes invalidated InspectRetail split hashes");
-    Require(original_paths.Mask() == 0x7FFFFFFFFDull && original_paths.Mask() == hooked_paths.Mask(),
+    Require(original_paths.Mask() == 0x1FFFFFFFFFDull && original_paths.Mask() == hooked_paths.Mask(),
             "default retail feature mask changed after installing hooks");
     for (unsigned va : {0x5190DFu, infantry_draw_hook + 6u, 0x519291u})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 18)),
@@ -2424,6 +2604,14 @@ void RetailBenchmark(const fs::path &path) {
     for (unsigned va : {vector_find_ptr_hook + 6u, 0x4E0575u})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 38)),
                 "modified vector search code did not disable just the fast vector find path");
+    for (unsigned va : {astar_reset_hook + 8u, unreg_subzone_hook + 7u, reg_subzone_hook + 7u})
+        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~((1ull << 39) | (1ull << 40))),
+                "modified topology code did not disable both dependent path features");
+    Require(inspect_cfg(defaults, find_path_hier_hook + 6u).Mask() == (original_paths.Mask() & ~(1ull << 39)),
+            "modified hierarchical search did not disable just the fast hierarchical path");
+    for (unsigned va : {0x4D3E10u, basic_path_reuse_hook + 7u, basic_path_store_hook + 9u})
+        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 40)),
+                "modified basic path code did not disable just the long route cache");
     auto const vtable_patch = inspect_cfg(defaults, 0x7F5C70u, true);
     Require(!vtable_patch.stable && vtable_patch.fast_sort_y && vtable_patch.layer_sort,
             "unrelated vtable edit changed the Sort_Y gate or bypassed the scorer guard");
@@ -2461,7 +2649,8 @@ void RetailBenchmark(const fs::path &path) {
     Require(combat_gated.fast_blitters && combat_gated.fast_buffer_clear && !combat_gated.detach_anim_fast
             && !combat_gated.detach_object_fast && !combat_gated.fast_vector_find && combat_gated.fast_dirty_area
             && combat_gated.parallel_blit_queue && combat_gated.fast_lasers
-            && combat_gated.fast_radar && combat_gated.fx_overdraw_dedup && combat_gated.fast_alpha_shapes,
+            && combat_gated.fast_radar && combat_gated.fx_overdraw_dedup && combat_gated.fast_alpha_shapes
+            && combat_gated.fast_hier_path && combat_gated.long_route_cache,
             "combat INI gating mismatch");
 
     PluginSettings no_render{};
@@ -2470,7 +2659,8 @@ void RetailBenchmark(const fs::path &path) {
     Require(!render_gated.fast_blitters && !render_gated.fast_buffer_clear && render_gated.detach_anim_fast
             && render_gated.detach_object_fast && render_gated.fast_vector_find && !render_gated.fast_dirty_area
             && !render_gated.parallel_blit_queue && !render_gated.fast_lasers
-            && !render_gated.fast_radar && !render_gated.fx_overdraw_dedup && !render_gated.fast_alpha_shapes,
+            && !render_gated.fast_radar && !render_gated.fx_overdraw_dedup && !render_gated.fast_alpha_shapes
+            && render_gated.fast_hier_path && render_gated.long_route_cache,
             "render INI gating mismatch");
     no_render.enable_combat = false;
     no_render.enable_parallel_sight = false;
@@ -2481,6 +2671,7 @@ void RetailBenchmark(const fs::path &path) {
             && !gated.bullet_create_fast && !gated.infantry_draw_fast && !gated.zone_filter
             && gated.reveal_area1 && gated.reveal_area3 && gated.unlimited_control && gated.unlimited_select
             && gated.arcing_fix && gated.fast_walk_fix && !gated.ground_frame_cache && gated.smooth_path_budget
+            && gated.fast_hier_path && gated.long_route_cache
             && !gated.ground_spiral_fast && !gated.ground_tile_cache
             && !gated.fast_blitters && !gated.detach_anim_fast && !gated.fast_buffer_clear
             && !gated.detach_object_fast && !gated.fast_vector_find && !gated.fast_dirty_area && !gated.parallel_blit_queue
@@ -2591,7 +2782,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         return off < nt->OptionalHeader.SizeOfImage && len <= nt->OptionalHeader.SizeOfImage - off
             && !std::memcmp(p, expected, len);
     };
-    std::uint64_t found = 0;
+    std::bitset<std::size(signatures)> found;
     unsigned hosts = 0;
     auto sections = IMAGE_FIRST_SECTION(nt);
     for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
@@ -2628,9 +2819,9 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
                 } else {
                     Require(hook(&regs) == 0, "hook touched non-game process");
                 }
-                std::uint64_t const bit = 1ull << (sig - signatures);
-                Require(!(found & bit), "duplicate hook");
-                found |= bit;
+                auto const index = static_cast<std::size_t>(sig - signatures);
+                Require(!found.test(index), "duplicate hook");
+                found.set(index);
                 for (auto v : protected_sites)
                     Require(h.hook_addr >= v.end || h.hook_addr + h.hook_size <= v.begin, "hook collision");
             } else {
@@ -2640,8 +2831,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
             }
         }
     }
-    constexpr std::uint64_t expected_mask = (1ull << std::size(signatures)) - 1ull;
-    Require(found == expected_mask && hosts == 1, "missing Syringe sections or descriptors");
+    Require(found.all() && hosts == 1, "missing Syringe sections or descriptors");
     for (auto name : {"ESPModification", "ZFPreservation", "ReladdrInstructionFixup"}) {
         auto flag = reinterpret_cast<const bool *>(GetProcAddress(handle, name));
         Require(flag && !*flag, "loader feature flag missing or preset");
@@ -2704,7 +2894,8 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         expected.detach_object_fast = expected.fast_dirty_area = true;
         expected.parallel_blit_queue = expected.fast_lasers = expected.fast_radar = expected.fx_overdraw_dedup = true;
         expected.fast_alpha_shapes = expected.fast_vector_find = true;
-        Require(expected.Mask() == 0x7FFFFFFFFDull && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
+        expected.fast_hier_path = expected.long_route_cache = true;
+        Require(expected.Mask() == 0x1FFFFFFFFFDull && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
                 "DLL MTSyringeInspectModule disabled retail gamemd.exe features");
         for (const auto &ext : external_dlls) {
             Require(fs::exists(ext), "external Syringe plugin DLL not found");
@@ -2762,6 +2953,8 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         check_gate(L"EnableFxOverdrawDedup", 36);
         check_gate(L"EnableFastAlphaShapes", 37);
         check_gate(L"EnableFastVectorFind", 38);
+        check_gate(L"EnableFastHierPath", 39);
+        check_gate(L"EnableLongRouteCache", 40);
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"true", L".\\RA2MD.INI") != FALSE
                 && WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"false", L".\\RA2ModernMT.ini") != FALSE,
                 "arcing fix INI writes failed");
@@ -2783,6 +2976,7 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         FastVectorFind();
         FastBuildingAnimFind();
         AntiStutterBudgetAndCache();
+        PathCaches();
         Presentation();
         DirtyAreas();
         SurfaceBlitAndFill();
