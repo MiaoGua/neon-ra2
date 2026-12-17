@@ -57,3 +57,5 @@
 4BA770 = MTAutoFlushLine, 7
 4BDF00 = MTFastRGBLine, 7
 6551C0 = MTRadarBackground, 6
+421579 = MTAlphaShapeDraw, 5
+4E0550 = MTVectorFindPtr, 6

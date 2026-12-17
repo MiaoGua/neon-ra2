@@ -413,6 +413,47 @@ void Targeting() {
     MTRuntime::Shutdown();
 }
 
+void FastVectorFind() {
+    constexpr std::uint32_t target = 0x89ABCDEFu;
+    Require(FastFindPtr32(nullptr, 0, target) == -1, "FastFindPtr32 matched an empty vector");
+    for (int count = 1; count <= 25; ++count) {
+        std::uint32_t vec[26]{};
+        vec[count] = target;
+        Require(FastFindPtr32(vec, count, target) == -1, "FastFindPtr32 matched beyond the active count");
+        vec[count] = 0;
+        for (int i = 0; i < count; ++i) {
+            vec[i] = target;
+            Require(FastFindPtr32(vec, count, target) == i, "FastFindPtr32 missed a single match");
+            for (int j = i + 1; j < count; ++j) {
+                vec[j] = target;
+                Require(FastFindPtr32(vec, count, target) == i, "FastFindPtr32 returned a later duplicate");
+                vec[j] = 0;
+            }
+            vec[i] = 0;
+        }
+    }
+}
+
+void FastBuildingAnimFind() {
+    constexpr std::uint32_t target = 0x89ABCDEFu;
+    alignas(std::uint32_t) unsigned char bldg[0x600]{};
+    Require(!FastFindBuildingAnim32(bldg, target), "FastFindBuildingAnim32 matched a zero-filled building");
+    auto check_offset = [&](int offset, bool expected) {
+        std::memcpy(bldg + offset, &target, sizeof(target));
+        if (FastFindBuildingAnim32(bldg, target) != expected) {
+            char message[96];
+            std::snprintf(message, sizeof(message), "FastFindBuildingAnim32 expected %s at offset 0x%X",
+                          expected ? "a match" : "no match", unsigned(offset));
+            throw std::runtime_error(message);
+        }
+        std::memset(bldg + offset, 0, sizeof(target));
+    };
+    for (int offset : {0x12C, 0x130, 0x1D4, 0x2C8, 0x548}) check_offset(offset, true);
+    for (int i = 0; i < 21; ++i) check_offset(0x55C + i * 4, true);
+    for (int j = 0; j < 8; ++j) check_offset(0x5C8 + j * 4, true);
+    for (int offset : {0x128, 0x544, 0x558, 0x5B0, 0x5C4, 0x5E8}) check_offset(offset, false);
+}
+
 void AntiStutterBudgetAndCache() {
     PluginSettings const defaults{};
     Require(defaults.path_budget_us == 3000 && defaults.path_min_quota == 12, "path budget defaults changed");
@@ -740,6 +781,22 @@ void SurfaceBlitAndFill() {
     Require(BlitClip(d, {0, 0, 18, 15}, s, {0, 0, 24, 24}), "valid unscaled BlitClip rejected");
     Require(d.x == 0 && d.y == 0 && d.width == 16 && d.height == 14 && s.x == 6 && s.y == 5, "BlitClip coordinates wrong");
 
+    for (int bpp : {1, 2}) {
+        for (int width : {1, 7, 9, 31}) {
+            constexpr int height = 5;
+            int const pitch = width * bpp + 6;
+            std::uint16_t const value = bpp == 1 ? 0x7E : 0x5A3C;
+            std::vector<unsigned char> actual(height * pitch, 0xA5);
+            auto expected = actual;
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x)
+                    std::memcpy(expected.data() + y * pitch + x * bpp, &value, bpp);
+            }
+            FastFillRowsSerial(actual.data(), pitch, width, height, bpp, value);
+            Require(actual == expected, "FastFillRowsSerial changed a fill value or pitch padding");
+        }
+    }
+
     MTRuntime::Configure(4, true, false);
     auto parallel = [](int h, auto work) {
         MTRuntime::Parallel_For(h, 32, [&](int y0, int y1, int) { work(y0, y1); });
@@ -785,6 +842,63 @@ void SurfaceBlitAndFill() {
         Require(dst8[y * 1040 + 1024] == 0x11, "8-bit fill overwrote stride padding");
     }
     MTRuntime::Shutdown();
+}
+
+void FastAlphaShapeDraw16BitExact() {
+    std::vector<unsigned char> brightness_table(256 * 256), grid(256 * 256);
+    std::vector<std::uint16_t> alpha(grid.size() + 4, 0xA5A5);
+    for (int p = 0; p < 256; ++p) {
+        for (int a = 0; a < 256; ++a) {
+            int const i = (p << 8) + a;
+            brightness_table[i] = static_cast<unsigned char>(std::min(255, (p * a) / 127));
+            grid[i] = static_cast<unsigned char>(p);
+            alpha[i] = static_cast<std::uint16_t>(a);
+        }
+    }
+
+    auto check = [&](int width, int height, int shape_skip, int alpha_skip,
+                     const std::vector<unsigned char> &shape, std::vector<std::uint16_t> ring, int start) {
+        auto expected = ring;
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                int const p = shape[y * (width + shape_skip) + x];
+                auto &a = expected[(start + y * (width + alpha_skip) + x) % ring.size()];
+                a = brightness_table[(p << 8) + a];
+            }
+        }
+
+        auto const a_end = reinterpret_cast<std::uintptr_t>(ring.data() + ring.size());
+        auto const a_size = ring.size() * sizeof(std::uint16_t);
+        FastAlphaShapeDraw16(ring.data() + start, shape.data(), width, height, shape_skip, alpha_skip,
+                             a_end, a_size, brightness_table.data());
+        auto const diff = std::mismatch(ring.begin(), ring.end(), expected.begin());
+        if (diff.first != ring.end()) {
+            char message[160];
+            std::snprintf(message, sizeof(message),
+                "FastAlphaShapeDraw16 width=%d start=%d index=%td got=%u expected=%u",
+                width, start, diff.first - ring.begin(), unsigned(*diff.first), unsigned(*diff.second));
+            throw std::runtime_error(message);
+        }
+    };
+    check(256, 256, 0, 0, grid, alpha, 0);
+
+    constexpr int height = 6, shape_skip = 3, alpha_skip = 5;
+    for (int width : {1, 7, 15, 29}) {
+        int const count = height * (width + alpha_skip) + 4;
+        std::vector<std::uint16_t> ring(count);
+        for (int i = 0; i < count; ++i) ring[i] = static_cast<std::uint16_t>((53 * i + 17) & 255);
+        std::vector<unsigned char> shape(height * (width + shape_skip), 0xE3);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                bool const neutral = y == 2 || (y == 3 && x < 16) || (y == 4 && x >= 8 && x < 16);
+                shape[y * (width + shape_skip) + x] =
+                    neutral ? 127 : static_cast<unsigned char>(37 * x + 61 * y + 11);
+            }
+        }
+        // Alpha can wrap within a row, during its padding or exactly at the next row.
+        for (int start : {0, count - 1, count - width - 2, count - width - alpha_skip})
+            check(width, height, shape_skip, alpha_skip, shape, ring, start);
+    }
 }
 
 void FastBlittersBitExact() {
@@ -1397,6 +1511,21 @@ void RadarDirtyCells() {
     }
 }
 
+void BlitQueueTargetIsolation() {
+    ParallelBlitQueue queue;
+    constexpr int height = 128, stride = 32;
+    std::array<unsigned char, (height + 2) * stride> storage{};
+    auto *base = storage.data() + stride;
+    queue.BeginPass(base, height, stride, 0x12340000u);
+    Require(queue.TargetSurface() == 0x12340000u, "queue lost the target surface");
+    Require(queue.PointerInTarget(base) && queue.PointerInTarget(base + height * stride - 1),
+            "queue excluded the first or last target byte");
+    Require(!queue.PointerInTarget(base - 1) && !queue.PointerInTarget(base + height * stride),
+            "queue accepted a byte outside the target");
+    queue.EndPass();
+    Require(queue.TargetSurface() == 0, "ended queue retained its target surface");
+}
+
 void BlitQueueBounds() {
     ParallelBlitQueue queue;
     constexpr int w = 1024, h = 128, stride = w * 2;
@@ -1896,9 +2025,11 @@ constexpr Signature signatures[] = {
     {auto_flush_fill_hook, 6, "MTAutoFlushFill", {0x81, 0xEC, 0xB4, 0x00, 0x00, 0x00}},
     {auto_flush_line_hook, 7, "MTAutoFlushLine", {0x83, 0xEC, 0x0C, 0x53, 0x55, 0x56, 0x57}},
     {fast_rgb_line_hook, 7, "MTFastRGBLine", {0x83, 0xEC, 0x6C, 0x53, 0x55, 0x56, 0x57}},
-    {radar_background_hook, 6, "MTRadarBackground", {0x53, 0x56, 0x8B, 0x5C, 0x24, 0x0C}}
+    {radar_background_hook, 6, "MTRadarBackground", {0x53, 0x56, 0x8B, 0x5C, 0x24, 0x0C}},
+    {alpha_shape_draw_hook, 5, "MTAlphaShapeDraw", {0x8B, 0x59, 0x28, 0x2B, 0xD5}},
+    {vector_find_ptr_hook, 6, "MTVectorFindPtr", {0x8B, 0x51, 0x10, 0x33, 0xC0, 0x56}}
 };
-static_assert(std::size(signatures) == 58);
+static_assert(std::size(signatures) == 60);
 
 struct Interval { unsigned begin, end; };
 constexpr Interval protected_sites[] = {
@@ -2101,6 +2232,9 @@ std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
         check_return(0x65523Eu, {0xC6, 0x87, 0xD9, 0x14, 0x00, 0x00, 0x01},
                      "MTRadarBackground redraw flag store at 0x14D9 differs");
         check_return(0x655248u, {0xC2, 0x04, 0x00}, "MTRadarBackground return instructions differ");
+        check_return(0x421690u, {0x8B, 0x5C, 0x24, 0x28, 0xA1, 0x00, 0xA1, 0x88, 0x00},
+                     "MTAlphaShapeDraw return instructions differ");
+        check_return(0x4E0573u, {0xC2, 0x04, 0x00}, "MTVectorFindPtr return instructions differ");
         std::uint32_t hash = 2166136261u;
         for (unsigned i = 0; i < s.Misc.VirtualSize; ++i)
             hash = (hash ^ static_cast<unsigned char>(file[s.PointerToRawData + i])) * 16777619u;
@@ -2146,7 +2280,8 @@ void CheckPatchedRetail(const void *mapped, const IMAGE_SECTION_HEADER &section,
             && paths.ground_spiral_fast && paths.ground_tile_cache
             && paths.fast_blitters && paths.detach_anim_fast && paths.fast_buffer_clear
             && paths.detach_object_fast && paths.fast_dirty_area
-            && paths.parallel_blit_queue && paths.fast_lasers && paths.fast_radar && paths.fx_overdraw_dedup,
+            && paths.parallel_blit_queue && paths.fast_lasers && paths.fast_radar && paths.fx_overdraw_dedup
+            && paths.fast_alpha_shapes && paths.fast_vector_find,
             ("InspectRetail disabled required features with " + label).c_str());
 }
 
@@ -2197,8 +2332,8 @@ void RetailBenchmark(const fs::path &path) {
             && original_paths.fast_blitters && original_paths.detach_anim_fast && original_paths.fast_buffer_clear
             && original_paths.detach_object_fast && original_paths.fast_dirty_area
             && original_paths.parallel_blit_queue && original_paths.fast_lasers
-            && original_paths.fast_radar && original_paths.fx_overdraw_dedup
-            && !original_paths.owner_check, "retail paths disabled");
+            && original_paths.fast_radar && original_paths.fx_overdraw_dedup && original_paths.fast_alpha_shapes
+            && original_paths.fast_vector_find && !original_paths.owner_check, "retail paths disabled");
     Require(hooked_paths.stable && hooked_paths.whole_loop && hooked_paths.sidebar
             && hooked_paths.dsurface_blit && hooked_paths.xsurface_blit && hooked_paths.xsurface_fill
             && hooked_paths.voxel_cache && hooked_paths.layer_sort && hooked_paths.fast_sort_y
@@ -2211,9 +2346,10 @@ void RetailBenchmark(const fs::path &path) {
             && hooked_paths.fast_blitters && hooked_paths.detach_anim_fast && hooked_paths.fast_buffer_clear
             && hooked_paths.detach_object_fast && hooked_paths.fast_dirty_area
             && hooked_paths.parallel_blit_queue && hooked_paths.fast_lasers
-            && hooked_paths.fast_radar && hooked_paths.fx_overdraw_dedup,
+            && hooked_paths.fast_radar && hooked_paths.fx_overdraw_dedup && hooked_paths.fast_alpha_shapes
+            && hooked_paths.fast_vector_find,
             "installed Syringe hook bytes invalidated InspectRetail split hashes");
-    Require(original_paths.Mask() == 0x1FFFFFFFFDull && original_paths.Mask() == hooked_paths.Mask(),
+    Require(original_paths.Mask() == 0x7FFFFFFFFDull && original_paths.Mask() == hooked_paths.Mask(),
             "default retail feature mask changed after installing hooks");
     for (unsigned va : {0x5190DFu, infantry_draw_hook + 6u, 0x519291u})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 18)),
@@ -2251,11 +2387,14 @@ void RetailBenchmark(const fs::path &path) {
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 30)),
                 "modified buffer clear code did not disable just the fast buffer clears");
     for (unsigned va : {0x5F5230u, 0x65AAC0u, 0x51AA10u, 0x7446E0u, 0x44E8F0u, 0x425150u,
-                        0x4684E0u, 0x71CFD0u, 0x62FE90u, 0x7077C0u, 0x707A46u, 0x707A51u,
+                        0x71CFD0u, 0x62FE90u, 0x7077C0u, 0x707A46u, 0x707A51u,
                         0x707B08u, 0x707B0Fu, 0x707B18u, 0x707B1Fu, 0x707CADu, 0x4D9960u,
                         0x4D99A9u, 0x4D99B0u, 0x4D9A82u, 0x4D9A89u, 0x4D9BF4u})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 31)),
                 "modified object detach code did not disable just the object filter");
+    for (unsigned va = 0x4684F7u; va <= 0x4684FCu; ++va)
+        Require(inspect_cfg(defaults, va, true).detach_object_fast,
+                "MOTrainer_MissilePointerExpired disabled fast object detach");
     for (unsigned va : {0x707A47u, 0x707A50u, 0x707B09u, 0x707B0Eu, 0x707B19u, 0x707B1Eu,
                         0x4D99AAu, 0x4D99AFu, 0x4D9A83u, 0x4D9A88u})
         Require(inspect_cfg(defaults, va).Mask() == original_paths.Mask(),
@@ -2277,6 +2416,14 @@ void RetailBenchmark(const fs::path &path) {
     for (unsigned va : {radar_background_hook + 6u, 0x655248u, 0x655249u})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 35)),
                 "modified radar code did not disable just the radar path");
+    for (unsigned va : {0x421534u, alpha_shape_draw_hook + 5u, 0x421698u})
+        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 37)),
+                "modified alpha shape code did not disable just the alpha shape path");
+    Require(inspect_cfg(defaults, 0x42152Cu, true).fast_alpha_shapes,
+            "Ares hook disabled fast alpha shapes");
+    for (unsigned va : {vector_find_ptr_hook + 6u, 0x4E0575u})
+        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 38)),
+                "modified vector search code did not disable just the fast vector find path");
     auto const vtable_patch = inspect_cfg(defaults, 0x7F5C70u, true);
     Require(!vtable_patch.stable && vtable_patch.fast_sort_y && vtable_patch.layer_sort,
             "unrelated vtable edit changed the Sort_Y gate or bypassed the scorer guard");
@@ -2312,18 +2459,18 @@ void RetailBenchmark(const fs::path &path) {
     no_combat.enable_combat = false;
     auto const combat_gated = inspect_cfg(no_combat, 0);
     Require(combat_gated.fast_blitters && combat_gated.fast_buffer_clear && !combat_gated.detach_anim_fast
-            && !combat_gated.detach_object_fast && combat_gated.fast_dirty_area
+            && !combat_gated.detach_object_fast && !combat_gated.fast_vector_find && combat_gated.fast_dirty_area
             && combat_gated.parallel_blit_queue && combat_gated.fast_lasers
-            && combat_gated.fast_radar && combat_gated.fx_overdraw_dedup,
+            && combat_gated.fast_radar && combat_gated.fx_overdraw_dedup && combat_gated.fast_alpha_shapes,
             "combat INI gating mismatch");
 
     PluginSettings no_render{};
     no_render.enable_render = false;
     auto const render_gated = inspect_cfg(no_render, 0);
     Require(!render_gated.fast_blitters && !render_gated.fast_buffer_clear && render_gated.detach_anim_fast
-            && render_gated.detach_object_fast && !render_gated.fast_dirty_area
+            && render_gated.detach_object_fast && render_gated.fast_vector_find && !render_gated.fast_dirty_area
             && !render_gated.parallel_blit_queue && !render_gated.fast_lasers
-            && !render_gated.fast_radar && !render_gated.fx_overdraw_dedup,
+            && !render_gated.fast_radar && !render_gated.fx_overdraw_dedup && !render_gated.fast_alpha_shapes,
             "render INI gating mismatch");
     no_render.enable_combat = false;
     no_render.enable_parallel_sight = false;
@@ -2336,8 +2483,8 @@ void RetailBenchmark(const fs::path &path) {
             && gated.arcing_fix && gated.fast_walk_fix && !gated.ground_frame_cache && gated.smooth_path_budget
             && !gated.ground_spiral_fast && !gated.ground_tile_cache
             && !gated.fast_blitters && !gated.detach_anim_fast && !gated.fast_buffer_clear
-            && !gated.detach_object_fast && !gated.fast_dirty_area && !gated.parallel_blit_queue
-            && !gated.fast_lasers && !gated.fast_radar && !gated.fx_overdraw_dedup,
+            && !gated.detach_object_fast && !gated.fast_vector_find && !gated.fast_dirty_area && !gated.parallel_blit_queue
+            && !gated.fast_lasers && !gated.fast_radar && !gated.fx_overdraw_dedup && !gated.fast_alpha_shapes,
             "subsystem INI gating mismatch");
 
     using Unit = MockRetailTechno;
@@ -2556,7 +2703,8 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         expected.fast_blitters = expected.detach_anim_fast = expected.fast_buffer_clear = true;
         expected.detach_object_fast = expected.fast_dirty_area = true;
         expected.parallel_blit_queue = expected.fast_lasers = expected.fast_radar = expected.fx_overdraw_dedup = true;
-        Require(expected.Mask() == 0x1FFFFFFFFDull && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
+        expected.fast_alpha_shapes = expected.fast_vector_find = true;
+        Require(expected.Mask() == 0x7FFFFFFFFDull && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
                 "DLL MTSyringeInspectModule disabled retail gamemd.exe features");
         for (const auto &ext : external_dlls) {
             Require(fs::exists(ext), "external Syringe plugin DLL not found");
@@ -2577,6 +2725,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         no_render_expected.fast_blitters = no_render_expected.fast_buffer_clear = no_render_expected.fast_dirty_area = false;
         no_render_expected.parallel_blit_queue = no_render_expected.fx_overdraw_dedup = false;
         no_render_expected.fast_lasers = no_render_expected.fast_radar = false;
+        no_render_expected.fast_alpha_shapes = false;
         no_render_expected.bullet_voxel_cache = no_render_expected.ionblast_draw = no_render_expected.infantry_draw_fast = false;
         Require((no_render_expected.Mask() & (1u << 17)) != 0
                 && inspect_mod(mapped_base, disk_bytes) == no_render_expected.Mask(),
@@ -2611,6 +2760,8 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         check_gate(L"EnableFastLasers", 34);
         check_gate(L"EnableFastRadar", 35);
         check_gate(L"EnableFxOverdrawDedup", 36);
+        check_gate(L"EnableFastAlphaShapes", 37);
+        check_gate(L"EnableFastVectorFind", 38);
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"true", L".\\RA2MD.INI") != FALSE
                 && WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"false", L".\\RA2ModernMT.ini") != FALSE,
                 "arcing fix INI writes failed");
@@ -2629,12 +2780,16 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
 int __cdecl wmain(int argc, wchar_t **argv) {
     try {
         Targeting();
+        FastVectorFind();
+        FastBuildingAnimFind();
         AntiStutterBudgetAndCache();
         Presentation();
         DirtyAreas();
         SurfaceBlitAndFill();
         FastBlittersBitExact();
+        FastAlphaShapeDraw16BitExact();
         FastRGBLineBitExact();
+        BlitQueueTargetIsolation();
         BlitQueueBounds();
         ParallelBlitQueueBitExact();
         FxOverdrawLimits();

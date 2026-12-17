@@ -12,6 +12,9 @@
 #include <cstring>
 #include <deque>
 #include <emmintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #include <optional>
 #include <vector>
 
@@ -120,6 +123,8 @@ inline constexpr std::uint32_t auto_flush_fill_hook = 0x4BB620u;
 inline constexpr std::uint32_t auto_flush_line_hook = 0x4BA770u;
 inline constexpr std::uint32_t fast_rgb_line_hook = 0x4BDF00u;
 inline constexpr std::uint32_t radar_background_hook = 0x6551C0u;
+inline constexpr std::uint32_t alpha_shape_draw_hook = 0x421579u;
+inline constexpr std::uint32_t vector_find_ptr_hook = 0x4E0550u;
 
 inline constexpr std::uint32_t retail_image_base = 0x00400000;
 inline constexpr std::uint32_t retail_min_image_size = 0x00793000;
@@ -202,6 +207,8 @@ struct PluginSettings {
     bool enable_fast_lasers = true;
     bool enable_fast_radar = true;
     bool enable_fx_overdraw_dedup = true;
+    bool enable_fast_alpha_shapes = true;
+    bool enable_fast_vector_find = true;
 
     bool EffectiveTargeting() const { return enable_combat && targeting; }
     bool EffectiveOwnerCheck() const { return EffectiveTargeting() && owner_check; }
@@ -234,6 +241,8 @@ struct PluginSettings {
     bool EffectiveFastLasers() const { return enable_render && enable_fast_lasers; }
     bool EffectiveFastRadar() const { return enable_render && enable_fast_radar; }
     bool EffectiveFxOverdrawDedup() const { return enable_render && fast_blitters && enable_fx_overdraw_dedup; }
+    bool EffectiveFastAlphaShapes() const { return enable_render && enable_fast_alpha_shapes; }
+    bool EffectiveFastVectorFind() const { return enable_combat && enable_fast_vector_find; }
 };
 
 struct RetailPaths {
@@ -261,6 +270,8 @@ struct RetailPaths {
     bool fast_lasers = false;
     bool fast_radar = false;
     bool fx_overdraw_dedup = false;
+    bool fast_alpha_shapes = false;
+    bool fast_vector_find = false;
 
     bool AnyParallel() const {
         return whole_loop || sidebar || dsurface_blit || xsurface_blit || xsurface_fill
@@ -286,7 +297,8 @@ struct RetailPaths {
             | (std::uint64_t(fast_buffer_clear) << 30) | (std::uint64_t(detach_object_fast) << 31)
             | (std::uint64_t(fast_dirty_area) << 32) | (std::uint64_t(parallel_blit_queue) << 33)
             | (std::uint64_t(fast_lasers) << 34) | (std::uint64_t(fast_radar) << 35)
-            | (std::uint64_t(fx_overdraw_dedup) << 36);
+            | (std::uint64_t(fx_overdraw_dedup) << 36) | (std::uint64_t(fast_alpha_shapes) << 37)
+            | (std::uint64_t(fast_vector_find) << 38);
     }
 };
 
@@ -368,7 +380,6 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(0x7446E0u, 0x744718u) == 0xEFCEC6D6u
         && span(0x44E8F0u, 0x44EB08u) == 0x4539A713u
         && span(0x425150u, 0x4251E7u) == 0xEB2F6B06u
-        && span(0x4684E0u, 0x468668u) == 0x90801821u
         && span(0x71CFD0u, 0x71CFFAu) == 0x38FC31A8u
         && span(0x62FE90u, 0x62FF1Fu) == 0x06EC2FF3u
         // Ares 3.0 can hook three sites in Techno::Detach and two in Foot::Detach.
@@ -463,6 +474,10 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
     p.fast_lasers = s.EffectiveFastLasers() && span(fast_rgb_line_hook + 7, 0x4BE9B7u) == 0x2D8AA7B7u;
     p.fast_radar = s.EffectiveFastRadar() && span(radar_background_hook + 6, 0x65524Au) == 0xFE15D9F4u;
     p.fx_overdraw_dedup = p.fast_blitters && s.EffectiveFxOverdrawDedup();
+    p.fast_alpha_shapes = s.EffectiveFastAlphaShapes()
+        && span(0x421534u, alpha_shape_draw_hook) == 0xF17788FBu
+        && span(alpha_shape_draw_hook + 5, 0x421699u) == 0x91524D7Au;
+    p.fast_vector_find = s.EffectiveFastVectorFind() && span(vector_find_ptr_hook + 6, 0x4E0576u) == 0x7EC09A71u;
     return p;
 }
 
@@ -1429,6 +1444,21 @@ inline void FillRow16(unsigned char *dst, int count, std::uint16_t value) {
     }
 }
 
+inline bool FastFillRowsSerial(unsigned char *dst, int pitch, int width, int height, int bpp, int color) {
+    if (!dst || width <= 0 || width > 65536 || height <= 0 || height > 65536
+        || (bpp != 1 && bpp != 2) || pitch < width * bpp) return false;
+    auto const row_bytes = static_cast<std::size_t>(width * bpp);
+    auto const span = static_cast<std::uint64_t>(height - 1) * pitch + row_bytes;
+    if (span > UINTPTR_MAX - reinterpret_cast<std::uintptr_t>(dst)) return false;
+
+    for (int y = 0; y < height; ++y) {
+        auto *row = dst + static_cast<std::size_t>(y) * pitch;
+        if (bpp == 1) std::memset(row, color, row_bytes);
+        else FillRow16(row, width, static_cast<std::uint16_t>(color));
+    }
+    return true;
+}
+
 template<class Parallel>
 inline void FastFill16(std::uint16_t *dst, int count, std::uint16_t value, Parallel parallel) {
     if (!dst || count <= 0) return;
@@ -1488,6 +1518,112 @@ inline std::uint16_t *WrapBuf16(std::uint16_t *p, std::uintptr_t end_addr, std::
         p = reinterpret_cast<std::uint16_t *>(reinterpret_cast<std::uintptr_t>(p) - byte_size);
     }
     return p;
+}
+
+inline void FastAlphaShapeDraw16(std::uint16_t *alphaptr, const unsigned char *shapeptr,
+                                 int width, int height, int shape_skip, int alpha_skip,
+                                 std::uintptr_t a_end, std::size_t a_size, const unsigned char *brightness_table) {
+    if (!alphaptr || !shapeptr || width <= 0 || height <= 0 || !a_end || !a_size) return;
+    auto draw_pixel = [](std::uint16_t &a, unsigned char p, const unsigned char *table) {
+        if (p == 127 && a <= 255) return;
+        if (table) a = table[(unsigned(p) << 8) + a];
+        else a = static_cast<std::uint16_t>(std::min(255, int(p) * int(a) / 127));
+    };
+
+    auto const start = reinterpret_cast<std::uintptr_t>(alphaptr);
+    auto const pitch = static_cast<std::uint64_t>(width) + alpha_skip;
+    if (alpha_skip >= 0 && start < a_end && (std::uint64_t(height) * pitch + 2u) * 2u < a_end - start) {
+        __m128i const zero = _mm_setzero_si128();
+        __m128i const neutral = _mm_set1_epi8(127);
+        __m128i const reciprocal = _mm_set1_epi16(static_cast<short>(0x8103));
+        __m128i const limit = _mm_set1_epi16(255);
+        for (int y = 0; y < height; ++y) {
+            int x = 0;
+            for (; width - x >= 8; x += 8) {
+                __m128i const s8 = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(shapeptr + x));
+                __m128i const eq = _mm_cmpeq_epi8(s8, neutral);
+                if ((_mm_movemask_epi8(eq) & 0xFF) == 0xFF) continue;
+
+                auto *out = reinterpret_cast<__m128i *>(alphaptr + x);
+                __m128i const a16 = _mm_loadu_si128(out);
+                if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_srli_epi16(a16, 8), zero)) == 0xFFFF) {
+                    __m128i const p16 = _mm_unpacklo_epi8(s8, zero);
+                    __m128i const prod = _mm_mullo_epi16(p16, a16);
+                    __m128i const q = _mm_srli_epi16(_mm_mulhi_epu16(prod, reciprocal), 6);
+                    _mm_storeu_si128(out, _mm_min_epi16(q, limit));
+                } else {
+                    for (int i = x; i < x + 8; ++i) draw_pixel(alphaptr[i], shapeptr[i], brightness_table);
+                }
+            }
+            for (; x < width; ++x) draw_pixel(alphaptr[x], shapeptr[x], brightness_table);
+            if (y + 1 < height) {
+                shapeptr = shapeptr + width + shape_skip;
+                alphaptr = alphaptr + width + alpha_skip;
+            }
+        }
+        return;
+    }
+
+    alphaptr = WrapBuf16(alphaptr, a_end, a_size);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            draw_pixel(*alphaptr, *shapeptr++, nullptr);
+            alphaptr = WrapBuf16(alphaptr + 1, a_end, a_size);
+        }
+        alphaptr = WrapBuf16(alphaptr + alpha_skip, a_end, a_size);
+        if (y + 1 < height) shapeptr += shape_skip;
+    }
+}
+
+// Returns the index of the lowest set bit in a nonzero mask.
+inline int FastCtz32(unsigned mask) {
+#ifdef _MSC_VER
+    unsigned long idx;
+    _BitScanForward(&idx, mask);
+    return static_cast<int>(idx);
+#else
+    return std::countr_zero(mask);
+#endif
+}
+
+inline int FastFindPtr32(const std::uint32_t *vec, int count, std::uint32_t target) {
+    __m128i const needle = _mm_set1_epi32(static_cast<int>(target));
+    int i = 0;
+    for (; count - i >= 8; i += 8) {
+        __m128i const v0 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(vec + i)), needle);
+        __m128i const v1 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(vec + i + 4)), needle);
+        if (_mm_movemask_epi8(_mm_or_si128(v0, v1)) != 0) {
+            unsigned const m0 = _mm_movemask_epi8(v0);
+            if (m0) return i + (FastCtz32(m0) >> 2);
+            return i + 4 + (FastCtz32(_mm_movemask_epi8(v1)) >> 2);
+        }
+    }
+    for (; i < count; ++i) {
+        if (vec[i] == target) return i;
+    }
+    return -1;
+}
+
+inline bool FastFindBuildingAnim32(const unsigned char *bldg, std::uint32_t target) {
+    auto field = [bldg](unsigned offset) {
+        std::uint32_t value;
+        std::memcpy(&value, bldg + offset, sizeof(value));
+        return value;
+    };
+    __m128i const needle = _mm_set1_epi32(static_cast<int>(target));
+    auto match4 = [&](unsigned offset) {
+        return _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(bldg + offset)), needle);
+    };
+    int const tracked = static_cast<int>(field(0x548));
+    int const last = static_cast<int>(field(0x5AC));
+    __m128i const singles = _mm_cmpeq_epi32(_mm_setr_epi32(tracked, last, tracked, last), needle);
+    __m128i const anims0 = _mm_or_si128(match4(0x55C), match4(0x56C));
+    __m128i const anims1 = _mm_or_si128(match4(0x57C), match4(0x58C));
+    __m128i const anims2 = _mm_or_si128(match4(0x59C), singles);
+    __m128i const fires = _mm_or_si128(match4(0x5C8), match4(0x5D8));
+    __m128i const matches = _mm_or_si128(_mm_or_si128(anims0, anims1), _mm_or_si128(anims2, fires));
+    if (_mm_movemask_epi8(matches) != 0) return true;
+    return field(0x12C) == target || field(0x130) == target || field(0x1D4) == target || field(0x2C8) == target;
 }
 
 namespace blit_detail {
@@ -1578,8 +1714,13 @@ inline __m128i ShapeDepth8(const signed char *zs, __m128i zmin_v) {
 }
 
 template<Color Mode, int Pct>
-inline void Paint8(std::uint16_t *dst, const unsigned char *src, __m128i pass,
-                   const std::uint16_t *xlat, __m128i mask, const AlphaRow &alpha) {
+#ifdef _MSC_VER
+__forceinline
+#else
+inline
+#endif
+void Paint8(std::uint16_t *dst, const unsigned char *src, __m128i pass,
+            const std::uint16_t *xlat, __m128i mask, const AlphaRow &alpha) {
     int const lanes = _mm_movemask_epi8(pass);
     if (!lanes) return;
     auto *out = reinterpret_cast<__m128i *>(dst);
@@ -1588,36 +1729,40 @@ inline void Paint8(std::uint16_t *dst, const unsigned char *src, __m128i pass,
         __m128i const dark = _mm_and_si128(_mm_srli_epi16(d, 1), mask);
         _mm_storeu_si128(out, Select8(pass, dark, d));
     } else {
-        alignas(16) std::uint16_t colors[8];
-        if constexpr (Mode == Color::Translate) {
-            WriteEight([&](int k) { colors[k] = xlat[src[k]]; });
-        } else {
-            auto const *ab = alpha.buffer.ptr;
+        auto const *ab = alpha.buffer.ptr;
+        bool zero_alpha = false;
+        unsigned base = 0;
+        if constexpr (Mode != Color::Translate) {
             __m128i const a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(ab));
-            if (_mm_movemask_epi8(_mm_cmpeq_epi16(a, _mm_setzero_si128())) == 0xFFFF) {
-                unsigned const base = alpha.lut[0];
-                WriteEight([&](int k) { colors[k] = xlat[src[k] | base]; });
-            } else if (lanes == 0xFFFF) {
-                WriteEight([&](int k) { colors[k] = xlat[src[k] | alpha.lut[ab[k]]]; });
+            zero_alpha = _mm_movemask_epi8(_mm_cmpeq_epi16(a, _mm_setzero_si128())) == 0xFFFF;
+            if (zero_alpha) base = alpha.lut[0];
+        }
+        auto fetch = [&](int k) -> std::uint16_t {
+            if constexpr (Mode == Color::Translate) {
+                return xlat[src[k]];
             } else {
-                std::memset(colors, 0, sizeof(colors));
-                for (unsigned bits = static_cast<unsigned>(lanes) & 0x5555u; bits; bits &= bits - 1) {
-                    int const k = std::countr_zero(bits) / 2;
-                    colors[k] = xlat[src[k] | alpha.lut[ab[k]]];
-                }
+                auto color = xlat[src[k] | (zero_alpha ? base : alpha.lut[ab[k]])];
+                if constexpr (Mode == Color::TintedAlpha) color |= alpha.tint;
+                return color;
+            }
+        };
+        if (lanes == 0xFFFF) {
+            if constexpr (Pct == 0) {
+                WriteEight([&](int k) { dst[k] = fetch(k); });
+            } else {
+                auto const c0 = fetch(0), c1 = fetch(1), c2 = fetch(2), c3 = fetch(3);
+                auto const c4 = fetch(4), c5 = fetch(5), c6 = fetch(6), c7 = fetch(7);
+                __m128i const s = _mm_set_epi16(c7, c6, c5, c4, c3, c2, c1, c0);
+                _mm_storeu_si128(out, Lucent8<Pct>(_mm_loadu_si128(out), s, mask));
+            }
+        } else {
+            auto const mask_scalar = static_cast<std::uint16_t>(_mm_cvtsi128_si32(mask));
+            for (unsigned bits = static_cast<unsigned>(lanes) & 0x5555u; bits; bits &= bits - 1) {
+                int const k = FastCtz32(bits) >> 1;
+                if constexpr (Pct == 0) dst[k] = fetch(k);
+                else dst[k] = Lucent<Pct>(dst[k], fetch(k), mask_scalar);
             }
         }
-        __m128i s = _mm_load_si128(reinterpret_cast<const __m128i *>(colors));
-        if constexpr (Mode == Color::TintedAlpha) {
-            s = _mm_or_si128(s, _mm_set1_epi16(static_cast<short>(alpha.tint)));
-        }
-        if constexpr (Pct != 0) {
-            __m128i const d = _mm_loadu_si128(out);
-            s = Select8(pass, Lucent8<Pct>(d, s, mask), d);
-        } else if (lanes != 0xFFFF) {
-            s = Select8(pass, s, _mm_loadu_si128(out));
-        }
-        _mm_storeu_si128(out, s);
     }
 }
 
@@ -1943,6 +2088,7 @@ class ParallelBlitQueue {
     std::vector<BlitCmd> cmds_;
     std::vector<unsigned char> scratch_;
     unsigned char *base_ = nullptr;
+    std::uintptr_t target_surface_ = 0;
     int height_ = 0, stride_ = 0, min_y_ = 0, max_y_ = 0;
     bool active_ = false;
 
@@ -2030,8 +2176,9 @@ class ParallelBlitQueue {
     }
 
 public:
-    void BeginPass(unsigned char *base, int height, int stride) {
+    void BeginPass(unsigned char *base, int height, int stride, std::uintptr_t target_surface = 0) {
         base_ = base;
+        target_surface_ = target_surface;
         height_ = height;
         stride_ = stride;
         active_ = base && height > 0 && stride > 0
@@ -2039,10 +2186,21 @@ public:
         Clear();
     }
 
-    void EndPass() { active_ = false; }
+    void EndPass() {
+        active_ = false;
+        target_surface_ = 0;
+    }
     bool Active() const { return active_; }
     bool HasPending() const { return !cmds_.empty(); }
     unsigned char *Base() const { return base_; }
+    std::uintptr_t TargetSurface() const { return active_ ? target_surface_ : 0u; }
+
+    bool PointerInTarget(const unsigned char *ptr) const {
+        auto const address = reinterpret_cast<std::uintptr_t>(ptr);
+        auto const base = reinterpret_cast<std::uintptr_t>(base_);
+        return active_ && ptr && address >= base
+            && address - base < static_cast<std::size_t>(height_) * static_cast<std::size_t>(stride_);
+    }
 
     bool TargetContains(const unsigned char *dbuffer, int dstride, int height, int &out_y0) const {
         if (!active_ || dstride != stride_ || dstride <= 0 || height <= 0 || height > height_) return false;
@@ -2885,7 +3043,7 @@ public:
                 int const zeros = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, _mm_setzero_si128()));
                 if (zeros == 0xFFFF) continue;
                 for (unsigned lanes = 0xFFFFu ^ static_cast<unsigned>(zeros); lanes; lanes &= lanes - 1) {
-                    int const i = x + std::countr_zero(lanes);
+                    int const i = x + FastCtz32(lanes);
                     out[i] = translator[pixels[i]];
                 }
             }

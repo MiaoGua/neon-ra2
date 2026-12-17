@@ -96,9 +96,11 @@ extern "C" {
         {auto_flush_fill_hook, 6, "MTAutoFlushFill"},
         {auto_flush_line_hook, 7, "MTAutoFlushLine"},
         {fast_rgb_line_hook, 7, "MTFastRGBLine"},
-        {radar_background_hook, 6, "MTRadarBackground"}
+        {radar_background_hook, 6, "MTRadarBackground"},
+        {alpha_shape_draw_hook, 5, "MTAlphaShapeDraw"},
+        {vector_find_ptr_hook, 6, "MTVectorFindPtr"}
     };
-    static_assert(std::size(MTSyringeHooks) == 58);
+    static_assert(std::size(MTSyringeHooks) == 60);
     extern __declspec(allocate(".syexe00")) const SyringeHost MTRetailHost = {0x098465B3, "gamemd"};
 }
 #pragma comment(linker, "/include:_MTSyringeHooks")
@@ -173,6 +175,8 @@ PluginSettings ReadSettings() {
     s.enable_fast_lasers = flag(L"EnableFastLasers", true);
     s.enable_fast_radar = flag(L"EnableFastRadar", true);
     s.enable_fx_overdraw_dedup = flag(L"EnableFxOverdrawDedup", true);
+    s.enable_fast_alpha_shapes = flag(L"EnableFastAlphaShapes", true);
+    s.enable_fast_vector_find = flag(L"EnableFastVectorFind", true);
     for (auto file : {mo, md, mt}) {
         s.workers = static_cast<int>(GetPrivateProfileIntW(section, L"WorkerThreads", s.workers, file));
         s.path_budget_us = static_cast<int>(GetPrivateProfileIntW(section, L"SmoothPathBudgetUs", s.path_budget_us, file));
@@ -249,6 +253,14 @@ void FlushBlitQueue() {
     });
 }
 
+void FlushIfTarget(Address surf) {
+    if (g_BlitQueue.HasPending() && surf && surf == g_BlitQueue.TargetSurface()) FlushBlitQueue();
+}
+
+void FlushIfPointer(const unsigned char *ptr) {
+    if (g_BlitQueue.HasPending() && g_BlitQueue.PointerInTarget(ptr)) FlushBlitQueue();
+}
+
 struct GroundScanGuard {
     GroundScanGuard() { g_GroundBusy = true; }
     ~GroundScanGuard() { g_GroundBusy = false; }
@@ -288,7 +300,8 @@ const RetailPaths &Features() {
             || paths.ground_frame_cache || paths.ground_spiral_fast || paths.ground_tile_cache
             || paths.smooth_path_budget || paths.fast_blitters || paths.detach_anim_fast || paths.fast_buffer_clear
             || paths.detach_object_fast || paths.fast_dirty_area || paths.parallel_blit_queue
-            || paths.fast_lasers || paths.fast_radar || paths.fx_overdraw_dedup) {
+            || paths.fast_lasers || paths.fast_radar || paths.fx_overdraw_dedup || paths.fast_alpha_shapes
+            || paths.fast_vector_find) {
             HMODULE pinned{};
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                     reinterpret_cast<LPCWSTR>(&MTSyringeHooks), &pinned)) {
@@ -472,15 +485,7 @@ bool InvisibleBuilding(Address object, std::uint8_t rtti) {
 }
 
 bool BuildingTracksAnim(Address bldg, Address target) {
-    if (Read<Address>(bldg, 0x130) == target || Read<Address>(bldg, 0x1D4) == target
-        || Read<Address>(bldg, 0x2C8) == target || Read<Address>(bldg, 0x548) == target) return true;
-    for (unsigned off = 0x55C; off < 0x55C + 21 * 4; off += 4) {
-        if (Read<Address>(bldg, off) == target) return true;
-    }
-    for (unsigned off = 0x5C8; off < 0x5C8 + 8 * 4; off += 4) {
-        if (Read<Address>(bldg, off) == target) return true;
-    }
-    return false;
+    return FastFindBuildingAnim32(reinterpret_cast<const unsigned char *>(bldg), static_cast<std::uint32_t>(target));
 }
 
 GroundFrameEntry ReadGroundFrameEntry(Address vec, int index) {
@@ -908,6 +913,21 @@ extern "C" __declspec(dllexport) HRESULT __cdecl SyringeHandshake(SyringeHandsha
 extern "C" __declspec(dllexport) std::uint64_t __cdecl MTSyringeInspectModule(const void *mapped_base,
                                                                               std::uint64_t disk_size) {
     return InspectMappedModule(reinterpret_cast<Address>(mapped_base), disk_size, ReadSettings()).Mask();
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTVectorFindPtr(SyringeRegisters *r) {
+    if (!r || r->origin != vector_find_ptr_hook || !Features().fast_vector_find || !r->ECX || !r->ESP) return 0;
+    int const count = Read<int>(r->ECX, 0x10);
+    if (count <= 0) {
+        r->EAX = 0xFFFFFFFFu;
+        return 0x004E0573u;
+    }
+    Address const target_ptr = Read<Address>(r->ESP, 4);
+    auto const *vec = Read<const std::uint32_t *>(r->ECX, 4);
+    if (!target_ptr || !vec) return 0;
+    int const idx = FastFindPtr32(vec, count, Read<std::uint32_t>(target_ptr));
+    r->EAX = static_cast<unsigned>(idx);
+    return 0x004E0573u;
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTOutListMission4(SyringeRegisters *r) {
@@ -1374,7 +1394,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTBeginObjectPass(SyringeRegis
     Address const logical = Read<Address>(0x00887314);
     CpuSurfaceView view;
     if (comp && logical == comp && LockedDSurface16(comp, view)) {
-        g_BlitQueue.BeginPass(view.base, view.height, view.pitch);
+        g_BlitQueue.BeginPass(view.base, view.height, view.pitch, comp);
     }
     return 0;
 }
@@ -1390,18 +1410,18 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFlushObjectPost(SyringeRegis
     return 0;
 }
 
-extern "C" __declspec(dllexport) unsigned __cdecl MTAutoFlushFill(SyringeRegisters *) {
-    if (g_BlitQueue.HasPending()) FlushBlitQueue();
+extern "C" __declspec(dllexport) unsigned __cdecl MTAutoFlushFill(SyringeRegisters *r) {
+    if (r) FlushIfTarget(r->ECX);
     return 0;
 }
 
-extern "C" __declspec(dllexport) unsigned __cdecl MTAutoFlushLine(SyringeRegisters *) {
-    if (g_BlitQueue.HasPending()) FlushBlitQueue();
+extern "C" __declspec(dllexport) unsigned __cdecl MTAutoFlushLine(SyringeRegisters *r) {
+    if (r) FlushIfTarget(r->ECX);
     return 0;
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTFastRGBLine(SyringeRegisters *r) {
-    FlushBlitQueue();
+    if (r) FlushIfTarget(r->ECX);
     if (!r || r->origin != fast_rgb_line_hook || !Features().fast_lasers || !r->ESP) return 0;
     CpuSurfaceView view;
     if (!LockedDSurface16(r->ECX, view)) return 0;
@@ -1447,10 +1467,33 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTRadarBackground(SyringeRegis
     return 0x00655248u;
 }
 
+extern "C" __declspec(dllexport) unsigned __cdecl MTAlphaShapeDraw(SyringeRegisters *r) {
+    if (!r || r->origin != alpha_shape_draw_hook || !Features().fast_alpha_shapes
+        || !r->EAX || !r->EDI || !r->ECX || !r->ESP) return 0;
+    int const bottom = Read<int>(r->ESP, 0x10);
+    int const left = Read<int>(r->ESP, 0x14);
+    int const right = Read<int>(r->ESP, 0x18);
+    int const top = Read<int>(r->ESP, 0x1C);
+    int const shape_skip = Read<int>(r->ESP, 0x20);
+    int const alpha_skip = Read<int>(r->ESP, 0x2C);
+    int const height = bottom - top, width = right - left;
+    if (height <= 0 || width <= 0) return 0x00421690u;
+    Address const a_end = Read<Address>(r->ECX, 0x1C);
+    auto const a_size = Read<std::size_t>(r->ECX, 0x20);
+    if (!a_end || !a_size) return 0;
+    FastAlphaShapeDraw16(reinterpret_cast<std::uint16_t *>(r->EAX), reinterpret_cast<const unsigned char *>(r->EDI),
+                         width, height, shape_skip, alpha_skip, a_end, a_size,
+                         reinterpret_cast<const unsigned char *>(0x0088A118));
+    return 0x00421690u;
+}
+
 extern "C" __declspec(dllexport) unsigned __cdecl MTDSurfaceBlit(SyringeRegisters *r) {
-    if (g_BlitQueue.HasPending()) FlushBlitQueue();
+    if (g_BlitQueue.HasPending() && r && r->ESP) {
+        FlushIfTarget(Read<Address>(r->ESP, 0x34));
+        FlushIfTarget(Read<Address>(r->ESP, 0xA4));
+    }
     const auto &features = Features();
-    if (!r || r->origin != dsurface_blit_hook || !features.dsurface_blit) return 0;
+    if (!r || r->origin != dsurface_blit_hook || !features.dsurface_blit || !r->ESP) return 0;
     if (!MTRuntime::Is_Render_Active() || MTRuntime::In_Parallel_Region()) return 0;
     HMODULE const wrapper = CncDDrawWrapper();
     if (!wrapper) return 0;
@@ -1501,9 +1544,12 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTDSurfaceBlit(SyringeRegister
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTXSurfaceBlit(SyringeRegisters *r) {
-    if (g_BlitQueue.HasPending()) FlushBlitQueue();
+    if (g_BlitQueue.HasPending() && r) {
+        FlushIfTarget(r->ESI);
+        if (r->ESP) FlushIfTarget(Read<Address>(r->ESP, 0x30));
+    }
     const auto &features = Features();
-    if (!r || r->origin != xsurface_blit_hook || !features.xsurface_blit) return 0;
+    if (!r || r->origin != xsurface_blit_hook || !features.xsurface_blit || !r->ESP) return 0;
     if (!MTRuntime::Is_Render_Active() || MTRuntime::In_Parallel_Region()) return 0;
 
     Address const dst_surf = r->ESI;
@@ -1548,7 +1594,10 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTXSurfaceBlit(SyringeRegister
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTXSurfaceFillRect(SyringeRegisters *r) {
-    if (g_BlitQueue.HasPending()) FlushBlitQueue();
+    if (g_BlitQueue.HasPending() && r) {
+        FlushIfTarget(r->EDI);
+        FlushIfPointer(reinterpret_cast<const unsigned char *>(r->ESI));
+    }
     const auto &features = Features();
     if (!r || r->origin != xsurface_fill_hook || !features.xsurface_fill) return 0;
     if (!MTRuntime::Is_Render_Active() || MTRuntime::In_Parallel_Region()) return 0;
@@ -1567,7 +1616,11 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTXSurfaceFillRect(SyringeRegi
         bpp, color, [](int h, auto work) {
             MTRuntime::Parallel_For(h, 32, [&](int y0, int y1, int) { work(y0, y1); });
         });
-    return filled ? 0x007BB31C : 0;
+    if (filled) return 0x007BB31Cu;
+    if (width > 0 && height > 0 && (bpp == 1 || bpp == 2)
+        && FastFillRowsSerial(reinterpret_cast<unsigned char *>(r->ESI), pitch, width, height, bpp, color))
+        return 0x007BB31Cu;
+    return 0;
 }
 
 namespace {
@@ -1616,8 +1669,8 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTRegisterDirtyArea(SyringeReg
 
 namespace {
 
-unsigned RetailBlitFallback() {
-    if (g_BlitQueue.HasPending()) FlushBlitQueue();
+unsigned RetailBlitFallback(const unsigned char *dbuffer) {
+    FlushIfPointer(dbuffer);
     return 0;
 }
 
@@ -1670,6 +1723,7 @@ struct BlitRows16 {
     const SyringeRegisters &regs;
     Address blitter;
     int height;
+    unsigned char *dbuffer;
 
     unsigned Run(BlitOp op, unsigned flags = 0) const {
         constexpr unsigned done = Rle ? 0x00437EE0u : 0x0043797Au;
@@ -1678,10 +1732,10 @@ struct BlitRows16 {
         cmd.op = op;
         cmd.height = height;
         cmd.width = Read<int>(stack, Rle ? 0x74 : 0x54);
-        cmd.dbuffer = Read<unsigned char *>(stack, Rle ? 0x88 : 0x14);
+        cmd.dbuffer = dbuffer;
         cmd.sbuffer = Rle ? reinterpret_cast<const unsigned char *>(regs.EDI)
                           : Read<const unsigned char *>(stack, 0x60);
-        if (cmd.width <= 0 || !cmd.dbuffer || !cmd.sbuffer) return RetailBlitFallback();
+        if (cmd.width <= 0 || !cmd.dbuffer || !cmd.sbuffer) return RetailBlitFallback(dbuffer);
         cmd.dstride = Read<int>(stack, Rle ? 0x94 : 0x68);
         if constexpr (Rle) cmd.leadskip = Read<int>(stack, 0x98);
         else cmd.sstride = Read<int>(stack, 0x74);
@@ -1691,12 +1745,12 @@ struct BlitRows16 {
             cmd.mask = Read<std::uint16_t>(blitter, 4);
         } else {
             cmd.xlat = Read<const std::uint16_t *>(blitter, 4);
-            if (!cmd.xlat) return RetailBlitFallback();
+            if (!cmd.xlat) return RetailBlitFallback(dbuffer);
             if (flags & BlitLucent) cmd.mask = Read<std::uint16_t>(blitter, cmd.use_alpha ? 0x0C : 8);
             if (flags & BlitTint) cmd.tint = Read<std::uint16_t>(stack, Rle ? 0xB0 : 0x80);
         }
-        if (cmd.use_z && !LoadBlitDepth(cmd, regs, Rle)) return RetailBlitFallback();
-        if (cmd.use_alpha && !LoadBlitAlpha(cmd, stack, blitter, Rle)) return RetailBlitFallback();
+        if (cmd.use_z && !LoadBlitDepth(cmd, regs, Rle)) return RetailBlitFallback(dbuffer);
+        if (cmd.use_alpha && !LoadBlitAlpha(cmd, stack, blitter, Rle)) return RetailBlitFallback(dbuffer);
         if (g_BlitQueue.TargetContains(cmd.dbuffer, cmd.dstride, height, cmd.y0)) {
             auto off_stack = [stack](const void *ptr) {
                 auto const address = reinterpret_cast<Address>(ptr);
@@ -1716,7 +1770,7 @@ struct BlitRows16 {
                 return done;
             }
         }
-        if (g_BlitQueue.HasPending()) FlushBlitQueue();
+        FlushIfPointer(dbuffer);
         g_BlitQueue.ExecuteCmdRange(cmd, 0, height);
         return done;
     }
@@ -1725,12 +1779,14 @@ struct BlitRows16 {
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTBitBlitFast(SyringeRegisters *r) {
-    if (!r || r->origin != bit_blit_hook || !Features().fast_blitters || !r->ESP) return RetailBlitFallback();
+    if (!r || r->origin != bit_blit_hook || !r->ESP) return 0;
+    auto *const dbuffer = Read<unsigned char *>(r->ESP, 0x14);
+    if (!Features().fast_blitters) return RetailBlitFallback(dbuffer);
     int const height = static_cast<int>(r->ESI);
     if (height <= 0) return 0x0043797Au;
     Address const blitter = Read<Address>(r->ESP, 0x70);
-    if (!blitter || !Read<Address>(blitter)) return RetailBlitFallback();
-    BlitRows16<false> const rows{*r, blitter, height};
+    if (!blitter || !Read<Address>(blitter)) return RetailBlitFallback(dbuffer);
+    BlitRows16<false> const rows{*r, blitter, height, dbuffer};
     switch (Method<Address>(blitter, 4)) {
     case 0x4912B0u: return rows.Run(BlitOp::BitTransXlat);
     case 0x4924C0u: return rows.Run(BlitOp::BitPlainXlat);
@@ -1742,17 +1798,19 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTBitBlitFast(SyringeRegisters
     case 0x494F20u: return rows.Run(BlitOp::BitTransLucent75AlphaZRead, BlitZ | BlitAlpha | BlitLucent);
     case 0x4950C0u: return rows.Run(BlitOp::BitTransLucent50AlphaZRead, BlitZ | BlitAlpha | BlitLucent);
     case 0x495250u: return rows.Run(BlitOp::BitTransLucent25AlphaZRead, BlitZ | BlitAlpha | BlitLucent);
-    default: return RetailBlitFallback();
+    default: return RetailBlitFallback(dbuffer);
     }
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTRLEBlitFast(SyringeRegisters *r) {
-    if (!r || r->origin != rle_blit_hook || !Features().fast_blitters || !r->ESP) return RetailBlitFallback();
+    if (!r || r->origin != rle_blit_hook || !r->ESP) return 0;
+    auto *const dbuffer = Read<unsigned char *>(r->ESP, 0x88);
+    if (!Features().fast_blitters) return RetailBlitFallback(dbuffer);
     int const height = static_cast<int>(r->EAX);
     if (height <= 0) return 0x00437EE0u;
     Address const blitter = Read<Address>(r->ESP, 0x90);
-    if (!blitter || !Read<Address>(blitter)) return RetailBlitFallback();
-    BlitRows16<true> const rows{*r, blitter, height};
+    if (!blitter || !Read<Address>(blitter)) return RetailBlitFallback(dbuffer);
+    BlitRows16<true> const rows{*r, blitter, height, dbuffer};
     switch (Method<Address>(blitter, 4)) {
     case 0x4960A0u: return rows.Run(BlitOp::RleTransXlat);
     case 0x496250u: return rows.Run(BlitOp::RleTransDarken, BlitDarken);
@@ -1773,7 +1831,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTRLEBlitFast(SyringeRegisters
     case 0x4984D0u: return rows.Run(BlitOp::RleTransLucent75AlphaZRead, BlitZ | BlitAlpha | BlitLucent);
     case 0x4986D0u: return rows.Run(BlitOp::RleTransLucent50AlphaZRead, BlitZ | BlitAlpha | BlitLucent);
     case 0x4988C0u: return rows.Run(BlitOp::RleTransLucent25AlphaZRead, BlitZ | BlitAlpha | BlitLucent);
-    default: return RetailBlitFallback();
+    default: return RetailBlitFallback(dbuffer);
     }
 }
 
@@ -2003,9 +2061,6 @@ bool ObjectNeedsDetach(Address obj, Address target, unsigned rtti, bool all) {
         return obj_base() || matches(0xC8);
     case 0x425150u:
         return obj_base() || matches(0xC8) || matches(0xCC) || matches(0x17C) || matches(0x180);
-    case 0x4684E0u:
-        return (all && rtti == 8) || obj_base() || matches(0xAC) || matches(0xB0)
-            || matches(0x10C) || matches(0x130) || matches(0x154);
     case 0x62FE90u:
         return obj_base() || matches(0xAC) || matches(0xE0) || matches(0xE4)
             || (rtti == 22 && Read<int>(obj, 0xCC) > 0);
@@ -2014,7 +2069,8 @@ bool ObjectNeedsDetach(Address obj, Address target, unsigned rtti, bool all) {
     case 0x7446E0u:
         return foot_needs() || matches(0x6C4) || matches(0x6C8);
     case 0x44E8F0u:
-        if (rtti == 4 || techno_needs()) return true;
+        if (rtti == 4) return BuildingTracksAnim(obj, target) || techno_needs();
+        if (techno_needs()) return true;
         return matches(0x520) || matches(0x524) || matches(0x540) || matches(0x548)
             || matches(0x57C) || matches(0x584) || matches(0x5EC) || matches(0x5F0)
             || matches(0x5F4) || matches(0x600) || matches(0x614)
@@ -2041,7 +2097,7 @@ void DetachTrackedObjects(Address target, unsigned rtti, bool all) {
             }
         }
     };
-    if (count < 512 || !MTRuntime::Is_Combat_Enabled() || MTRuntime::In_Parallel_Region()) return serial(0);
+    if (count < 2048 || !MTRuntime::Is_Combat_Enabled() || MTRuntime::In_Parallel_Region()) return serial(0);
     int const workers = MTRuntime::Worker_Count();
     if (workers <= 1) return serial(0);
 
@@ -2164,13 +2220,22 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTDetachAnimFast(SyringeRegist
     Address const target = r->ESI;
     bool const all = (r->EDI & 0xFFu) != 0;
     using DetachFn = void (__thiscall *)(Address, Address, bool);
-    for (int i = 0; i < Read<int>(0x00B0F5C8); ++i) {
-        auto const *vec = Read<const Address *>(0x00B0F5BC);
-        if (!vec) break;
+    int count = Read<int>(0x00B0F5C8);
+    auto const *vec = Read<const Address *>(0x00B0F5BC);
+    if (!vec) return 0x00725A47u;
+    for (int i = 0; i < count; ++i) {
+        if (i + 4 < count && vec[i + 4]) {
+            auto const *next = reinterpret_cast<const char *>(vec[i + 4]);
+            _mm_prefetch(next + 0x55C, _MM_HINT_T0);
+            _mm_prefetch(next + 0x5C8, _MM_HINT_T0);
+        }
         Address const obj = vec[i];
         if (!obj) continue;
         if (Read<Address>(obj) == 0x7E3EBC && !BuildingTracksAnim(obj, target)) continue;
         Method<DetachFn>(obj, 0x28)(obj, target, all);
+        count = Read<int>(0x00B0F5C8);
+        vec = Read<const Address *>(0x00B0F5BC);
+        if (!vec) break;
     }
     return 0x00725A47u;
 }
