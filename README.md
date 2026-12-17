@@ -29,7 +29,7 @@
 - **每对象独立确定性随机数与深度空闲休眠**（`src/mt_world_opt.cpp`）：基于 `SplitMix64` 的每对象回合 RNG、深度 Idle Sleep 与共享弹体动画索引，大幅降低静止或待机单位的每帧轮询开销。
 
 ### 5. Ares 3.0 / Phobos / 心灵终结（Mental Omega 3.3.6）即装即用插件（`RA2ModernMT.dll`）
-- 针对依赖原版 32 位 `gamemd.exe` 二进制地址钩子的 Mod（如 **Ares 3.0**、**Phobos**、**Mental Omega 3.3.6** 及焚风崛起等 Phobos 衍生版），x86 构建生成零外部运行库依赖（静态 `/MT`）的独立 Syringe 插件 **`RA2ModernMT.dll`**（`plugins/syringe/ra2_modern_mt_dll.cpp`），共 **46 个钩子**，与 **Ares 3.0（1,448 个钩子）**、**Phobos（570 个钩子）** 及 MOTrainer 全部 **零冲突**。
+- 针对依赖原版 32 位 `gamemd.exe` 二进制地址钩子的 Mod（如 **Ares 3.0**、**Phobos**、**Mental Omega 3.3.6** 及焚风崛起等 Phobos 衍生版），x86 构建生成零外部运行库依赖（静态 `/MT`）的独立 Syringe 插件 **`RA2ModernMT.dll`**（`plugins/syringe/ra2_modern_mt_dll.cpp`），共 **48 个钩子**，与 **Ares 3.0（1,448 个钩子）**、**Phobos（570 个钩子 + `DEFINE_FUNCTION_JUMP`）** 及 MOTrainer 全部 **零冲突**。
 - **解压即用**：直接将 `RA2ModernMT.dll`、`RA2ModernMT.dll.inj` 与可选的 `RA2ModernMT.ini` 解压到**原版心灵终结根目录**即可通过 `MentalOmegaClient.exe` 自动加载，无需修改 `RA2MO.ini` 或 `ddraw.ini`（内置 `EnableAutoMultiCore=true` 自动解除 `cnc-ddraw` 单核锁并开启 1ms Windows 高精度定时器，所有优化与修复默认开启）。
 - **已内置性能优化与原版顽疾修复**（均可在 `RA2ModernMT.ini` 中独立开关，原生 `neon-ra2` 引擎亦同步修复）：
   - **SSE2 整图级 16 位精灵/体素/阴影光栅器 + 动画解绑预筛**：在 `Bit_Blit` (`0x43786C`) 与 `RLE_Blit` (`0x437D87`) 层用整图级 SSE2 8 像素向量化加速最热的 4 个 16 位渲染器（`EnableFastBlitters`，零逐行虚表/跳板开销）+ 过滤 `AnimPtrTracker` 中 99.95% 无关建筑的 `Detach` 调用（`EnableDetachAnimFast`），在 4K 1,600 单位实机采样中直接将活跃 CPU 占用降低 20%、`Detach` 热点归零。

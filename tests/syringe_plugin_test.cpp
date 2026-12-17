@@ -1083,9 +1083,11 @@ constexpr Signature signatures[] = {
     {ground_spiral_hook, 6, "MTGroundSpiralSkip", {0x8B, 0x4C, 0x24, 0x38, 0x33, 0xC0}},
     {bit_blit_hook, 8, "MTBitBlitFast", {0x85, 0xF6, 0x0F, 0x8E, 0x06, 0x01, 0x00, 0x00}},
     {rle_blit_hook, 8, "MTRLEBlitFast", {0x85, 0xC0, 0x0F, 0x8E, 0x55, 0x01, 0x00, 0x00}},
-    {detach_anim_hook,      5, "MTDetachAnimFast", {0xA1, 0xBC, 0xF5, 0xB0, 0x00}}
+    {detach_anim_hook,      5, "MTDetachAnimFast", {0xA1, 0xBC, 0xF5, 0xB0, 0x00}},
+    {select_band_pre_hook,  6, "MTSelectBandPre",  {0x8B, 0x0D, 0x24, 0x73, 0x88, 0x00}},
+    {select_band_post_hook, 5, "MTSelectBandPost", {0xE8, 0x5B, 0x14, 0x26, 0x00}}
 };
-static_assert(std::size(signatures) == 46);
+static_assert(std::size(signatures) == 48);
 
 struct Interval { unsigned begin, end; };
 constexpr Interval protected_sites[] = {
@@ -1373,7 +1375,10 @@ void RetailBenchmark(const fs::path &path) {
             "modified mission code did not disable just unlimited control");
     for (unsigned va : {0x6DA665u, 0x6DA66Eu})
         Require(inspect_cfg(defaults, va, true).unlimited_select, "Ares GroupAs disabled unlimited selection");
-    for (unsigned va : {0x6D9EF6u, reset_selectables_hook - 1u, reset_selectables_hook + 10u, 0x6DA664u, 0x6DA66Fu})
+    for (unsigned va = 0x4ABCEBu; va < 0x4ABCF0u; ++va)
+        Require(inspect_cfg(defaults, va, true).unlimited_select, "Phobos Select_Rubber_Band disabled unlimited selection");
+    for (unsigned va : {0x4ABCC0u, 0x4ABCF5u, 0x6D9EF6u, reset_selectables_hook - 1u,
+                        reset_selectables_hook + 10u, 0x6DA664u, 0x6DA66Fu})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1u << 21)),
                 "modified selectable code did not disable just unlimited selection");
     for (unsigned va = 0x6FECB2u; va < 0x6FECB8u; ++va)

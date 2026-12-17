@@ -45,3 +45,5 @@
 43786C = MTBitBlitFast, 8
 437D87 = MTRLEBlitFast, 8
 725A2E = MTDetachAnimFast, 5
+4ABCE0 = MTSelectBandPre, 6
+4ABCF0 = MTSelectBandPost, 5

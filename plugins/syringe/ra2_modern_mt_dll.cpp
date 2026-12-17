@@ -84,7 +84,9 @@ extern "C" {
         {drive_path_delay2_hook, 6, "MTDrivePathDelay2"},
         {bit_blit_hook, 8, "MTBitBlitFast"},
         {rle_blit_hook, 8, "MTRLEBlitFast"},
-        {detach_anim_hook, 5, "MTDetachAnimFast"}
+        {detach_anim_hook, 5, "MTDetachAnimFast"},
+        {select_band_pre_hook, 6, "MTSelectBandPre"},
+        {select_band_post_hook, 5, "MTSelectBandPost"}
     };
     extern __declspec(allocate(".syexe00")) const SyringeHost MTRetailHost = {0x098465B3, "gamemd"};
 }
@@ -736,6 +738,9 @@ struct PendingBulletVoxel {
 static thread_local PendingBulletVoxel pending{};
 static thread_local EventOverflowQueue g_OutOverflow;
 static thread_local ExtraSelectableList g_ExtraSelect;
+static thread_local BoxRect g_PendingBand{};
+static thread_local bool g_PendingBandValid = false;
+static thread_local bool g_SelectTheseExtraRan = false;
 
 unsigned HandleOutListOverflow(Address ev_ptr, unsigned success_ret) {
     g_OutOverflow.SyncFrame(Read<int>(0x00A8ED84));
@@ -998,18 +1003,14 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTSelectAtExtra(SyringeRegiste
     return 0;
 }
 
-extern "C" __declspec(dllexport) unsigned __cdecl MTSelectTheseExtra(SyringeRegisters *r) {
-    if (!r || r->origin != select_these_extra_hook || !Features().unlimited_select || !r->EBP || !r->ESP) return 0;
-    int const sel_count = Read<int>(r->EBP, 0xDB0);
+namespace {
+
+void SelectExtraInRect(Address tactical, const BoxRect &rect, Address callback) {
+    if (!tactical || !rect.Valid()) return;
+    int const sel_count = Read<int>(tactical, 0xDB0);
     g_ExtraSelect.SyncBaseCount(sel_count);
-    if (sel_count == 0) return 0;
-    if (g_ExtraSelect.Count() == 0) return 0;
-    Address const rect_ptr = Read<Address>(r->ESP, 0x18);
-    Address const callback = Read<Address>(r->ESP, 0x1C);
-    if (!rect_ptr) return 0;
-    BoxRect const rect = Read<BoxRect>(rect_ptr);
-    if (!rect.Valid()) return 0;
-    int const tx = Read<int>(r->EBP, 0xB0), ty = Read<int>(r->EBP, 0xB4);
+    if (sel_count == 0 || g_ExtraSelect.Count() == 0) return;
+    int const tx = Read<int>(tactical, 0xB0), ty = Read<int>(tactical, 0xB4);
 
     using IsTypeSelFn = bool (__cdecl *)();
     using TypeSelFn = void (__fastcall *)(Address);
@@ -1044,6 +1045,46 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTSelectTheseExtra(SyringeRegi
             && (rtti != 6 || force)) {
             if (Method<QueryBool>(obj, 0x14C)(obj)) Write<unsigned char>(0x00822CF2, 0);
         }
+    }
+}
+
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTSelectTheseExtra(SyringeRegisters *r) {
+    if (!r || r->origin != select_these_extra_hook || !Features().unlimited_select || !r->EBP || !r->ESP) return 0;
+    g_SelectTheseExtraRan = true;
+    Address const rect_ptr = Read<Address>(r->ESP, 0x18);
+    Address const callback = Read<Address>(r->ESP, 0x1C);
+    if (!rect_ptr) return 0;
+    SelectExtraInRect(r->EBP, Read<BoxRect>(rect_ptr), callback);
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTSelectBandPre(SyringeRegisters *r) {
+    if (!r || r->origin != select_band_pre_hook || !Features().unlimited_select) return 0;
+    g_SelectTheseExtraRan = false;
+    g_PendingBandValid = false;
+    Address const tac = Read<Address>(0x00887324);
+    if (!tac) return 0;
+    int const sx = Read<int>(tac, 0xD90), sy = Read<int>(tac, 0xD94);
+    int const ex = Read<int>(tac, 0xD98), ey = Read<int>(tac, 0xD9C);
+    if (sx != 0 || sy != 0) {
+        int const x0 = std::min(sx, ex), x1 = std::max(sx, ex);
+        int const y0 = std::min(sy, ey), y1 = std::max(sy, ey);
+        g_PendingBand = {x0, y0, x1 - x0 + 1, y1 - y0 + 1};
+        g_PendingBandValid = g_PendingBand.Valid();
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTSelectBandPost(SyringeRegisters *r) {
+    if (!r || r->origin != select_band_post_hook || !Features().unlimited_select) return 0;
+    bool const need_extra = g_PendingBandValid && !g_SelectTheseExtraRan;
+    g_PendingBandValid = false;
+    g_SelectTheseExtraRan = false;
+    if (need_extra) {
+        Address const tac = Read<Address>(0x00887324);
+        if (tac) SelectExtraInRect(tac, g_PendingBand, 0x004AC2B0u);
     }
     return 0;
 }

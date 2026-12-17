@@ -90,6 +90,8 @@ inline constexpr std::uint32_t detach_selectable_hook = 0x6DA564u;
 inline constexpr std::uint32_t rubber_band_extra_hook = 0x6DA14Bu;
 inline constexpr std::uint32_t select_at_extra_hook = 0x6DA4ABu;
 inline constexpr std::uint32_t select_these_extra_hook = 0x6DA71Au;
+inline constexpr std::uint32_t select_band_pre_hook = 0x4ABCE0u;
+inline constexpr std::uint32_t select_band_post_hook = 0x4ABCF0u;
 inline constexpr std::uint32_t selectable_count_hook = 0x6DC420u;
 inline constexpr std::uint32_t selectable_object_hook = 0x6DC430u;
 inline constexpr std::uint32_t calc_pitch_hook = 0x48A8D0u;
@@ -345,6 +347,10 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(queue_ai_normal_hook + 7, queue_ai_multi_hook) == 0x17F393CEu
         && span(queue_ai_multi_hook + 5, 0x6475D6u) == 0x0C8AF98Du;
     p.unlimited_select = s.EffectiveUnlimitedSelect()
+        // Phobos can redirect the Select_Rubber_Band call without disabling selection.
+        && span(0x4ABCC0u, select_band_pre_hook) == 0x9F120F7Eu
+        && span(select_band_pre_hook + 6, 0x4ABCEBu) == 0x4C1D8587u
+        && span(select_band_post_hook + 5, 0x4ABD15u) == 0xF7CDFA0Cu
         && span(0x6D3D10u, reset_selectables_hook) == 0x3D062DD7u
         && span(reset_selectables_hook + 10, 0x6D3D40u) == 0x85BC1C8Cu
         && span(add_selectable_hook + 6, 0x6D9F7Bu) == 0x1BC1DEEEu
