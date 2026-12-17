@@ -81,7 +81,10 @@ extern "C" {
         {walk_path_delay1_hook, 6, "MTWalkPathDelay1"},
         {walk_path_delay2_hook, 6, "MTWalkPathDelay2"},
         {drive_path_delay1_hook, 6, "MTDrivePathDelay1"},
-        {drive_path_delay2_hook, 6, "MTDrivePathDelay2"}
+        {drive_path_delay2_hook, 6, "MTDrivePathDelay2"},
+        {bit_blit_hook, 8, "MTBitBlitFast"},
+        {rle_blit_hook, 8, "MTRLEBlitFast"},
+        {detach_anim_hook, 5, "MTDetachAnimFast"}
     };
     extern __declspec(allocate(".syexe00")) const SyringeHost MTRetailHost = {0x098465B3, "gamemd"};
 }
@@ -148,6 +151,8 @@ PluginSettings ReadSettings() {
     s.ground_spiral_fast = flag(L"EnableGroundSpiralFast", true);
     s.ground_tile_cache = flag(L"EnableGroundTileCache", true);
     s.smooth_path_budget = flag(L"EnableSmoothPathBudget", true);
+    s.fast_blitters = flag(L"EnableFastBlitters", true);
+    s.detach_anim_fast = flag(L"EnableDetachAnimFast", true);
     for (auto file : {mo, md, mt}) {
         s.workers = static_cast<int>(GetPrivateProfileIntW(section, L"WorkerThreads", s.workers, file));
         s.path_budget_us = static_cast<int>(GetPrivateProfileIntW(section, L"SmoothPathBudgetUs", s.path_budget_us, file));
@@ -249,7 +254,7 @@ const RetailPaths &Features() {
             || paths.bullet_create_fast || paths.infantry_draw_fast
             || paths.unlimited_control || paths.unlimited_select || paths.arcing_fix || paths.fast_walk_fix
             || paths.ground_frame_cache || paths.ground_spiral_fast || paths.ground_tile_cache
-            || paths.smooth_path_budget) {
+            || paths.smooth_path_budget || paths.fast_blitters || paths.detach_anim_fast) {
             HMODULE pinned{};
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                     reinterpret_cast<LPCWSTR>(&MTSyringeHooks), &pinned)) {
@@ -322,6 +327,14 @@ bool Describe(Address surface, DDSURFACEDESC &desc, HMODULE wrapper) {
         && desc.ddpfPixelFormat.dwRGBBitCount == 16 && !(desc.ddsCaps.dwCaps & (DDSCAPS_FLIP | DDSCAPS_BACKBUFFER))
         && desc.dwWidth == Read<unsigned>(surface, 4) && desc.dwHeight == Read<unsigned>(surface, 8);
 }
+
+struct BlitBufferBounds {
+    Address end;
+    std::size_t byte_size;
+
+    explicit BlitBufferBounds(Address instance)
+        : end(Read<Address>(instance, 0x1C)), byte_size(Read<std::size_t>(instance, 0x20)) {}
+};
 
 struct CpuSurfaceView {
     unsigned char *base = nullptr;
@@ -416,6 +429,18 @@ bool InvisibleBuilding(Address object, std::uint8_t rtti) {
     if (rtti != 6) return false;
     Address const btype = Read<Address>(object, 0x520);
     return btype && Read<unsigned char>(btype, 0x1701);
+}
+
+bool BuildingTracksAnim(Address bldg, Address target) {
+    if (Read<Address>(bldg, 0x130) == target || Read<Address>(bldg, 0x1D4) == target
+        || Read<Address>(bldg, 0x2C8) == target || Read<Address>(bldg, 0x548) == target) return true;
+    for (unsigned off = 0x55C; off < 0x55C + 21 * 4; off += 4) {
+        if (Read<Address>(bldg, off) == target) return true;
+    }
+    for (unsigned off = 0x5C8; off < 0x5C8 + 8 * 4; off += 4) {
+        if (Read<Address>(bldg, off) == target) return true;
+    }
+    return false;
 }
 
 GroundFrameEntry ReadGroundFrameEntry(Address vec, int index) {
@@ -1376,6 +1401,143 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTXSurfaceFillRect(SyringeRegi
     return filled ? 0x007BB31C : 0;
 }
 
+extern "C" __declspec(dllexport) unsigned __cdecl MTBitBlitFast(SyringeRegisters *r) {
+    if (!r || r->origin != bit_blit_hook || !Features().fast_blitters || !r->ESP) return 0;
+    int const height = static_cast<int>(r->ESI);
+    if (height <= 0) return 0x0043797Au;
+    if (Read<std::uint16_t>(r->ESP, 0x80) != 0) return 0;
+
+    Address const blitter = Read<Address>(r->ESP, 0x70);
+    if (!blitter) return 0;
+    Address const blit_fn = Method<Address>(blitter, 4);
+    if (blit_fn != 0x00494B60u && blit_fn != 0x004912B0u) return 0;
+
+    int const width = Read<int>(r->ESP, 0x54);
+    auto *dbuffer = Read<unsigned char *>(r->ESP, 0x14);
+    auto const *sbuffer = Read<const unsigned char *>(r->ESP, 0x60);
+    int const dstride = Read<int>(r->ESP, 0x68), sstride = Read<int>(r->ESP, 0x74);
+    if (width <= 0 || !dbuffer || !sbuffer) return 0;
+    auto const *xlat = Read<const std::uint16_t *>(blitter, 4);
+    if (!xlat) return 0;
+
+    if (blit_fn == 0x004912B0u) {
+        for (int y = 0; y < height; ++y) {
+            FastBlitTransXlat16(reinterpret_cast<std::uint16_t *>(dbuffer), sbuffer, width, xlat);
+            dbuffer += dstride;
+            sbuffer += sstride;
+        }
+        return 0x0043797Au;
+    }
+
+    auto const *abase = Read<const std::uint16_t *>(blitter, 8);
+    Address const zinst = Read<Address>(0x00887644);
+    Address const ainst = Read<Address>(0x0087E8A4);
+    Address const grad = Read<Address>(r->ESP, 0x78);
+    if (!abase || !zinst || !ainst || !grad) return 0;
+    auto const *aLUT = RetailAlphaRow(abase, Read<int>(r->ESP, 0x7C));
+    auto const [z_end, z_size] = BlitBufferBounds(zinst);
+    auto const [a_end, a_size] = BlitBufferBounds(ainst);
+    auto *zb = Read<std::uint16_t *>(r->ESP, 0x18);
+    auto *ab = Read<std::uint16_t *>(r->ESP, 0x10);
+    if (!zb || !ab || !z_end || !z_size || !a_end || !a_size) return 0;
+
+    int const z_pitch = Read<int>(r->ESP, 0x20), a_pitch = Read<int>(r->ESP, 0x24);
+    int current_z = static_cast<int>(r->EBP), z_frac = Read<int>(r->ESP, 0x1C);
+    int const z_den = Read<int>(r->ESP, 0x28), z_num = Read<int>(r->ESP, 0x2C);
+    int const z_wrap_inc = Read<int>(grad, 0x10);
+    for (int y = 0; y < height; ++y) {
+        FastBlitTransXlatAlphaZRead16(reinterpret_cast<std::uint16_t *>(dbuffer), sbuffer, width,
+                                      current_z, zb, ab, z_end, z_size, a_end, a_size, xlat, aLUT);
+        dbuffer += dstride;
+        sbuffer += sstride;
+        zb = WrapBuf16(zb + z_pitch, z_end, z_size);
+        z_frac += z_den;
+        if (z_frac >= z_num) {
+            current_z += z_wrap_inc;
+            z_frac -= z_num;
+        }
+        ab = WrapBuf16(ab + a_pitch, a_end, a_size);
+    }
+    return 0x0043797Au;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTRLEBlitFast(SyringeRegisters *r) {
+    if (!r || r->origin != rle_blit_hook || !Features().fast_blitters || !r->ESP) return 0;
+    int const height = static_cast<int>(r->EAX);
+    if (height <= 0) return 0x00437EE0u;
+    if (Read<std::uint16_t>(r->ESP, 0xB0) != 0) return 0;
+
+    Address const blitter = Read<Address>(r->ESP, 0x90);
+    if (!blitter) return 0;
+    Address const blit_fn = Method<Address>(blitter, 4);
+    if (blit_fn != 0x00497FD0u && blit_fn != 0x00496820u) return 0;
+
+    int const width = Read<int>(r->ESP, 0x74), leadskip = Read<int>(r->ESP, 0x98);
+    auto *dbuffer = Read<unsigned char *>(r->ESP, 0x88);
+    int const dstride = Read<int>(r->ESP, 0x94);
+    auto const *sbuffer = reinterpret_cast<const unsigned char *>(r->EDI);
+    Address const zinst = Read<Address>(0x00887644);
+    if (!zinst || width <= 0 || !dbuffer || !sbuffer) return 0;
+
+    auto const [z_end, z_size] = BlitBufferBounds(zinst);
+    auto *zb = Read<std::uint16_t *>(r->ESP, 0x14);
+    auto const *zs = Read<const signed char *>(r->ESP, 0x10);
+    Address const zshape = Read<Address>(r->ESP, 0xA4);
+    int const z_pitch = Read<int>(r->ESP, 0x2C), zshapew = Read<int>(r->ESP, 0x30);
+    int current_z = static_cast<int>(r->ESI), z_frac = Read<int>(r->ESP, 0x8C);
+    int const z_den = Read<int>(r->ESP, 0x20), z_num = Read<int>(r->ESP, 0x24);
+    Address const grad = Read<Address>(r->ESP, 0x38);
+    if (!zb || !zs || !z_end || !z_size || (!zshape && !grad)) return 0;
+    int const z_wrap_inc = grad ? Read<int>(grad, 0x10) : 0;
+
+    auto advance_row = [&](std::uint16_t row_bytes) {
+        sbuffer += row_bytes;
+        dbuffer += dstride;
+        zb = WrapBuf16(zb + z_pitch, z_end, z_size);
+        if (zshape) {
+            zs += zshapew;
+        } else {
+            z_frac += z_den;
+            if (z_frac >= z_num) {
+                current_z += z_wrap_inc;
+                z_frac -= z_num;
+            }
+        }
+    };
+
+    if (blit_fn == 0x00496820u) {
+        std::uint16_t const mask = Read<std::uint16_t>(blitter, 4);
+        for (int y = 0; y < height; ++y) {
+            std::uint16_t row_bytes = 0;
+            std::memcpy(&row_bytes, sbuffer, 2);
+            FastRLEBlitTransDarkenZRead16(reinterpret_cast<std::uint16_t *>(dbuffer), sbuffer + 2,
+                                          width, leadskip, current_z, zb, z_end, z_size, zs, mask);
+            advance_row(row_bytes);
+        }
+        return 0x00437EE0u;
+    }
+
+    auto const *xlat = Read<const std::uint16_t *>(blitter, 4);
+    auto const *abase = Read<const std::uint16_t *>(blitter, 8);
+    Address const ainst = Read<Address>(0x0087E8A4);
+    auto *ab = Read<std::uint16_t *>(r->ESP, 0x18);
+    int const a_pitch = Read<int>(r->ESP, 0x34);
+    if (!xlat || !abase || !ainst || !ab) return 0;
+    auto const [a_end, a_size] = BlitBufferBounds(ainst);
+    if (!a_end || !a_size) return 0;
+    auto const *aLUT = RetailAlphaRow(abase, Read<int>(r->ESP, 0x9C));
+    for (int y = 0; y < height; ++y) {
+        std::uint16_t row_bytes = 0;
+        std::memcpy(&row_bytes, sbuffer, 2);
+        FastRLEBlitTransXlatAlphaZRead16(reinterpret_cast<std::uint16_t *>(dbuffer), sbuffer + 2,
+                                         width, leadskip, current_z, zb, ab, z_end, z_size,
+                                         a_end, a_size, zs, xlat, aLUT);
+        advance_row(row_bytes);
+        ab = WrapBuf16(ab + a_pitch, a_end, a_size);
+    }
+    return 0x00437EE0u;
+}
+
 extern "C" __declspec(dllexport) unsigned __cdecl MTVoxelCacheReset(SyringeRegisters *r) {
     const auto &features = Features();
     if (r && r->origin == voxel_reset_hook && (features.voxel_cache || features.bullet_voxel_cache)) {
@@ -1589,6 +1751,22 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTDetachBulletFast(SyringeRegi
     }
     detach_common();
     return 0x00725961u;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTDetachAnimFast(SyringeRegisters *r) {
+    if (!r || r->origin != detach_anim_hook || !Features().detach_anim_fast || !r->ESI) return 0;
+    Address const target = r->ESI;
+    bool const all = (r->EDI & 0xFFu) != 0;
+    using DetachFn = void (__thiscall *)(Address, Address, bool);
+    for (int i = 0; i < Read<int>(0x00B0F5C8); ++i) {
+        auto const *vec = Read<const Address *>(0x00B0F5BC);
+        if (!vec) break;
+        Address const obj = vec[i];
+        if (!obj) continue;
+        if (Read<Address>(obj) == 0x7E3EBC && !BuildingTracksAnim(obj, target)) continue;
+        Method<DetachFn>(obj, 0x28)(obj, target, all);
+    }
+    return 0x00725A47u;
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTInfantryDrawFast(SyringeRegisters *r) {

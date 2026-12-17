@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <emmintrin.h>
 #include <optional>
 #include <vector>
 
@@ -104,6 +105,9 @@ inline constexpr std::uint32_t walk_path_delay1_hook = 0x75AF2Au;
 inline constexpr std::uint32_t walk_path_delay2_hook = 0x75B8ECu;
 inline constexpr std::uint32_t drive_path_delay1_hook = 0x4B2825u;
 inline constexpr std::uint32_t drive_path_delay2_hook = 0x4B3699u;
+inline constexpr std::uint32_t bit_blit_hook = 0x43786Cu;
+inline constexpr std::uint32_t rle_blit_hook = 0x437D87u;
+inline constexpr std::uint32_t detach_anim_hook = 0x725A2Eu;
 
 inline constexpr std::uint32_t retail_image_base = 0x00400000;
 inline constexpr std::uint32_t retail_min_image_size = 0x00793000;
@@ -177,6 +181,8 @@ struct PluginSettings {
     int path_min_quota = 16;
     bool ground_spiral_fast = true;
     bool ground_tile_cache = true;
+    bool fast_blitters = true;
+    bool detach_anim_fast = true;
 
     bool EffectiveTargeting() const { return enable_combat && targeting; }
     bool EffectiveOwnerCheck() const { return EffectiveTargeting() && owner_check; }
@@ -200,6 +206,8 @@ struct PluginSettings {
     bool EffectiveGroundSpiralFast() const { return EffectiveGroundFrameCache() && ground_spiral_fast; }
     bool EffectiveGroundTileCache() const { return EffectiveGroundFrameCache() && ground_tile_cache; }
     bool EffectiveSmoothPathBudget() const { return smooth_path_budget; }
+    bool EffectiveFastBlitters() const { return enable_render && fast_blitters; }
+    bool EffectiveDetachAnimFast() const { return enable_combat && detach_anim_fast; }
 };
 
 struct RetailPaths {
@@ -218,6 +226,8 @@ struct RetailPaths {
     bool smooth_path_budget = false;
     bool ground_spiral_fast = false;
     bool ground_tile_cache = false;
+    bool fast_blitters = false;
+    bool detach_anim_fast = false;
 
     bool AnyParallel() const {
         return whole_loop || sidebar || dsurface_blit || xsurface_blit || xsurface_fill
@@ -238,7 +248,8 @@ struct RetailPaths {
             | (std::uint32_t(unlimited_control) << 20) | (std::uint32_t(unlimited_select) << 21)
             | (std::uint32_t(arcing_fix) << 22) | (std::uint32_t(fast_walk_fix) << 23)
             | (std::uint32_t(ground_frame_cache) << 24) | (std::uint32_t(smooth_path_budget) << 25)
-            | (std::uint32_t(ground_spiral_fast) << 26) | (std::uint32_t(ground_tile_cache) << 27);
+            | (std::uint32_t(ground_spiral_fast) << 26) | (std::uint32_t(ground_tile_cache) << 27)
+            | (std::uint32_t(fast_blitters) << 28) | (std::uint32_t(detach_anim_fast) << 29);
     }
 };
 
@@ -372,6 +383,14 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(drive_path_delay1_hook + 6, 0x4B284Cu) == 0x1569127Eu
         && span(0x4B3690u, drive_path_delay2_hook) == 0x9D32DA14u
         && span(drive_path_delay2_hook + 6, 0x4B36BCu) == 0xB258439Eu;
+    p.fast_blitters = s.EffectiveFastBlitters()
+        && span(0x437858u, bit_blit_hook) == 0xA9C1D55Eu
+        && span(bit_blit_hook + 8, 0x4378F0u) == 0xFDF5366Cu
+        && span(0x437D70u, rle_blit_hook) == 0xB86D868Au
+        && span(rle_blit_hook + 8, 0x437E24u) == 0xDFD950A4u;
+    p.detach_anim_fast = s.EffectiveDetachAnimFast()
+        && span(0x725A24u, detach_anim_hook) == 0xFEEC9F6Bu
+        && span(detach_anim_hook + 5, 0x725A4Du) == 0x6D3EA122u;
     return p;
 }
 
@@ -1204,6 +1223,262 @@ bool ParallelFillRows(unsigned char *dst, int pitch, int width, int height, int 
         }
     });
     return true;
+}
+
+inline const std::uint16_t *RetailAlphaRow(const std::uint16_t *alpha_base, int alpha_level) {
+    int lvl = alpha_level <= 0 ? 0 : ((alpha_level * 261) >> 11);
+    if (lvl > 254) lvl = 254;
+    return alpha_base + static_cast<std::size_t>(lvl) * 256u;
+}
+
+inline int RleSkipLeading(const unsigned char *&sptr, int count) {
+    while (count > 0) {
+        unsigned char const v = *sptr++;
+        if (v == 0) count -= *sptr++;
+        else --count;
+    }
+    return -count;
+}
+
+inline std::uint16_t *WrapBuf16(std::uint16_t *p, std::uintptr_t end_addr, std::size_t byte_size) {
+    if (reinterpret_cast<std::uintptr_t>(p) >= end_addr) {
+        p = reinterpret_cast<std::uint16_t *>(reinterpret_cast<std::uintptr_t>(p) - byte_size);
+    }
+    return p;
+}
+
+namespace blit_detail {
+
+template<class WritePixel>
+inline void WriteEight(WritePixel write) {
+    write(0);
+    write(1);
+    write(2);
+    write(3);
+    write(4);
+    write(5);
+    write(6);
+    write(7);
+}
+
+template<bool opaque>
+inline void TranslateAlpha8(std::uint16_t *dst, const unsigned char *src, const std::uint16_t *ab,
+                            unsigned zmask, const std::uint16_t *xlat, const std::uint16_t *xlat0,
+                            const std::uint16_t *aLUT) {
+    __m128i const a8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(ab));
+    bool const a_zero = _mm_movemask_epi8(_mm_cmpeq_epi16(a8, _mm_setzero_si128())) == 0xFFFF;
+    if (a_zero) {
+        WriteEight([&](int k) {
+            if ((zmask & (1u << (k * 2))) && (opaque || src[k])) dst[k] = xlat0[src[k]];
+        });
+    } else {
+        WriteEight([&](int k) {
+            if ((zmask & (1u << (k * 2))) && (opaque || src[k])) dst[k] = xlat[src[k] | aLUT[ab[k]]];
+        });
+    }
+}
+
+inline bool RleOpaque8(const unsigned char *src) {
+    // Six literals guarantee at least two more encoded bytes for the remaining pixels.
+    if (!src[0] || !src[1] || !src[2] || !src[3] || !src[4] || !src[5]) return false;
+    __m128i const s8 = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(src));
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(s8, _mm_setzero_si128())) == 0xFF00;
+}
+
+inline __m128i RleZPass8(const std::uint16_t *zb, const signed char *zs, __m128i zmin_v) {
+    __m128i const sign = _mm_set1_epi16(static_cast<short>(0x8000));
+    __m128i const zs8 = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(zs));
+    __m128i const zs16 = _mm_srai_epi16(_mm_unpacklo_epi8(_mm_setzero_si128(), zs8), 8);
+    __m128i const zadj = _mm_sub_epi16(zmin_v, zs16);
+    __m128i const z8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(zb));
+    return _mm_cmpgt_epi16(_mm_xor_si128(z8, sign), _mm_xor_si128(zadj, sign));
+}
+
+}
+
+inline void FastBlitTransXlat16(std::uint16_t *dst, const unsigned char *src, int length,
+                                const std::uint16_t *xlat) {
+    while (length >= 8) {
+        std::uint64_t s8;
+        std::memcpy(&s8, src, 8);
+        if (s8 != 0) {
+            blit_detail::WriteEight([&](int k) {
+                if (src[k]) dst[k] = xlat[src[k]];
+            });
+        }
+        src += 8;
+        dst += 8;
+        length -= 8;
+    }
+    for (int i = 0; i < length; ++i) {
+        if (src[i]) dst[i] = xlat[src[i]];
+    }
+}
+
+inline void FastBlitTransXlatAlphaZRead16(std::uint16_t *dst, const unsigned char *src, int length,
+                                          int z_min, std::uint16_t *zb, std::uint16_t *ab,
+                                          std::uintptr_t z_end, std::size_t z_size,
+                                          std::uintptr_t a_end, std::size_t a_size,
+                                          const std::uint16_t *xlat, const std::uint16_t *aLUT) {
+    if (length <= 0) return;
+    std::size_t const bytes = static_cast<std::size_t>(length) * 2u;
+    bool const no_wrap = reinterpret_cast<std::uintptr_t>(zb) + bytes <= z_end
+        && reinterpret_cast<std::uintptr_t>(ab) + bytes <= a_end;
+    if (no_wrap) {
+        if (z_min >= 65535) return;
+        const std::uint16_t *const xlat0 = xlat + aLUT[0];
+        __m128i const sign = _mm_set1_epi16(static_cast<short>(0x8000));
+        __m128i const zmin_bias = _mm_set1_epi16(static_cast<short>(z_min ^ 0x8000));
+        int i = 0;
+        for (; i + 8 <= length; i += 8) {
+            std::uint64_t s8;
+            std::memcpy(&s8, src + i, 8);
+            if (s8 == 0) continue;
+            unsigned zmask = 0xFFFFu;
+            if (z_min >= 0) {
+                __m128i const z8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(zb + i));
+                __m128i const cmp = _mm_cmpgt_epi16(_mm_xor_si128(z8, sign), zmin_bias);
+                zmask = static_cast<unsigned>(_mm_movemask_epi8(cmp));
+                if (zmask == 0) continue;
+            }
+            blit_detail::TranslateAlpha8<false>(dst + i, src + i, ab + i, zmask, xlat, xlat0, aLUT);
+        }
+        for (; i < length; ++i) {
+            if (src[i] && z_min < zb[i]) dst[i] = xlat[src[i] | aLUT[ab[i]]];
+        }
+        return;
+    }
+    for (int i = 0; i < length; ++i) {
+        if (src[i] && z_min < *zb) dst[i] = xlat[src[i] | aLUT[*ab]];
+        zb = WrapBuf16(zb + 1, z_end, z_size);
+        ab = WrapBuf16(ab + 1, a_end, a_size);
+    }
+}
+
+inline void FastRLEBlitTransDarkenZRead16(std::uint16_t *dst, const unsigned char *src, int length,
+                                          int leadskip, int z_min, std::uint16_t *zb,
+                                          std::uintptr_t z_end, std::size_t z_size,
+                                          const signed char *zs, std::uint16_t mask) {
+    if (leadskip > 0) {
+        int const tc = RleSkipLeading(src, leadskip);
+        dst += tc;
+        length -= tc;
+        zb = WrapBuf16(zb + tc, z_end, z_size);
+    }
+    if (length <= 0) return;
+    bool const no_zwrap = reinterpret_cast<std::uintptr_t>(zb) + static_cast<std::size_t>(length) * 2u <= z_end;
+    if (no_zwrap) {
+        bool const vector_z = z_min >= 128 && z_min <= 65407;
+        __m128i const zmin_v = _mm_set1_epi16(static_cast<short>(z_min));
+        __m128i const mask_v = _mm_set1_epi16(static_cast<short>(mask));
+        while (length > 0) {
+            if (length >= 8 && vector_z && blit_detail::RleOpaque8(src)) {
+                __m128i const cmp = blit_detail::RleZPass8(zb, zs, zmin_v);
+                __m128i const d8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(dst));
+                __m128i const dark = _mm_and_si128(_mm_srli_epi16(d8, 1), mask_v);
+                __m128i const res = _mm_or_si128(_mm_and_si128(cmp, dark), _mm_andnot_si128(cmp, d8));
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), res);
+                src += 8;
+                dst += 8;
+                zb += 8;
+                zs += 8;
+                length -= 8;
+                continue;
+            }
+            unsigned char const v = *src++;
+            if (v == 0) {
+                int const run = *src++;
+                if (run >= length) break;
+                length -= run;
+                dst += run;
+                zb += run;
+                zs += run;
+            } else {
+                if (z_min - int(*zs++) < int(*zb++)) *dst = static_cast<std::uint16_t>((*dst >> 1) & mask);
+                ++dst;
+                --length;
+            }
+        }
+        return;
+    }
+    while (length > 0) {
+        unsigned char const v = *src++;
+        int const run = v ? 1 : *src++;
+        if (v && z_min - int(*zs) < int(*zb)) *dst = static_cast<std::uint16_t>((*dst >> 1) & mask);
+        if (run >= length) break;
+        length -= run;
+        dst += run;
+        zb = WrapBuf16(zb + run, z_end, z_size);
+        zs += run;
+    }
+}
+
+inline void FastRLEBlitTransXlatAlphaZRead16(std::uint16_t *dst, const unsigned char *src, int length,
+                                             int leadskip, int z_min, std::uint16_t *zb, std::uint16_t *ab,
+                                             std::uintptr_t z_end, std::size_t z_size,
+                                             std::uintptr_t a_end, std::size_t a_size, const signed char *zs,
+                                             const std::uint16_t *xlat, const std::uint16_t *aLUT) {
+    if (leadskip > 0) {
+        int const tc = RleSkipLeading(src, leadskip);
+        dst += tc;
+        length -= tc;
+        zb = WrapBuf16(zb + tc, z_end, z_size);
+        ab = WrapBuf16(ab + tc, a_end, a_size);
+    }
+    if (length <= 0) return;
+    std::size_t const bytes = static_cast<std::size_t>(length) * 2u;
+    bool const no_wrap = reinterpret_cast<std::uintptr_t>(zb) + bytes <= z_end
+        && reinterpret_cast<std::uintptr_t>(ab) + bytes <= a_end;
+    if (no_wrap) {
+        const std::uint16_t *const xlat0 = xlat + aLUT[0];
+        bool const vector_z = z_min >= 128 && z_min <= 65407;
+        __m128i const zmin_v = _mm_set1_epi16(static_cast<short>(z_min));
+        while (length > 0) {
+            if (length >= 8 && vector_z && blit_detail::RleOpaque8(src)) {
+                __m128i const cmp = blit_detail::RleZPass8(zb, zs, zmin_v);
+                unsigned const zmask = static_cast<unsigned>(_mm_movemask_epi8(cmp));
+                if (zmask != 0) {
+                    blit_detail::TranslateAlpha8<true>(dst, src, ab, zmask, xlat, xlat0, aLUT);
+                }
+                src += 8;
+                dst += 8;
+                zb += 8;
+                ab += 8;
+                zs += 8;
+                length -= 8;
+                continue;
+            }
+            unsigned char const v = *src++;
+            if (v == 0) {
+                int const run = *src++;
+                if (run >= length) break;
+                length -= run;
+                dst += run;
+                zb += run;
+                ab += run;
+                zs += run;
+            } else {
+                if (z_min - int(*zs++) < int(*zb++)) {
+                    *dst = ab[0] == 0 ? xlat0[v] : xlat[v | aLUT[ab[0]]];
+                }
+                ++dst;
+                ++ab;
+                --length;
+            }
+        }
+        return;
+    }
+    while (length > 0) {
+        unsigned char const v = *src++;
+        int const run = v ? 1 : *src++;
+        if (v && z_min - int(*zs) < int(*zb)) *dst = xlat[v | aLUT[*ab]];
+        if (run >= length) break;
+        length -= run;
+        dst += run;
+        zb = WrapBuf16(zb + run, z_end, z_size);
+        ab = WrapBuf16(ab + run, a_end, a_size);
+        zs += run;
+    }
 }
 
 class BulletVoxelCache {

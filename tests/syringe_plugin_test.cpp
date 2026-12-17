@@ -76,6 +76,8 @@ static_assert(offsetof(ObjectClass, IsAnimAttached) == 0x84 && offsetof(ObjectCl
 static_assert(offsetof(ObjectClass, IsActive) == 0x90 && offsetof(TechnoClass, Cloak) == 0x220);
 static_assert(offsetof(ObjectClass, Layer) == 0x94 && offsetof(ObjectClass, Position) == 0x9C);
 static_assert(offsetof(TechnoClass, House) == 0x21C && offsetof(TechnoClass, Berzerk) == 0x298);
+static_assert(offsetof(TechnoClass, DeployAnim) == 0x130 && offsetof(TechnoClass, DrainAnim) == 0x1D4
+              && offsetof(TechnoClass, MindControlRingAnim) == 0x2C8);
 static_assert(offsetof(TechnoClass, IsInPlayfield) == 0x3D5 && offsetof(TechnoClass, IsOwnedByPlayer) == 0x41A
               && offsetof(TechnoClass, IsDiscoveredByPlayer) == 0x41B);
 static_assert(offsetof(TechnoTypeClass, MZone) == 0x5B4 && offsetof(BuildingTypeClass, IsInvisibleInGame) == 0x1701);
@@ -98,6 +100,8 @@ static_assert(offsetof(BulletTypeClass, IsDropping) == 0x29C && offsetof(BulletT
 static_assert(offsetof(AnimClass, AttachedBullet) == 0x17C);
 static_assert(offsetof(IonBlastClass, DisableIonBeam) == 0x10);
 static_assert(offsetof(BuildingClass, Class) == 0x520);
+static_assert(offsetof(BuildingClass, AnimToTrack) == 0x548 && offsetof(BuildingClass, Anims) == 0x55C
+              && offsetof(BuildingClass, DamageFireAnims) == 0x5C8);
 static_assert(offsetof(BuildingTypeClass, IsGate) == 0x16B7 && offsetof(BuildingTypeClass, IsTurretAnimAVoxel) == 0x16C5);
 static_assert(sizeof(StaticBufferClass::Entry) == 12);
 static_assert(offsetof(StaticBufferClass::Entry, X) == 0 && offsetof(StaticBufferClass::Entry, Y) == 2);
@@ -548,6 +552,117 @@ void SurfaceBlitAndFill() {
     MTRuntime::Shutdown();
 }
 
+void FastBlittersBitExact() {
+    std::vector<std::uint16_t> xlat(65536), alpha_base(255 * 256);
+    for (std::size_t i = 0; i < xlat.size(); ++i)
+        xlat[i] = static_cast<std::uint16_t>(i * 40503u + 0x1357u);
+    for (int row = 0; row < 255; ++row) {
+        for (int a = 0; a < 256; ++a)
+            alpha_base[row * 256 + a] = static_cast<std::uint16_t>(((row + 13 * a) & 255) << 8);
+    }
+    auto const *alpha_row = RetailAlphaRow(alpha_base.data(), 1024);
+    constexpr std::uint16_t mask = 0x7BEF;
+    constexpr int max_length = 73, max_skip = 9, max_zero_run = 13, guard = 8;
+    constexpr int z_count = 83, a_count = 89;
+    constexpr std::uint16_t depths[] = {0, 65535, 127, 128, 30000, 65407, 65408, 32768,
+                                        1, 65534, 126, 129, 29999, 30001, 65406, 65409, 32767};
+    std::array<std::uint16_t, z_count + max_zero_run> zbuf{};
+    std::array<std::uint16_t, a_count + max_zero_run> abuf{};
+    for (int i = 0; i < z_count; ++i) zbuf[i] = depths[i % std::size(depths)];
+    auto const z_end = reinterpret_cast<std::uintptr_t>(zbuf.data() + z_count);
+    auto const a_end = reinterpret_cast<std::uintptr_t>(abuf.data() + a_count);
+    constexpr auto z_size = z_count * sizeof(std::uint16_t);
+    constexpr auto a_size = a_count * sizeof(std::uint16_t);
+    std::array<std::uint16_t, max_length + 2 * guard> initial{};
+    for (std::size_t i = 0; i < initial.size(); ++i)
+        initial[i] = static_cast<std::uint16_t>(0xA5C3u + i * 7919u);
+
+    for (int first_run = 1; first_run <= 24; ++first_run) {
+        std::vector<unsigned char> src, rle;
+        for (int run = first_run; src.size() < max_length + max_skip; run = run % 24 + 1) {
+            for (int i = 0; i < run; ++i) {
+                auto const pixel = static_cast<unsigned char>(1 + (src.size() * 37 + first_run) % 255);
+                src.push_back(pixel);
+                rle.push_back(pixel);
+            }
+            auto const zeros = static_cast<unsigned char>(1 + run * 7 % max_zero_run);
+            src.insert(src.end(), zeros, 0);
+            rle.push_back(0);
+            rle.push_back(zeros);
+        }
+        std::array<signed char, max_length> zshape{};
+        for (int i = 0; i < max_length; ++i)
+            zshape[i] = static_cast<signed char>((73 * i + 16 * first_run) % 256 - 128);
+
+        auto check_case = [&](int length, int leadskip, int z_min, int z_start, int a_start, bool mixed) {
+            auto const *pixels = src.data() + leadskip;
+            // A partial leading transparent run advances the destination and buffers before Z-shape reads begin.
+            int leading = 0;
+            if (leadskip && !src[leadskip - 1]) {
+                while (leading < length && !pixels[leading]) ++leading;
+            }
+            auto plain = initial, alpha = initial, dark = initial, rle_alpha = initial;
+            for (int i = 0; i < length; ++i) {
+                auto const pixel = pixels[i];
+                if (!pixel) continue;
+                int const z = zbuf[(z_start + i) % z_count];
+                int const a = abuf[(a_start + i) % a_count];
+                auto const color = xlat[pixel | alpha_base[130 * 256 + a]];
+                int const out = guard + i;
+                plain[out] = xlat[pixel];
+                if (z_min < z) alpha[out] = color;
+                if (z_min - int(zshape[i - leading]) < z) {
+                    dark[out] = static_cast<std::uint16_t>((initial[out] >> 1) & mask);
+                    rle_alpha[out] = color;
+                }
+            }
+
+            auto dst_fast = initial;
+            auto compare = [&](const auto &dst_ref, const char *name) {
+                if (dst_fast == dst_ref) return;
+                auto const diff = std::mismatch(dst_fast.begin(), dst_fast.end(), dst_ref.begin());
+                char message[192];
+                std::snprintf(message, sizeof(message),
+                              "%s mismatch at pixel %td (run=%d length=%d leadskip=%d z_min=%d z=%d a=%d mixed=%d)",
+                              name, diff.first - dst_fast.begin() - guard, first_run, length, leadskip,
+                              z_min, z_start, a_start, int(mixed));
+                throw std::runtime_error(message);
+            };
+            auto *dst = dst_fast.data() + guard;
+            auto *zb = zbuf.data() + z_start;
+            auto *ab = abuf.data() + a_start;
+            FastBlitTransXlat16(dst, pixels, length, xlat.data());
+            compare(plain, "FastBlitTransXlat16");
+
+            dst_fast = initial;
+            FastBlitTransXlatAlphaZRead16(dst, pixels, length, z_min, zb, ab, z_end, z_size,
+                                          a_end, a_size, xlat.data(), alpha_row);
+            compare(alpha, "FastBlitTransXlatAlphaZRead16");
+
+            dst_fast = initial;
+            FastRLEBlitTransDarkenZRead16(dst, rle.data(), length, leadskip, z_min, zb,
+                                          z_end, z_size, zshape.data(), mask);
+            compare(dark, "FastRLEBlitTransDarkenZRead16");
+
+            dst_fast = initial;
+            FastRLEBlitTransXlatAlphaZRead16(dst, rle.data(), length, leadskip, z_min, zb, ab,
+                                             z_end, z_size, a_end, a_size, zshape.data(), xlat.data(), alpha_row);
+            compare(rle_alpha, "FastRLEBlitTransXlatAlphaZRead16");
+        };
+
+        for (bool mixed : {false, true}) {
+            for (int i = 0; i < a_count; ++i)
+                abuf[i] = static_cast<std::uint16_t>(mixed && i % 3 ? (i * 53) & 255 : 0);
+            for (int z_min : {-10, 0, 127, 128, 30000, 65407, 65408, 65535})
+                for (int leadskip : {0, 3, 9})
+                    for (int z_start : {1, z_count - 3})
+                        for (int a_start : {3, a_count - 5})
+                            for (int length : {1, 7, 8, 9, 31, 64, 73})
+                                check_case(length, leadskip, z_min, z_start, a_start, mixed);
+        }
+    }
+}
+
 void BulletVoxels() {
     BulletVoxelCache cache;
     BulletVoxelCache::Key key{};
@@ -965,8 +1080,12 @@ constexpr Signature signatures[] = {
     {walk_path_delay2_hook,  6, "MTWalkPathDelay2",  {0x8B, 0xB1, 0x40, 0x06, 0x00, 0x00}},
     {drive_path_delay1_hook, 6, "MTDrivePathDelay1", {0x8B, 0x90, 0x40, 0x06, 0x00, 0x00}},
     {drive_path_delay2_hook, 6, "MTDrivePathDelay2", {0x8B, 0xB1, 0x40, 0x06, 0x00, 0x00}},
-    {ground_spiral_hook, 6, "MTGroundSpiralSkip", {0x8B, 0x4C, 0x24, 0x38, 0x33, 0xC0}}
+    {ground_spiral_hook, 6, "MTGroundSpiralSkip", {0x8B, 0x4C, 0x24, 0x38, 0x33, 0xC0}},
+    {bit_blit_hook, 8, "MTBitBlitFast", {0x85, 0xF6, 0x0F, 0x8E, 0x06, 0x01, 0x00, 0x00}},
+    {rle_blit_hook, 8, "MTRLEBlitFast", {0x85, 0xC0, 0x0F, 0x8E, 0x55, 0x01, 0x00, 0x00}},
+    {detach_anim_hook,      5, "MTDetachAnimFast", {0xA1, 0xBC, 0xF5, 0xB0, 0x00}}
 };
+static_assert(std::size(signatures) == 46);
 
 struct Interval { unsigned begin, end; };
 constexpr Interval protected_sites[] = {
@@ -1133,6 +1252,12 @@ std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
                      "MTMechArrive movement instructions differ");
         check_return(0x6F9DA1u, {0x8B, 0x44, 0x24, 0x20, 0x5F, 0x5E, 0x5D, 0x5B, 0x83, 0xC4},
                      "MTGroundSpiralSkip return instructions differ");
+        check_return(0x43797Au, {0x8B, 0x7C, 0x24, 0x30, 0x8B, 0x17, 0x8B, 0xCF},
+                     "MTBitBlitFast return instructions differ");
+        check_return(0x437EE0u, {0x8B, 0x6C, 0x24, 0x1C, 0x8B, 0x55, 0x00, 0x8B},
+                     "MTRLEBlitFast return instructions differ");
+        check_return(0x725A47u, {0x5F, 0x5E, 0x5D, 0x5B, 0x59, 0xC3},
+                     "MTDetachAnimFast return instructions differ");
         std::uint32_t hash = 2166136261u;
         for (unsigned i = 0; i < s.Misc.VirtualSize; ++i)
             hash = (hash ^ static_cast<unsigned char>(file[s.PointerToRawData + i])) * 16777619u;
@@ -1175,7 +1300,8 @@ void CheckPatchedRetail(const void *mapped, const IMAGE_SECTION_HEADER &section,
             && paths.bullet_create_fast && paths.infantry_draw_fast && paths.unlimited_control
             && paths.unlimited_select && paths.arcing_fix && paths.fast_walk_fix
             && paths.ground_frame_cache && paths.smooth_path_budget
-            && paths.ground_spiral_fast && paths.ground_tile_cache,
+            && paths.ground_spiral_fast && paths.ground_tile_cache
+            && paths.fast_blitters && paths.detach_anim_fast,
             ("InspectRetail disabled required features with " + label).c_str());
 }
 
@@ -1223,6 +1349,7 @@ void RetailBenchmark(const fs::path &path) {
             && original_paths.unlimited_control && original_paths.unlimited_select && original_paths.arcing_fix
             && original_paths.fast_walk_fix && original_paths.ground_frame_cache && original_paths.smooth_path_budget
             && original_paths.ground_spiral_fast && original_paths.ground_tile_cache
+            && original_paths.fast_blitters && original_paths.detach_anim_fast
             && !original_paths.owner_check, "retail paths disabled");
     Require(hooked_paths.stable && hooked_paths.whole_loop && hooked_paths.sidebar
             && hooked_paths.dsurface_blit && hooked_paths.xsurface_blit && hooked_paths.xsurface_fill
@@ -1232,7 +1359,8 @@ void RetailBenchmark(const fs::path &path) {
             && hooked_paths.bullet_create_fast && hooked_paths.infantry_draw_fast && hooked_paths.zone_filter
             && hooked_paths.unlimited_control && hooked_paths.unlimited_select && hooked_paths.arcing_fix
             && hooked_paths.fast_walk_fix && hooked_paths.ground_frame_cache && hooked_paths.smooth_path_budget
-            && hooked_paths.ground_spiral_fast && hooked_paths.ground_tile_cache,
+            && hooked_paths.ground_spiral_fast && hooked_paths.ground_tile_cache
+            && hooked_paths.fast_blitters && hooked_paths.detach_anim_fast,
             "installed Syringe hook bytes invalidated InspectRetail split hashes");
     for (unsigned va : {0x5190DFu, infantry_draw_hook + 6u, 0x519291u})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1u << 18)),
@@ -1257,6 +1385,10 @@ void RetailBenchmark(const fs::path &path) {
             "modified pathfinding code did not disable just the smooth path budget");
     Require(inspect_cfg(defaults, 0x6F9388u).Mask() == (original_paths.Mask() & ~(1u << 26)),
             "modified ground spiral code did not disable just the ground spiral fast path");
+    Require(inspect_cfg(defaults, 0x437858u).Mask() == (original_paths.Mask() & ~(1u << 28)),
+            "modified blitter code did not disable just the fast blitters");
+    Require(inspect_cfg(defaults, 0x725A24u).Mask() == (original_paths.Mask() & ~(1u << 29)),
+            "modified animation detach code did not disable just the fast animation detach path");
     Require(!inspect_cfg(defaults, bullet_create_hook + 6u).bullet_create_fast,
             "modified bullet creation code accepted");
     for (unsigned va : {bullet_voxel_hook + 6u, bullet_voxel_store_hook + 6u, 0x4AF2A0u, 0x753C70u})
@@ -1283,8 +1415,15 @@ void RetailBenchmark(const fs::path &path) {
     Require(!ares_rev1_patch.reveal_area1 && ares_rev1_patch.reveal_area3, "RevealArea1 entry hook not detected");
     Require(!ares_rev3_patch.reveal_area3 && ares_rev3_patch.reveal_area1, "RevealArea3 entry hook not detected");
 
+    PluginSettings no_combat{};
+    no_combat.enable_combat = false;
+    auto const combat_gated = inspect_cfg(no_combat, 0);
+    Require(combat_gated.fast_blitters && !combat_gated.detach_anim_fast, "combat INI gating mismatch");
+
     PluginSettings no_render{};
     no_render.enable_render = false;
+    auto const render_gated = inspect_cfg(no_render, 0);
+    Require(!render_gated.fast_blitters && render_gated.detach_anim_fast, "render INI gating mismatch");
     no_render.enable_combat = false;
     no_render.enable_parallel_sight = false;
     auto gated = inspect_cfg(no_render, 0);
@@ -1294,7 +1433,8 @@ void RetailBenchmark(const fs::path &path) {
             && !gated.bullet_create_fast && !gated.infantry_draw_fast && !gated.zone_filter
             && gated.reveal_area1 && gated.reveal_area3 && gated.unlimited_control && gated.unlimited_select
             && gated.arcing_fix && gated.fast_walk_fix && !gated.ground_frame_cache && gated.smooth_path_budget
-            && !gated.ground_spiral_fast && !gated.ground_tile_cache,
+            && !gated.ground_spiral_fast && !gated.ground_tile_cache
+            && !gated.fast_blitters && !gated.detach_anim_fast,
             "subsystem INI gating mismatch");
 
     using Unit = MockRetailTechno;
@@ -1497,7 +1637,8 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         expected.unlimited_control = expected.unlimited_select = expected.arcing_fix = expected.fast_walk_fix = true;
         expected.ground_frame_cache = expected.smooth_path_budget = true;
         expected.ground_spiral_fast = expected.ground_tile_cache = true;
-        Require(expected.Mask() == 0xFFFFFFDu && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
+        expected.fast_blitters = expected.detach_anim_fast = true;
+        Require(expected.Mask() == 0x3FFFFFFDu && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
                 "DLL MTSyringeInspectModule disabled retail gamemd.exe features");
         for (const auto &ext : external_dlls) {
             Require(fs::exists(ext), "external Syringe plugin DLL not found");
@@ -1515,6 +1656,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         no_render_expected.sidebar = no_render_expected.dsurface_blit = no_render_expected.xsurface_blit = false;
         no_render_expected.xsurface_fill = no_render_expected.voxel_cache = no_render_expected.layer_sort = false;
         no_render_expected.fast_sort_y = false;
+        no_render_expected.fast_blitters = false;
         no_render_expected.bullet_voxel_cache = no_render_expected.ionblast_draw = no_render_expected.infantry_draw_fast = false;
         Require((no_render_expected.Mask() & (1u << 17)) != 0
                 && inspect_mod(mapped_base, disk_bytes) == no_render_expected.Mask(),
@@ -1540,6 +1682,8 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         check_gate(L"EnableSmoothPathBudget", 25);
         check_gate(L"EnableGroundSpiralFast", 26);
         check_gate(L"EnableGroundTileCache", 27);
+        check_gate(L"EnableFastBlitters", 28);
+        check_gate(L"EnableDetachAnimFast", 29);
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"true", L".\\RA2MD.INI") != FALSE
                 && WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"false", L".\\RA2ModernMT.ini") != FALSE,
                 "arcing fix INI writes failed");
@@ -1561,6 +1705,7 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         AntiStutterBudgetAndCache();
         Presentation();
         SurfaceBlitAndFill();
+        FastBlittersBitExact();
         VoxelCacheAndSort();
         BulletVoxels();
         ArcingBallistics();
