@@ -1238,6 +1238,8 @@ std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
         check_return(0x6D9F71u, {0xC2, 0x0C, 0x00}, "MTAddSelectable return instructions differ");
         check_return(0x6DA13Eu, {0x5F, 0x5E, 0x5D, 0xB8, 0x01, 0x00, 0x00, 0x00},
                      "MTRubberBandExtra return instructions differ");
+        check_return(0x6DA729u, {0x8B, 0xCE, 0xFF, 0xD0},
+                     "Tactical::Select_These callback calling convention differs");
         check_return(0x6DC426u, {0xC3}, "MTSelectableCount return instructions differ");
         check_return(0x6DC43Eu, {0xC2, 0x04, 0x00}, "MTSelectableObject return instructions differ");
         check_return(0x48A9CAu, {0xC2, 0x14, 0x00}, "MTCalcProjectilePitch return instructions differ");

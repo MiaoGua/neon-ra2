@@ -1015,7 +1015,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTSelectTheseExtra(SyringeRegi
     using TypeSelFn = void (__fastcall *)(Address);
     using IsVehFn = bool (__thiscall *)(Address);
     using QueryBool = bool (__thiscall *)(Address);
-    using CallbackFn = void (__cdecl *)(Address);
+    using CallbackFn = void (__fastcall *)(Address);
     for (std::size_t i = 0; i < g_ExtraSelect.Count(); ++i) {
         auto const e = g_ExtraSelect.Entries()[i];
         Address const obj = e.object;
