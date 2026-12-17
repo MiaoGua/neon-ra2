@@ -327,8 +327,12 @@ void TryDeferPathDelay(Address foot) {
     int const started = Read<int>(foot, 0x640);
     int const timer = Read<int>(foot, 0x648);
     if ((started == -1 && timer > 0) || (started != -1 && std::int64_t(frame) - started < timer)) return;
-    if (!g_PathBudget.ShouldDefer(frame)) return;
-    int const delay = PathBudgetTracker::StaggerDelay(foot, frame);
+    bool const is_new_navcom = Read<unsigned char>(foot, 0x68A) != 0;
+    Address const house = Read<Address>(foot, 0x21C);
+    Address const player = Read<Address>(0x00A83D4C);
+    bool const is_human = house != 0 && house == player;
+    int delay = 0;
+    if (!g_PathBudget.EvaluateDefer(foot, frame, is_new_navcom, is_human, delay)) return;
     Write<int>(foot, frame, 0x640);
     Write<int>(foot, 0, 0x644);
     Write<int>(foot, delay, 0x648);

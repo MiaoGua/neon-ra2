@@ -189,8 +189,8 @@ struct PluginSettings {
     int workers = 0;
     bool ground_frame_cache = true;
     bool smooth_path_budget = true;
-    int path_budget_us = 2000;
-    int path_min_quota = 8;
+    int path_budget_us = 3000;
+    int path_min_quota = 12;
     bool ground_spiral_fast = true;
     bool ground_tile_cache = true;
     bool fast_blitters = true;
@@ -475,6 +475,25 @@ RetailPaths InspectRetail(bool target, bool present, Hash hash, Word word) {
 }
 
 class PathBudgetTracker {
+    struct UnitSlot {
+        std::uintptr_t unit = 0;
+        int first_deferred = -1;
+        int last_seen = -1;
+        int last_granted = -1;
+        std::uint8_t defer_count = 0;
+    };
+    static constexpr unsigned Slots = 8192;
+    static constexpr int FreshCap = 24;
+    static constexpr int StarvingCap = 16;
+    static constexpr int MaxDeferrals = 2;
+    static constexpr int MaxWaitFrames = 8;
+    static constexpr int HogCooldownFrames = 8;
+
+    std::vector<UnitSlot> slots_;
+    int new_order_grants_ = 0;
+    int fresh_grants_ = 0;
+    int starving_grants_ = 0;
+    int deferred_this_frame_ = 0, deferred_prev_frame_ = 0;
     int paths_ = 0, depth_ = 0, last_frame_ = -1;
     std::int64_t spent_ticks_ = 0, start_tick_ = 0;
     std::int64_t qpc_freq_ = 0, budget_ticks_ = INT64_MAX;
@@ -490,10 +509,20 @@ public:
 
     void SyncFrame(int frame) {
         if (frame == last_frame_) return;
-        last_frame_ = frame;
+        if (frame < last_frame_) {
+            std::fill(slots_.begin(), slots_.end(), UnitSlot{});
+            deferred_prev_frame_ = 0;
+        } else {
+            deferred_prev_frame_ = (frame == last_frame_ + 1) ? deferred_this_frame_ : 0;
+        }
+        deferred_this_frame_ = 0;
+        new_order_grants_ = 0;
+        fresh_grants_ = 0;
+        starving_grants_ = 0;
         paths_ = 0;
         spent_ticks_ = 0;
         depth_ = 0;
+        last_frame_ = frame;
     }
 
     void BeginPath(int frame, std::int64_t now_tick) {
@@ -510,6 +539,96 @@ public:
 
     bool ShouldDefer(int frame) const {
         return frame == last_frame_ && paths_ >= min_quota_ && spent_ticks_ >= budget_ticks_;
+    }
+
+    bool EvaluateDefer(std::uintptr_t unit, int frame, bool is_new_navcom, bool is_human, int &out_delay) {
+        SyncFrame(frame);
+        if (slots_.empty()) {
+            try {
+                slots_.resize(Slots);
+            } catch (...) {
+                return false;
+            }
+        }
+
+        auto const start = ((unit >> 4) ^ (unit >> 14)) & (Slots - 1u);
+        UnitSlot *slot = nullptr, *reusable = nullptr;
+        for (unsigned probe = 0; probe < 8; ++probe) {
+            auto &s = slots_[(start + probe) & (Slots - 1u)];
+            if (s.unit == unit) {
+                slot = &s;
+                break;
+            }
+            if (!reusable && (s.unit == 0 || std::int64_t(frame) - s.last_seen > 24)) reusable = &s;
+        }
+        if (!slot && reusable) {
+            slot = reusable;
+            *slot = {unit, -1, frame, -1, 0};
+        }
+
+        auto const hash = static_cast<unsigned>((unit >> 4) ^ static_cast<std::uintptr_t>(frame));
+        if (!slot) {
+            if (ShouldDefer(frame) && !is_new_navcom && (hash & 3u) != 0) {
+                out_delay = 1 + static_cast<int>(hash & 3u);
+                ++deferred_this_frame_;
+                return true;
+            }
+            return false;
+        }
+
+        slot->last_seen = frame;
+        if (slot->last_granted == frame) return false;
+
+        bool const budget_full = ShouldDefer(frame);
+        bool const congested = deferred_prev_frame_ > 0 || deferred_this_frame_ > 0;
+        int const fresh_limit = is_human ? (FreshCap * 2) : FreshCap;
+        int const starving_limit = is_human ? (StarvingCap * 2) : StarvingCap;
+
+        auto grant = [&](int *counter) {
+            if (counter) ++*counter;
+            slot->first_deferred = -1;
+            slot->defer_count = 0;
+            slot->last_granted = frame;
+            return false;
+        };
+        auto defer = [&](int delay) {
+            if (slot->first_deferred < 0) slot->first_deferred = frame;
+            if (slot->defer_count < 255) ++slot->defer_count;
+            ++deferred_this_frame_;
+            out_delay = delay;
+            return true;
+        };
+
+        // New orders and cold starts have separate quotas once the normal budget runs out.
+        if (is_new_navcom) {
+            if (!budget_full) return grant(nullptr);
+            if (new_order_grants_ < fresh_limit) return grant(&new_order_grants_);
+            return defer(1 + static_cast<int>(hash & 1u));
+        }
+
+        if (slot->last_granted < 0) {
+            if (!budget_full) return grant(nullptr);
+            if (fresh_grants_ < fresh_limit) return grant(&fresh_grants_);
+            return defer(1 + static_cast<int>(hash & 1u));
+        }
+
+        // Recently granted units yield during congestion without accruing starvation priority.
+        if (congested && frame - slot->last_granted <= HogCooldownFrames) {
+            ++deferred_this_frame_;
+            out_delay = 4 + static_cast<int>(hash & 3u);
+            return true;
+        }
+
+        bool const starving = slot->first_deferred >= 0
+            && (slot->defer_count >= MaxDeferrals || (frame - slot->first_deferred) >= MaxWaitFrames);
+        if (starving) {
+            if (!budget_full) return grant(nullptr);
+            if (starving_grants_ < starving_limit) return grant(&starving_grants_);
+            return defer(1 + static_cast<int>(hash & 1u));
+        }
+
+        if (!budget_full) return grant(nullptr);
+        return defer(2 + static_cast<int>(hash & 3u));
     }
 
     static int StaggerDelay(std::uintptr_t unit_key, int frame) {

@@ -136,6 +136,7 @@ static_assert(offsetof(FootClass, RouteQueue) == 0x588 && offsetof(FootClass, Na
 static_assert(offsetof(FootClass, SuspendedNavCom) == 0x5A8 && offsetof(FootClass, NavQueue) == 0x5AC);
 static_assert(offsetof(FootClass, MegaDestination) == 0x5C8 && offsetof(FootClass, MegaTarget) == 0x5CC);
 static_assert(offsetof(FootClass, Team) == 0x5D4 && offsetof(FootClass, Member) == 0x5D8);
+static_assert(offsetof(FootClass, IsNewNavCom) == 0x68A);
 static_assert(offsetof(FootClass, ParasiteEatingMe) == 0x694);
 static_assert(offsetof(UnitClass, Class) == 0x6C4 && offsetof(UnitClass, FollowingMe) == 0x6C8);
 static_assert(offsetof(BuildingClass, Factory) == 0x524 && offsetof(BuildingClass, WhomToRepay) == 0x540);
@@ -414,7 +415,7 @@ void Targeting() {
 
 void AntiStutterBudgetAndCache() {
     PluginSettings const defaults{};
-    Require(defaults.path_budget_us == 2000 && defaults.path_min_quota == 8, "path budget defaults changed");
+    Require(defaults.path_budget_us == 3000 && defaults.path_min_quota == 12, "path budget defaults changed");
     RetailPaths clears{};
     clears.fast_buffer_clear = defaults.EffectiveFastBufferClear();
     Require(clears.AnyParallel() && clears.Mask() == (1u << 30), "buffer clears did not enable workers");
@@ -469,6 +470,75 @@ void AntiStutterBudgetAndCache() {
         delays |= 1u << (delay - 1);
     }
     Require(delays == 0xFFu, "distinct units did not spread across all eight path delays");
+
+    budget.Configure(1000000, 3000, 12);
+    struct PathRequest {
+        int next_ready_frame = 100;
+        int first_grant = 0;
+        bool is_new_navcom = false;
+    };
+    std::array<PathRequest, 200> front{};
+    std::array<PathRequest, 40> tail{};
+    for (int j = 0; j < 20; ++j) tail[j].is_new_navcom = true;
+    std::array<PathRequest, 40> mid_battle{};
+    for (int k = 0; k < 40; ++k) {
+        mid_battle[k].next_ready_frame = 115;
+        mid_battle[k].is_new_navcom = k < 20;
+    }
+    std::uintptr_t last_deferred = 0;
+    for (frame = 100; frame <= 129; ++frame) {
+        int deferred = 0;
+        auto request_path = [&](std::uintptr_t unit, PathRequest &request) {
+            if (frame < request.next_ready_frame) return;
+            int delay = 0;
+            bool const defer = budget.EvaluateDefer(unit, frame, request.is_new_navcom, false, delay);
+            if (frame == 101 && unit == 0x100000) {
+                Require(!budget.ShouldDefer(frame) && defer && delay >= 4 && delay <= 7,
+                        "first front unit did not yield for 4 to 7 frames before the budget filled");
+            }
+            if (defer) {
+                Require(delay > 0, "deferred path received no retry delay");
+                request.next_ready_frame = frame + delay;
+                last_deferred = unit;
+                ++deferred;
+                return;
+            }
+            if (!request.first_grant) request.first_grant = frame;
+            request.is_new_navcom = false;
+            request.next_ready_frame = frame + 1;
+            run_path(300);
+            Require(!budget.EvaluateDefer(unit, frame, false, false, delay),
+                    "same-frame recursive retry was deferred after a grant");
+        };
+        for (int i = 0; i < 200; ++i) request_path(0x100000 + i * 0x400, front[i]);
+        for (int j = 0; j < 40; ++j) {
+            if (!tail[j].first_grant) request_path(0x200000 + j * 0x400, tail[j]);
+        }
+        if (frame >= 115) {
+            for (int k = 0; k < 40; ++k) {
+                if (!mid_battle[k].first_grant) request_path(0x300000 + k * 0x400, mid_battle[k]);
+            }
+        }
+        if (frame == 100) {
+            Require(front[0].first_grant == 100 && deferred > 0,
+                    "first frame did not grant the front unit and defer later requests");
+        }
+    }
+    for (int j = 0; j < 40; ++j) {
+        int const first_grant = tail[j].first_grant;
+        if (j < 20) {
+            Require(first_grant >= 100 && first_grant <= 108, "fresh tail unit missed its eight-frame cold-start deadline");
+        } else {
+            Require(first_grant >= 100 && first_grant <= 112, "AI tail unit missed its twelve-frame deadline");
+        }
+    }
+    for (auto const &request : mid_battle) {
+        int const first_grant = request.first_grant;
+        Require(first_grant >= 115 && first_grant <= 118, "mid-battle unit missed its three-frame deadline");
+    }
+    int rollback_delay = 0;
+    Require(!budget.EvaluateDefer(last_deferred, 1, false, false, rollback_delay),
+            "frame rollback retained a deferred path slot");
 
     constexpr int count = 320;
     constexpr std::uint8_t houses[] = {0, 1, 2, 5};

@@ -41,7 +41,7 @@
   - **卷屏缓冲区清理**（`EnableFastBufferClear`）使用 SSE2 每次填充 8 个 16 位 Z 或 A 缓冲区元素。单次填充达到 65,536 个元素时可由渲染线程池并行处理。体素姿态缓存每次可跳过 16 个连续透明像素。
   - **脏矩形登记加速**（`EnableFastDirtyArea`）在 `Tactical::Register_Dirty_Area` 中先用包围盒排除不相交的区域，保留原版矩形合并与迷雾刷新规则。空间不足时由原版代码扩容。
   - **地面索敌**按阵营共享每帧的 32×32 空间位图与区域缓存（`EnableGroundFrameCache`）。警戒螺旋扫描（`EnableGroundSpiralFast`）先通过空间位图跳过无目标区域并按包围盒过滤，配合 4×4 区块共享的前四名候选目标缓存（`EnableGroundTileCache`）大幅降低索敌开销。
-  - **寻路帧预算**（`EnableSmoothPathBudget`）默认每帧 2 ms（`SmoothPathBudgetUs=2000`），至少处理 8 次寻路（`SmoothPathMinQuota=8`）后才会错开后续请求。仅在单人任务和遭遇战中生效。
+  - **寻路帧预算**（`EnableSmoothPathBudget`）默认每帧预算为 3 ms（`SmoothPathBudgetUs=3000`），最低配额为 12 次（`SmoothPathMinQuota=12`）。拥堵时采用轮转调度，优先处理新指令，并提高多次推迟或等待过久的请求的优先级，避免单位过多时排在 `Logic[]` 末尾的新生单位因长期等不到寻路而停在原地。仅在单人任务和遭遇战中生效。
   - **对象解绑**通过 `EnableDetachAnimFast` 跳过未引用目标动画的建筑。`ParticleSystemClass` 快速解绑（`EnableSyringeDetachBulletFast`）优先通知来源对象，来源为空时只通知持有该粒子系统的单位或建筑。
   - **通用对象解绑预筛**（`EnableDetachObjectFast`）复用 `EnableSyringeDetachBulletFast` 的钩子。`ObjectPtrTracker` 中的对象达到 512 个时，工作线程可并行筛选需要解绑的对象，主线程按原顺序调用 `Detach`。列表长度或存储地址发生变化时，主线程从下一项继续串行筛选。
   - 2,048 槽单位与弹体体素姿态缓存、并行 `DSurface`/`XSurface` 位块传输与填充、离地判断加速（`MTInfantryDrawFast`）、高密度子母弹/冲击波渲染与对象解绑加速。
