@@ -952,7 +952,7 @@ constexpr Signature signatures[] = {
     {selectable_count_hook,   6, "MTSelectableCount",  {0x8B, 0x81, 0xB0, 0x0D, 0x00, 0x00}},
     {selectable_object_hook,  7, "MTSelectableObject", {0x8B, 0x44, 0x24, 0x04, 0x8D, 0x04, 0x40}},
     {calc_pitch_hook,  7, "MTCalcProjectilePitch", {0x83, 0xEC, 0x08, 0x8D, 0x44, 0x24, 0x14}},
-    {arcing_fire_hook, 6, "MTArcingFireFix",       {0x8B, 0x0D, 0xE0, 0x71, 0x88, 0x00}},
+    {arcing_fire_hook, 7, "MTArcingFireFix",       {0xDB, 0x84, 0x24, 0x98, 0x00, 0x00, 0x00}},
     {walk_arrive_hook, 9, "MTWalkArrive",    {0x83, 0xF8, 0x11, 0x0F, 0x8D, 0x0C, 0x02, 0x00, 0x00}},
     {walk_clamp_hook,  7, "MTWalkStepClamp", {0x8B, 0x4D, 0x0C, 0x89, 0x44, 0x24, 0x14}},
     {mech_arrive_hook, 9, "MTMechArrive",    {0x83, 0xF8, 0x10, 0x0F, 0x8D, 0xC4, 0x02, 0x00, 0x00}},
@@ -980,6 +980,7 @@ constexpr Interval protected_sites[] = {
     {0x6F8EE3, 0x6F8EE9}, {0x6F8F1F, 0x6F8F25}, {0x6F90F8, 0x6F90FE},
     {0x6F9039, 0x6F903E}, {0x6F9AF4, 0x6F9AFA}, {0x6F9B7E, 0x6F9B83}, {0x6F9BAE, 0x6F9BB8},
     {0x6F9C67, 0x6F9C6C}, {0x6F9CE9, 0x6F9CF3}, {0x6F9D13, 0x6F9D1A},
+    {0x6FECB2, 0x6FECB8},
     {0x7072A1, 0x7072A7}, {0x7077EE, 0x7077F4},
     {0x70CD10, 0x70D0D0}, {0x71C730, 0x71C900}, {0x73B4A0, 0x73C144},
     {0x7B9510, 0x7B9516}, {0x7BB445, 0x7BB44B}, {0x7C89D4, 0x7C89DA}
@@ -1245,8 +1246,11 @@ void RetailBenchmark(const fs::path &path) {
     for (unsigned va : {0x6D9EF6u, reset_selectables_hook - 1u, reset_selectables_hook + 10u, 0x6DA664u, 0x6DA66Fu})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1u << 21)),
                 "modified selectable code did not disable just unlimited selection");
-    Require(inspect_cfg(defaults, 0x48A8D7u).Mask() == (original_paths.Mask() & ~(1u << 22)),
-            "modified projectile pitch code did not disable just the arcing fix");
+    for (unsigned va = 0x6FECB2u; va < 0x6FECB8u; ++va)
+        Require(inspect_cfg(defaults, va, true).arcing_fix, "Phobos ApplyGravity disabled the arcing fix");
+    for (unsigned va : {0x48A8D7u, 0x6FECB1u, 0x6FECB8u, arcing_fire_hook - 1u, arcing_fire_hook + 7u})
+        Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1u << 22)),
+                "modified projectile code did not disable just the arcing fix");
     Require(inspect_cfg(defaults, 0x75BD30u).Mask() == (original_paths.Mask() & ~(1u << 23)),
             "modified walk code did not disable just the fast walk fix");
     Require(inspect_cfg(defaults, 0x42C905u).Mask() == (original_paths.Mask() & ~(1u << 25)),

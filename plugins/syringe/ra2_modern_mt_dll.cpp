@@ -69,7 +69,7 @@ extern "C" {
         {selectable_count_hook, 6, "MTSelectableCount"},
         {selectable_object_hook, 7, "MTSelectableObject"},
         {calc_pitch_hook, 7, "MTCalcProjectilePitch"},
-        {arcing_fire_hook, 6, "MTArcingFireFix"},
+        {arcing_fire_hook, 7, "MTArcingFireFix"},
         {walk_arrive_hook, 9, "MTWalkArrive"},
         {walk_clamp_hook, 7, "MTWalkStepClamp"},
         {mech_arrive_hook, 9, "MTMechArrive"},
@@ -1059,18 +1059,16 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTCalcProjectilePitch(SyringeR
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTArcingFireFix(SyringeRegisters *r) {
     if (!r || r->origin != arcing_fire_hook || !Features().arcing_fix
-        || !r->ESI || !r->EBX || !r->EAX || !r->EBP || !r->ESP) return 0;
+        || !r->ESI || !r->EBX || !r->EBP || !r->ESP) return 0;
     // Radial fans keep their spread and use MTCalcProjectilePitch.
     if (Read<int>(r->ESP, 0x68) > 0) return 0;
+    Address const btype = Read<Address>(r->EBX, 0xAC);
+    if (!btype) return 0;
     // Turning, vertical and dropping projectiles also use MTCalcProjectilePitch.
-    if (Read<int>(r->EAX, 0x2DC) > 0 || Read<unsigned char>(r->EAX, 0x2C0) != 0
-        || Read<unsigned char>(r->EAX, 0x29C) != 0) return 0;
+    if (Read<int>(btype, 0x2DC) > 0 || Read<unsigned char>(btype, 0x2C0) != 0
+        || Read<unsigned char>(btype, 0x29C) != 0) return 0;
 
-    Address const rules = Read<Address>(0x008871E0);
-    if (!rules) return 0;
-    double gravity = static_cast<double>(Read<int>(rules, 0x16B8));
-    if (Read<unsigned char>(r->EAX, 0x295) != 0) gravity *= 0.5;
-
+    double const gravity = Read<double>(r->ESP, 0x70);
     int const dx = Read<int>(r->ESP, 0x94), dy = Read<int>(r->ESP, 0x98), dz = static_cast<int>(r->EDI);
     int const max_speed = Read<int>(r->ESP, 0x28);
     int const which = Read<int>(r->EBP, 0x0C);

@@ -92,7 +92,7 @@ inline constexpr std::uint32_t select_these_extra_hook = 0x6DA71Au;
 inline constexpr std::uint32_t selectable_count_hook = 0x6DC420u;
 inline constexpr std::uint32_t selectable_object_hook = 0x6DC430u;
 inline constexpr std::uint32_t calc_pitch_hook = 0x48A8D0u;
-inline constexpr std::uint32_t arcing_fire_hook = 0x6FECB2u;
+inline constexpr std::uint32_t arcing_fire_hook = 0x6FECD5u;
 inline constexpr std::uint32_t walk_arrive_hook = 0x75BD70u;
 inline constexpr std::uint32_t walk_clamp_hook = 0x75BFC6u;
 inline constexpr std::uint32_t mech_arrive_hook = 0x5B11DDu;
@@ -349,8 +349,9 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(selectable_object_hook + 7, 0x6DC441u) == 0x2A6194B7u;
     p.arcing_fix = s.EffectiveArcingFix()
         && span(calc_pitch_hook + 7, 0x48A9CDu) == 0x2DEE1F3Du
-        && span(0x6FEC90u, arcing_fire_hook) == 0x9D47D3E9u
-        && span(arcing_fire_hook + 6, 0x6FED2Eu) == 0x4A713884u
+        && span(0x6FEC90u, 0x6FECB2u) == 0x9D47D3E9u
+        && span(0x6FECB8u, arcing_fire_hook) == 0xBEACFE2Eu
+        && span(arcing_fire_hook + 7, 0x6FED2Eu) == 0xEC4CB042u
         && span(0x70D590u, 0x70D650u) == 0xEC5DFD0Eu;
     p.fast_walk_fix = s.EffectiveFastWalkFix()
         && span(0x75BD30u, walk_arrive_hook) == 0xC90456DDu
