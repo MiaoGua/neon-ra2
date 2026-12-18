@@ -105,9 +105,10 @@ extern "C" {
         {find_path_hier_hook, 6, "MTFastHierPath"},
         {basic_path_reuse_hook, 7, "MTBasicPathReuse"},
         {basic_path_store_hook, 9, "MTBasicPathStore"},
-        {adjust_threat_hook, 6, "MTAdjustThreatSafe"}
+        {adjust_threat_hook, 6, "MTAdjustThreatSafe"},
+        {find_path_regular_hook, 7, "MTFastFindPathRegular"}
     };
-    static_assert(std::size(MTSyringeHooks) == 67);
+    static_assert(std::size(MTSyringeHooks) == 68);
     extern __declspec(allocate(".syexe00")) const SyringeHost MTRetailHost = {0x098465B3, "gamemd"};
 }
 #pragma comment(linker, "/include:_MTSyringeHooks")
@@ -172,7 +173,7 @@ PluginSettings ReadSettings() {
     s.ground_frame_cache = flag(L"EnableGroundFrameCache", true);
     s.ground_spiral_fast = flag(L"EnableGroundSpiralFast", true);
     s.ground_tile_cache = flag(L"EnableGroundTileCache", true);
-    s.smooth_path_budget = flag(L"EnableSmoothPathBudget", true);
+    s.smooth_path_budget = flag(L"EnableSmoothPathBudget", false);
     s.fast_blitters = flag(L"EnableFastBlitters", true);
     s.detach_anim_fast = flag(L"EnableDetachAnimFast", true);
     s.enable_fast_buffer_clear = flag(L"EnableFastBufferClear", true);
@@ -187,6 +188,8 @@ PluginSettings ReadSettings() {
     s.enable_fast_hier_path = flag(L"EnableFastHierPath", true);
     s.enable_long_route_cache = flag(L"EnableLongRouteCache", true);
     s.enable_threat_bounds_fix = flag(L"EnableThreatBoundsFix", true);
+    s.enable_fast_syringe_hooks = flag(L"EnableFastSyringeHooks", true);
+    s.enable_fast_regular_path = flag(L"EnableFastRegularPath", true);
     for (auto file : {mo, md, mt}) {
         s.workers = static_cast<int>(GetPrivateProfileIntW(section, L"WorkerThreads", s.workers, file));
         s.path_budget_us = static_cast<int>(GetPrivateProfileIntW(section, L"SmoothPathBudgetUs", s.path_budget_us, file));
@@ -249,6 +252,7 @@ static PathBudgetTracker g_PathBudget;
 static std::atomic<std::uint64_t> g_MapTopologyEpoch{1};
 static thread_local HierPathCache g_HierCache;
 static thread_local HierMinHeap g_HierHeap;
+static thread_local RegularPathScratch g_RegularScratch;
 static thread_local LongRouteCache g_RouteCache;
 static thread_local GroundFrameCache g_GroundCache;
 static thread_local GroundTileCache g_TileCache;
@@ -293,6 +297,83 @@ void EnsureMultiCoreAffinity(bool enabled, bool final_pass) {
     if (final_pass) unlocked.store(true, std::memory_order_release);
 }
 
+bool IsExecRegion(const MEMORY_BASIC_INFORMATION &region) {
+    constexpr DWORD exec = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    return region.State == MEM_COMMIT && !(region.Protect & (PAGE_GUARD | PAGE_NOACCESS))
+        && (region.Protect & exec) != 0;
+}
+
+bool IsExecCode(Address addr, std::size_t len) {
+    MEMORY_BASIC_INFORMATION region{};
+    if (!VirtualQuery(reinterpret_cast<const void *>(addr), &region, sizeof(region)) || !IsExecRegion(region))
+        return false;
+    auto const region_end = std::uint64_t(reinterpret_cast<Address>(region.BaseAddress)) + region.RegionSize;
+    return std::uint64_t(addr) + len <= region_end;
+}
+
+void PatchOriginRel32(Address origin, Address target) {
+    auto *code = reinterpret_cast<void *>(origin);
+    DWORD old{}, ignored{};
+    if (!VirtualProtect(code, 5, PAGE_EXECUTE_READWRITE, &old)) return;
+    Write<std::int32_t>(origin + 1u, static_cast<std::int32_t>(target - (origin + 5u)));
+    VirtualProtect(code, 5, old, &ignored);
+    FlushInstructionCache(GetCurrentProcess(), code, 5);
+}
+
+void InstallFastSyringeTrampolines() {
+    Address cursor = 0x00010000u;
+    while (cursor < 0x7FFF0000u) {
+        MEMORY_BASIC_INFORMATION region{};
+        if (!VirtualQuery(reinterpret_cast<const void *>(cursor), &region, sizeof(region))) break;
+        Address const page_va = reinterpret_cast<Address>(region.BaseAddress);
+        Address const next = page_va + region.RegionSize;
+        if (next <= cursor) break;
+        cursor = next;
+        if (!IsExecRegion(region) || region.Type != MEM_PRIVATE || region.BaseAddress != region.AllocationBase
+            || region.RegionSize < 0x1000u) continue;
+
+        auto *page = static_cast<std::uint8_t *>(region.BaseAddress);
+        std::uint32_t origin, first_hook_fn;
+        if (!MatchSyringeBlock(page, page_va, 0, origin, first_hook_fn) || !IsExecCode(first_hook_fn, 6)
+            || origin < 0x00401000u || origin > 0x007DC000u - 5u || !IsExecCode(origin, 5)
+            || Read<unsigned char>(origin) != 0xE9
+            || origin + 5u + Read<std::int32_t>(origin + 1u) != page_va) continue;
+
+        std::uint32_t hook_fns[6] = {first_hook_fn};
+        int hook_count = 1;
+        while (hook_count < 6 && (hook_count + 1) * syringe_block_size <= 0xEAu) {
+            unsigned const offset = hook_count * syringe_block_size;
+            std::uint32_t next_origin, hook_fn;
+            if (!MatchSyringeBlock(page + offset, page_va + offset, origin, next_origin, hook_fn)
+                || !IsExecCode(hook_fn, 6)) break;
+            hook_fns[hook_count++] = hook_fn;
+        }
+        // Leave incomplete or oversized hook chains intact.
+        unsigned const stolen_offset = hook_count * syringe_block_size;
+        if (page[stolen_offset] == 0x60 && page[stolen_offset + 1] == 0x9C) continue;
+
+        if (hook_count == 1 && Read<unsigned char>(hook_fns[0]) == 0xB8
+            && Read<unsigned char>(hook_fns[0] + 5u) == 0xC3) {
+            auto const target = Read<std::uint32_t>(hook_fns[0] + 1u);
+            if (target >= 0x00401000u && target <= 0x007DC000u - 8u && IsExecCode(target, 8)
+                && !StartsWithFlagConsumer(reinterpret_cast<const std::uint8_t *>(target))) {
+                PatchOriginRel32(origin, target);
+                continue;
+            }
+        }
+
+        auto *stub = page + fast_syringe_stub_offset;
+        if (std::any_of(stub, page + 0x700u, [](std::uint8_t byte) { return byte != 0; })) continue;
+        DWORD old_prot{}, ignored{};
+        bool const change_prot = region.Protect != PAGE_EXECUTE_READWRITE;
+        if (change_prot && !VirtualProtect(stub, 0x600u, PAGE_EXECUTE_READWRITE, &old_prot)) continue;
+        Address const stub_va = page_va + fast_syringe_stub_offset;
+        auto const written = EmitFastSyringeChain(stub, stub_va, origin, hook_fns, hook_count, page_va + stolen_offset);
+        if (change_prot) VirtualProtect(stub, 0x600u, old_prot, &ignored);
+        if (written && FlushInstructionCache(GetCurrentProcess(), stub, written)) PatchOriginRel32(origin, stub_va);
+    }
+}
+
 const RetailPaths &Features() {
     static const RetailPaths features = [] {
         auto settings = ReadSettings();
@@ -315,12 +396,14 @@ const RetailPaths &Features() {
             || paths.smooth_path_budget || paths.fast_blitters || paths.detach_anim_fast || paths.fast_buffer_clear
             || paths.detach_object_fast || paths.fast_dirty_area || paths.parallel_blit_queue
             || paths.fast_lasers || paths.fast_radar || paths.fx_overdraw_dedup || paths.fast_alpha_shapes
-            || paths.fast_vector_find || paths.fast_hier_path || paths.long_route_cache || paths.threat_bounds_fix) {
+            || paths.fast_vector_find || paths.fast_hier_path || paths.long_route_cache || paths.threat_bounds_fix
+            || paths.fast_syringe_hooks || paths.fast_regular_path) {
             HMODULE pinned{};
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                     reinterpret_cast<LPCWSTR>(&MTSyringeHooks), &pinned)) {
                 return RetailPaths{};
             }
+            if (paths.fast_syringe_hooks) InstallFastSyringeTrampolines();
             if (paths.smooth_path_budget) {
                 LARGE_INTEGER frequency{};
                 if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
@@ -1312,6 +1395,18 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTRegSubzone(SyringeRegisters 
 
 namespace {
 
+struct AvoidanceGuard {
+    Address astar, foot;
+
+    AvoidanceGuard(Address search, Address unit, int avoidance)
+        : astar(search), foot(avoidance ? unit : 0) { Toggle(); }
+    ~AvoidanceGuard() { Toggle(); }
+
+    void Toggle() const {
+        if (foot) reinterpret_cast<void (__thiscall *)(Address, Address)>(0x0042ACF0)(astar, foot);
+    }
+};
+
 struct HierLevel {
     int start, end, entry_count, bound;
     int *final_ids, *working_ids;
@@ -1485,6 +1580,251 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastHierPath(SyringeRegister
         if (!avoid_threats) g_HierCache.Store(lvl, epoch, bound, s_sub, e_sub, mzone, true, out_path, path_count);
     }
     return finish(true);
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeRegisters *r) {
+    if (!r || r->origin != find_path_regular_hook || !Features().fast_regular_path || !r->ECX || !r->ESP) return 0;
+    Address const astar = r->ECX;
+    Address const from_ptr = Read<Address>(r->ESP, 4);
+    Address const to_ptr = Read<Address>(r->ESP, 8);
+    Address const foot = Read<Address>(r->ESP, 12);
+    auto *const moves = Read<int *>(r->ESP, 16);
+    int max_loops = Read<int>(r->ESP, 20);
+    bool const with_hs = Read<unsigned char>(r->ESP, 24) != 0;
+    if (!from_ptr || !to_ptr || !foot || !moves) return 0;
+
+    auto const *map_array = Read<const Address *>(0x0087F924);
+    int const stride = Read<int>(0x0089C2DC);
+    Address const cell_subzones = Read<Address>(0x0087F858);
+    int const cell_zone_count = Read<int>(0x0087F854);
+    int const play_w = Read<int>(0x0087F8DC);
+    int const play_h = Read<int>(0x0087F8E0);
+    if (!map_array || Read<int>(0x0087F928) < 0x40000 || stride <= 0 || stride > 1024
+        || !cell_subzones || cell_zone_count <= 0 || unsigned(cell_zone_count) > (UINTPTR_MAX - cell_subzones) / 10u
+        || play_w <= 0 || play_w > 512 || play_h <= 0 || play_h > 512) return 0;
+
+    auto const in_map = [](CellWord w) {
+        return static_cast<unsigned>(w.x) < 512u && static_cast<unsigned>(w.y) < 512u;
+    };
+    auto const from_w = Read<CellWord>(from_ptr);
+    auto const to_w = Read<CellWord>(to_ptr);
+    if (!in_map(from_w) || !in_map(to_w)) return 0;
+    auto const *from_slot = &map_array[(from_w.y << 9) + from_w.x];
+    auto const *to_slot = &map_array[(to_w.y << 9) + to_w.x];
+    Address const from_cell = *from_slot, to_cell = *to_slot;
+    auto const no_path = [r] {
+        r->EAX = 0;
+        return 0x0042A43Bu;
+    };
+    if (!from_cell || !to_cell) return no_path();
+    if (from_w.x >= stride || from_w.y >= stride || to_w.x >= stride || to_w.y >= stride) return 0;
+
+    if (!Read<Address>(foot)) return 0;
+    auto const query_rtti = Method<QueryInt>(foot, 0x2C);
+    auto const query_type = Method<QueryType>(foot, 0x84);
+    if (!query_rtti || !query_type) return 0;
+    int const rtti = query_rtti(foot);
+    Address const ttype = query_type(foot);
+    if (!ttype || Read<unsigned char>(ttype, 0xC94) != 0) return 0;
+
+    int const dest_height = int(Read<signed char>(to_cell, 0x11B))
+        + ((rtti == 2 || !(Read<std::uint32_t>(to_cell, 0x140) & 0x100u)) ? 0 : 4);
+    int const start_height = int(Read<signed char>(from_cell, 0x11B));
+    int cur_height = start_height + ((rtti == 2 || !Read<unsigned char>(foot, 0x8C)) ? 0 : 4);
+    Write<int>(astar, dest_height, 0x34);
+    Write<int>(astar, cur_height, 0x30);
+    Write<int>(astar, Read<int>(ttype, 0x67C), 0x2C);
+    Write<int>(astar, 0, 0x6C);
+    Write<CellWord>(astar, from_w, 0x70);
+    if (from_w.x == to_w.x && from_w.y == to_w.y && cur_height == dest_height) return no_path();
+
+    auto *const reg_vis = Read<int *>(astar, 0x18);
+    auto *const br_vis = Read<int *>(astar, 0x1C);
+    auto *const br_cost = Read<float *>(astar, 0x20);
+    auto *const reg_cost = Read<float *>(astar, 0x24);
+    int const unique_id = Read<int>(astar, 0x28);
+    auto const *fine_final_ids = Read<const int *>(astar, 0x40);
+    int const fine_count = with_hs ? Read<int>(0x0087F85C) : 0;
+    int const avoidance = Read<int>(astar, 0x3C);
+    float const move_mul = Read<float>(astar, 0x04);
+    bool const use_loco = Read<unsigned char>(astar, 0x08) != 0;
+    if (!reg_vis || !br_vis || !br_cost || !reg_cost || (with_hs && (!fine_final_ids || fine_count <= 0))) return 0;
+    int const grid_cells = stride * stride;
+    if (grid_cells <= 0 || grid_cells > 1048576) return 0;
+
+    using CanEnterCellFn = int (__thiscall *)(Address, Address, int, int, Address, bool);
+    using GetMoveCostFn = double (__thiscall *)(Address, Address, Address, bool, int, Address);
+    auto const can_enter_fn = Method<CanEnterCellFn>(foot, 0x1AC);
+    auto const get_cost_fn = reinterpret_cast<GetMoveCostFn>(0x00429830);
+    if (!can_enter_fn) return 0;
+
+    AvoidanceGuard guard(astar, foot, avoidance);
+    if (!g_RegularScratch.Reset(grid_cells)) return 0;
+    int const dx0 = from_w.x - to_w.x, dy0 = from_w.y - to_w.y;
+    if (g_RegularScratch.AllocNode(reinterpret_cast<Address>(from_slot), -1, cur_height, 1, 0.0f,
+                                   std::sqrt(float(dx0 * dx0 + dy0 * dy0)), 0) < 0) return 0;
+    int const start_idx = from_w.x + stride * from_w.y;
+    if (cur_height > start_height) {
+        br_vis[start_idx] = unique_id;
+        br_cost[start_idx] = 0.0f;
+    } else {
+        reg_vis[start_idx] = unique_id;
+        reg_cost[start_idx] = 0.0f;
+    }
+
+    Address const unit_type = rtti == 1 ? Read<Address>(foot, 0x6C4) : 0;
+    bool const is_passive = unit_type && Read<unsigned char>(unit_type, 0xE0C) != 0;
+    if (max_loops < 0) max_loops = 0xFFF7;
+    auto const facing_offsets = Read<std::array<int, 8>>(0x0089A304);
+    int const zone_stride = play_w + play_h + 1;
+    auto const *tubes = Read<const Address *>(0x008B413C);
+    auto const *hier_path0 = reinterpret_cast<const std::uint16_t *>(astar + 0xBCu);
+    static constexpr int offsets[8] = {-512, -511, 1, 513, 512, 511, -1, -513};
+    static constexpr float facing_costs[8] = {0.001f, 0.005f, 0.002f, 0.006f, 0.003f, 0.007f, 0.004f, 0.008f};
+
+    int tries = 0;
+    int working_idx = 0;
+    while (working_idx >= 0 && tries < max_loops) {
+        auto const &working = g_RegularScratch.Node(working_idx);
+        if (working.cell_slot == reinterpret_cast<Address>(to_slot) && working.cell_height == dest_height) break;
+        auto const *working_from = reinterpret_cast<const Address *>(working.cell_slot);
+        Address const cur_cell = working_from[0];
+        if (!cur_cell) return no_path();
+        auto const cur_w = Read<CellWord>(cur_cell, 0x24);
+        int const from_idx = cur_w.x + stride * cur_w.y;
+        int const from_height = int(Read<signed char>(cur_cell, 0x11B));
+        bool const from_under_bridge = (Read<std::uint32_t>(cur_cell, 0x140) & 0x100u) != 0;
+        short const from_tube = Read<short>(cur_cell, 0x116);
+        int const face_limit = (from_tube >= 0 && tubes) ? 9 : 8;
+        int temp_idx = -1;
+        float temp_score = 0.0f;
+        for (int face = 0; face < face_limit; ++face) {
+            const Address *neighbor_slot;
+            if (face < 8) {
+                if (static_cast<unsigned>(cur_w.x + AdjacentCellDx[face]) >= 512u
+                    || static_cast<unsigned>(cur_w.y + AdjacentCellDy[face]) >= 512u) continue;
+                neighbor_slot = working_from + offsets[face];
+            } else {
+                Address const tube_obj = tubes[from_tube];
+                if (!tube_obj) continue;
+                auto const exit_w = Read<CellWord>(tube_obj, 0x28);
+                if (!in_map(exit_w)) continue;
+                neighbor_slot = &map_array[(exit_w.y << 9) + exit_w.x];
+            }
+            Address const ncell = *neighbor_slot;
+            if (!ncell) continue;
+            auto const nw = Read<CellWord>(ncell, 0x24);
+            if (!in_map(nw)) continue;
+            int const node_idx = face < 8 ? from_idx + facing_offsets[face] : nw.x + stride * nw.y;
+            if (static_cast<unsigned>(node_idx) >= static_cast<unsigned>(grid_cells)) continue;
+            std::uint32_t const nflags = Read<std::uint32_t>(ncell, 0x140);
+            int const nheight = int(Read<signed char>(ncell, 0x11B));
+            bool const base_level = !(nflags & 0x100u) || std::abs(cur_height - nheight) <= 1;
+            bool const is_dest_slot = neighbor_slot == to_slot;
+            int *const vis_arr = base_level ? reg_vis : br_vis;
+            // Only the destination can end the search on a repeat visit.
+            if (!is_dest_slot && vis_arr[node_idx] == unique_id) continue;
+
+            int const zone_idx = std::clamp(nw.y * zone_stride + nw.x, 0, cell_zone_count - 1);
+            int const subzone_id = int(Read<std::int16_t>(cell_subzones, static_cast<unsigned>(zone_idx) * 10u));
+            if (with_hs && base_level
+                && (subzone_id < 0 || subzone_id >= fine_count || fine_final_ids[subzone_id] != unique_id)
+                && Read<unsigned char>(ncell, 0x122) == 0) continue;
+            float *const cost_arr = base_level ? reg_cost : br_cost;
+            if (vis_arr[node_idx] == unique_id && working.move_cost + 1.009 > double(cost_arr[node_idx])) continue;
+
+            bool const flat_ground = !from_under_bridge && !(nflags & 0x100u) && from_tube < 0
+                && Read<short>(ncell, 0x116) < 0 && cur_height == from_height && cur_height == nheight
+                && !is_dest_slot && face < 8;
+            if (flat_ground && g_RegularScratch.IsFlatBlocked(node_idx, cur_height)) continue;
+            int const move = can_enter_fn(foot, ncell, face, cur_height, cur_cell, use_loco);
+            if (move >= 7) {
+                if (flat_ground) g_RegularScratch.MarkFlatBlocked(node_idx, cur_height);
+                else if (is_dest_slot && !is_passive && std::abs(cur_height - dest_height) <= 1) goto breakout;
+                continue;
+            }
+            if (vis_arr[node_idx] == unique_id) continue;
+
+            float step_cost;
+            if (face == 8) {
+                step_cost = float(std::max(std::abs(cur_w.x - nw.x), std::abs(cur_w.y - nw.y)));
+            } else if (move == 0 && base_level && !(nflags & 0x40000u)) {
+                step_cost = move_mul + facing_costs[face];
+            } else {
+                step_cost = float(get_cost_fn(astar, working.cell_slot, reinterpret_cast<Address>(neighbor_slot),
+                                              !base_level, move, foot)) * move_mul + facing_costs[face];
+            }
+            int new_height = nheight;
+            if ((nflags & 0x100u) && ((from_under_bridge && working.cell_height == from_height + 4)
+                || (!from_under_bridge && std::abs((nheight - working.cell_height) + 3) <= 1))) new_height += 4;
+
+            float const new_move_cost = working.move_cost + step_cost;
+            int const dx = nw.x - to_w.x, dy = nw.y - to_w.y;
+            float const new_score = new_move_cost + std::sqrt(float(dx * dx + dy * dy));
+            int const new_idx = g_RegularScratch.AllocNode(reinterpret_cast<Address>(neighbor_slot), working_idx,
+                new_height, working.path_len + 1, new_move_cost, new_score, static_cast<std::uint8_t>(face));
+            if (new_idx < 0) return no_path();
+
+            // Hold the lowest scoring neighbor for the next heap replacement.
+            if (temp_idx < 0 || new_score < temp_score) {
+                if (temp_idx >= 0) g_RegularScratch.Heap().Push(temp_score, static_cast<std::uint32_t>(temp_idx));
+                temp_idx = new_idx;
+                temp_score = new_score;
+            } else {
+                g_RegularScratch.Heap().Push(new_score, static_cast<std::uint32_t>(new_idx));
+            }
+            vis_arr[node_idx] = unique_id;
+            cost_arr[node_idx] = new_move_cost;
+            int const hidx = Read<int>(astar, 0x6C);
+            if (hidx >= 0 && hidx < 499 && subzone_id == int(hier_path0[hidx + 1])) {
+                Write<int>(astar, hidx + 1, 0x6C);
+                Write<CellWord>(astar, nw, 0x70);
+            }
+        }
+        working_idx = g_RegularScratch.Heap().ReplaceOrPop(temp_idx, temp_score);
+        if (working_idx >= 0) {
+            cur_height = g_RegularScratch.Node(working_idx).cell_height;
+            Write<int>(astar, cur_height, 0x30);
+        }
+        ++tries;
+    }
+
+breakout:
+    if (tries == 10000 || working_idx < 0 || tries == max_loops
+        || g_RegularScratch.Node(working_idx).path_len < 2) return no_path();
+
+    auto const &fin = g_RegularScratch.Node(working_idx);
+    int const plen = fin.path_len;
+    int cost_i = static_cast<int>(fin.score);
+    if (cost_i == 0) cost_i = 1;
+    constexpr Address path = 0x0089A2D8u;
+    constexpr Address heights = 0x0089A324u;
+    Write<int>(path, cost_i, 4);
+    Write<int>(path, plen, 8);
+    Write<Address>(path, reinterpret_cast<Address>(moves), 12);
+    Write<Address>(path, 0, 16);
+    Write<Address>(path, heights, 20);
+    Write<CellWord>(path, CellWord{0, 0}, 24);
+
+    auto *cell_heights = reinterpret_cast<std::uint32_t *>(heights);
+    int cur_i = working_idx;
+    for (int i = plen - 2; i >= 0; --i) {
+        auto const &cn = g_RegularScratch.Node(cur_i);
+        int const p_i = cn.parent;
+        if (p_i >= 0) {
+            if (i < 2000) cell_heights[i] = static_cast<std::uint32_t>(g_RegularScratch.Node(p_i).cell_height);
+            moves[i] = static_cast<int>(cn.step_face);
+        }
+        cur_i = p_i;
+        if (cur_i < 0) break;
+    }
+    moves[plen - 1] = -1;
+    Write<CellWord>(path, from_w, 0);
+    using PathPass = void (__thiscall *)(Address, Address, Address);
+    reinterpret_cast<PathPass>(0x0042B210)(astar, path, foot);
+    reinterpret_cast<PathPass>(0x0042B7F0)(astar, path, foot);
+    r->EAX = path;
+    return 0x0042A43Bu;
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTBasicPathReuse(SyringeRegisters *r) {

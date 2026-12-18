@@ -132,12 +132,106 @@ inline constexpr std::uint32_t find_path_hier_hook = 0x42C290u;
 inline constexpr std::uint32_t basic_path_reuse_hook = 0x4D3E2Cu;
 inline constexpr std::uint32_t basic_path_store_hook = 0x4D3E7Eu;
 inline constexpr std::uint32_t adjust_threat_hook = 0x4FA307u;
+inline constexpr unsigned find_path_regular_hook = 0x429A90;
 
 inline constexpr std::uint32_t retail_image_base = 0x00400000;
 inline constexpr std::uint32_t retail_min_image_size = 0x00793000;
 
 inline constexpr std::size_t parallel_min_bytes = 256u * 1024u;
 inline constexpr int layer_sort_parallel_min = 1024;
+
+inline constexpr unsigned syringe_block_size = 0x21u;
+inline constexpr unsigned fast_syringe_stub_offset = 0x100u;
+
+inline bool StartsWithFlagConsumer(const std::uint8_t *code) {
+    if (!code) return false;
+    auto const op = code[0];
+    if (op == 0x0F) {
+        auto const group = code[1] & 0xF0;
+        return group == 0x80 || group == 0x90 || group == 0x40;
+    }
+    return (op >= 0x70 && op <= 0x7F) || (op >= 0x10 && op <= 0x1D) || op == 0x9C || op == 0x9F;
+}
+
+inline bool MatchSyringeBlock(const std::uint8_t *blk, std::uint32_t blk_va, std::uint32_t expected_origin,
+                              std::uint32_t &out_origin, std::uint32_t &out_hook_fn) {
+    static constexpr std::uint8_t tail[] = {
+        0x83, 0xC4, 0x08, 0x89, 0x44, 0x24, 0xFC, 0x9D, 0x61, 0x83, 0x7C, 0x24, 0xD8, 0x00,
+        0x74, 0x04, 0xFF, 0x64, 0x24, 0xD8
+    };
+    static_assert(0x0D + sizeof(tail) == syringe_block_size);
+    if (!blk || blk[0] != 0x60 || blk[1] != 0x9C || blk[2] != 0x68 || blk[7] != 0x54 || blk[8] != 0xE8
+        || std::memcmp(blk + 0x0D, tail, sizeof(tail)) != 0) return false;
+
+    auto read32 = [](const std::uint8_t *p) {
+        return std::uint32_t(p[0]) | (std::uint32_t(p[1]) << 8)
+            | (std::uint32_t(p[2]) << 16) | (std::uint32_t(p[3]) << 24);
+    };
+    auto const origin = read32(blk + 3);
+    if (expected_origin && origin != expected_origin) return false;
+    out_origin = origin;
+    out_hook_fn = blk_va + 0x0Du + read32(blk + 9);
+    return true;
+}
+
+inline std::size_t EmitFastSyringeChain(std::uint8_t *dst, std::uint32_t dst_va, std::uint32_t origin,
+                                       const std::uint32_t *hook_fns, int hook_count, std::uint32_t stolen_va) {
+    if (!dst || !hook_fns || hook_count <= 0) return 0;
+    // The hook receives a SyringeRegisters frame at ESP + 4 with the original ESP and arithmetic flags.
+    static constexpr std::uint8_t save[] = {
+        0x8D, 0x64, 0x24, 0xD4,
+        0x89, 0x44, 0x24, 0x28, 0x89, 0x4C, 0x24, 0x24, 0x89, 0x54, 0x24, 0x20,
+        0x89, 0x5C, 0x24, 0x1C, 0x89, 0x6C, 0x24, 0x14, 0x89, 0x74, 0x24, 0x10, 0x89, 0x7C, 0x24, 0x0C,
+        0x0F, 0x90, 0xC1, 0x9F, 0x0F, 0xB6, 0xC9, 0x0F, 0xB6, 0xC4, 0xC1, 0xE1, 0x0B,
+        0x8D, 0x84, 0x08, 0x00, 0x02, 0x20, 0x00, 0x89, 0x44, 0x24, 0x08,
+        0x8D, 0x44, 0x24, 0x2C, 0x89, 0x44, 0x24, 0x18,
+        0xC7, 0x44, 0x24, 0x04
+    };
+    static constexpr std::uint8_t call_hook[] = {0x8D, 0x44, 0x24, 0x04, 0x89, 0x04, 0x24, 0xE8};
+    static constexpr std::uint8_t test_result[] = {0x85, 0xC0, 0x75};
+    // Both exits restore the hook's register values without changing the flags from TEST EAX,EAX.
+    static constexpr std::uint8_t restore[] = {
+        0x8B, 0x7C, 0x24, 0x0C, 0x8B, 0x74, 0x24, 0x10, 0x8B, 0x6C, 0x24, 0x14, 0x8B, 0x5C, 0x24, 0x1C,
+        0x8B, 0x54, 0x24, 0x20, 0x8B, 0x4C, 0x24, 0x24, 0x8B, 0x44, 0x24, 0x28,
+        0x8D, 0x64, 0x24, 0x2C
+    };
+    static constexpr std::uint8_t save_target[] = {0x89, 0x44, 0x24, 0x04};
+    static constexpr std::uint8_t jump_target[] = {0xFF, 0x64, 0x24, 0xD8};
+    static_assert(sizeof(restore) == 32 && sizeof(save_target) + sizeof(restore) + sizeof(jump_target) == 40);
+
+    std::size_t size = 0;
+    auto emit = [&]<std::size_t N>(const std::uint8_t (&bytes)[N]) {
+        std::memcpy(dst + size, bytes, N);
+        size += N;
+    };
+    auto emit32 = [&](std::uint32_t value) {
+        for (unsigned shift = 0; shift < 32; shift += 8) dst[size++] = static_cast<std::uint8_t>(value >> shift);
+    };
+    auto emit_rel32 = [&](std::uint32_t target) {
+        emit32(target - (dst_va + static_cast<std::uint32_t>(size) + 4u));
+    };
+    for (int i = 0; i < hook_count; ++i) {
+        bool const is_last = i + 1 == hook_count;
+        emit(save);
+        emit32(origin);
+        emit(call_hook);
+        emit_rel32(hook_fns[i]);
+        emit(test_result);
+        dst[size++] = is_last ? 0x25 : 0x22;
+        emit(restore);
+        if (is_last) {
+            dst[size++] = 0xE9;
+            emit_rel32(stolen_va);
+        } else {
+            dst[size++] = 0xEB;
+            dst[size++] = 0x28;
+        }
+        emit(save_target);
+        emit(restore);
+        emit(jump_target);
+    }
+    return size;
+}
 
 inline bool RetailFileIdentity(std::uint32_t stamp, std::uint64_t size) {
     return stamp == 0x3BDF544E && (size == 4813072 || size == 4816864 || size == 5286208);
@@ -200,7 +294,7 @@ struct PluginSettings {
     bool fast_walk_fix = true;
     int workers = 0;
     bool ground_frame_cache = true;
-    bool smooth_path_budget = true;
+    bool smooth_path_budget = false;
     int path_budget_us = 4000;
     int path_min_quota = 12;
     bool ground_spiral_fast = true;
@@ -219,6 +313,8 @@ struct PluginSettings {
     bool enable_fast_hier_path = true;
     bool enable_long_route_cache = true;
     bool enable_threat_bounds_fix = true;
+    bool enable_fast_syringe_hooks = true;
+    bool enable_fast_regular_path = true;
 
     bool EffectiveTargeting() const { return enable_combat && targeting; }
     bool EffectiveOwnerCheck() const { return EffectiveTargeting() && owner_check; }
@@ -256,6 +352,8 @@ struct PluginSettings {
     bool EffectiveFastHierPath() const { return enable_fast_hier_path; }
     bool EffectiveLongRouteCache() const { return enable_long_route_cache; }
     bool EffectiveThreatBoundsFix() const { return enable_threat_bounds_fix; }
+    bool EffectiveFastSyringeHooks() const { return enable_fast_syringe_hooks; }
+    bool EffectiveFastRegularPath() const { return enable_fast_regular_path; }
 };
 
 struct RetailPaths {
@@ -288,6 +386,8 @@ struct RetailPaths {
     bool fast_hier_path = false;
     bool long_route_cache = false;
     bool threat_bounds_fix = false;
+    bool fast_syringe_hooks = false;
+    bool fast_regular_path = false;
 
     bool AnyParallel() const {
         return whole_loop || sidebar || dsurface_blit || xsurface_blit || xsurface_fill
@@ -315,7 +415,8 @@ struct RetailPaths {
             | (std::uint64_t(fast_lasers) << 34) | (std::uint64_t(fast_radar) << 35)
             | (std::uint64_t(fx_overdraw_dedup) << 36) | (std::uint64_t(fast_alpha_shapes) << 37)
             | (std::uint64_t(fast_vector_find) << 38) | (std::uint64_t(fast_hier_path) << 39)
-            | (std::uint64_t(long_route_cache) << 40) | (std::uint64_t(threat_bounds_fix) << 41);
+            | (std::uint64_t(long_route_cache) << 40) | (std::uint64_t(threat_bounds_fix) << 41)
+            | (std::uint64_t(fast_syringe_hooks) << 42) | (std::uint64_t(fast_regular_path) << 43);
     }
 };
 
@@ -507,6 +608,13 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
     p.threat_bounds_fix = s.EffectiveThreatBoundsFix()
         && span(0x4FA2E7u, adjust_threat_hook) == 0xF7E21837u
         && span(adjust_threat_hook + 6, 0x4FA34Au) == 0xF2823C4Fu;
+    p.fast_syringe_hooks = s.EffectiveFastSyringeHooks();
+    p.fast_regular_path = s.EffectiveFastRegularPath()
+        && span(find_path_regular_hook + 7, 0x42A45Eu) == 0x883C7D39u
+        && span(0x429830u, 0x429A8Au) == 0x4DF5A2EAu
+        && span(0x42ACF0u, 0x42B070u) == 0x823C45A2u
+        && span(0x42B210u, 0x42B415u) == 0xE3DE472Du
+        && span(0x42B7F0u, 0x42BC95u) == 0x89089421u;
     return p;
 }
 
@@ -531,6 +639,130 @@ inline void SafeAdjustThreatRegions(int *regions, int region_count, int region, 
         regions[idx] = val;
     }
 }
+
+struct RegularPathNode {
+    std::uint32_t cell_slot;
+    int parent;
+    int cell_height;
+    int path_len;
+    float move_cost;
+    float score;
+    std::uint8_t step_face;
+};
+
+class RegularMinHeap {
+public:
+    static constexpr int MaxNodes = 65536;
+    struct Item {
+        float score;
+        std::uint32_t node_idx;
+    };
+
+    void Clear() {
+        if (items_.empty()) items_.resize(MaxNodes + 1);
+        size_ = 0;
+    }
+    bool Empty() const { return size_ == 0; }
+    int Size() const { return size_; }
+
+    void Push(float score, std::uint32_t idx) {
+        if (size_ >= MaxNodes) return;
+        if (items_.empty()) Clear();
+        int pos = ++size_;
+        while (pos > 1 && score < items_[pos / 2].score) {
+            items_[pos] = items_[pos / 2];
+            pos /= 2;
+        }
+        items_[pos] = {score, idx};
+    }
+
+    int Pop() {
+        if (Empty()) return -1;
+        int const result = static_cast<int>(items_[1].node_idx);
+        auto const tail = items_[size_--];
+        if (!Empty()) SiftDown(tail);
+        return result;
+    }
+
+    int ReplaceOrPop(int candidate_idx, float candidate_score) {
+        if (candidate_idx < 0) return Pop();
+        if (Empty() || candidate_score < items_[1].score) return candidate_idx;
+        int const result = static_cast<int>(items_[1].node_idx);
+        SiftDown({candidate_score, static_cast<std::uint32_t>(candidate_idx)});
+        return result;
+    }
+
+private:
+    std::vector<Item> items_;
+    int size_ = 0;
+
+    void SiftDown(Item item) {
+        int pos = 1;
+        while (pos * 2 <= size_) {
+            int child = pos * 2;
+            if (child < size_ && !(items_[child].score <= items_[child + 1].score)) ++child;
+            if (!(items_[child].score < item.score)) break;
+            items_[pos] = items_[child];
+            pos = child;
+        }
+        items_[pos] = item;
+    }
+};
+
+class RegularPathScratch {
+    std::vector<RegularPathNode> nodes_;
+    int active_nodes_ = 0;
+    std::vector<std::uint32_t> blocked_stamp_;
+    std::vector<std::int16_t> blocked_height_;
+    std::uint32_t stamp_ = 0;
+
+public:
+    RegularMinHeap heap_;
+
+    bool Reset(int grid_cells) {
+        if (grid_cells < 0) return false;
+        try {
+            if (nodes_.empty()) nodes_.resize(RegularMinHeap::MaxNodes);
+            heap_.Clear();
+            blocked_height_.resize(static_cast<std::size_t>(grid_cells));
+            blocked_stamp_.resize(static_cast<std::size_t>(grid_cells));
+        } catch (...) {
+            return false;
+        }
+        active_nodes_ = 0;
+        if (++stamp_ == 0) {
+            std::fill(blocked_stamp_.begin(), blocked_stamp_.end(), 0u);
+            stamp_ = 1;
+        }
+        return true;
+    }
+
+    int AllocNode(const RegularPathNode &node = {}) {
+        if (active_nodes_ >= static_cast<int>(nodes_.size())) return -1;
+        nodes_[active_nodes_] = node;
+        return active_nodes_++;
+    }
+
+    int AllocNode(std::uint32_t cell_slot, int parent, int cell_height, int path_len,
+                  float move_cost, float score, std::uint8_t step_face) {
+        return AllocNode({cell_slot, parent, cell_height, path_len, move_cost, score, step_face});
+    }
+
+    RegularPathNode &Node(int idx) { return nodes_[idx]; }
+    const RegularPathNode &Node(int idx) const { return nodes_[idx]; }
+    RegularMinHeap &Heap() { return heap_; }
+
+    bool IsFlatBlocked(int idx, int height) const {
+        return static_cast<std::size_t>(idx) < blocked_stamp_.size()
+            && blocked_stamp_[idx] == stamp_ && blocked_height_[idx] == height;
+    }
+
+    void MarkFlatBlocked(int idx, int height) {
+        if (static_cast<std::size_t>(idx) >= blocked_stamp_.size() || height < INT16_MIN || height > INT16_MAX) return;
+        blocked_stamp_[idx] = stamp_;
+        blocked_height_[idx] = static_cast<std::int16_t>(height);
+    }
+};
 
 struct HierHeapItem {
     float score;

@@ -443,6 +443,157 @@ void Targeting() {
     MTRuntime::Shutdown();
 }
 
+void FastSyringeTrampolineTest() {
+    constexpr std::uint8_t consumers[][2] = {
+        {0x74}, {0x11}, {0x9C}, {0x9F}, {0x0F, 0x84}, {0x0F, 0x94}, {0x0F, 0x44}
+    };
+    constexpr std::uint8_t independent[][2] = {{0x55}, {0x8B}, {0x83}, {0xE9}};
+    for (auto const &op : consumers)
+        Require(StartsWithFlagConsumer(op), "Syringe missed a flag consumer");
+    for (auto const &op : independent)
+        Require(!StartsWithFlagConsumer(op), "Syringe rejected a flag-independent instruction");
+
+    constexpr std::uint32_t block_va = 0x20000000u, origin = 0x429A90u;
+    std::uint8_t block[] = {
+        0x60, 0x9C, 0x68, 0x90, 0x9A, 0x42, 0x00, 0x54, 0xE8, 0x6B, 0x56, 0x34, 0xF2,
+        0x83, 0xC4, 0x08, 0x89, 0x44, 0x24, 0xFC, 0x9D, 0x61, 0x83, 0x7C, 0x24, 0xD8, 0x00,
+        0x74, 0x04, 0xFF, 0x64, 0x24, 0xD8
+    };
+    static_assert(sizeof(block) == 33 && sizeof(block) == syringe_block_size);
+    std::uint32_t found_origin = 0, hook_fn = 0;
+    Require(MatchSyringeBlock(block, block_va, origin, found_origin, hook_fn)
+            && found_origin == origin && hook_fn == 0x12345678u, "incorrect Syringe origin or relative call target");
+    Require(!MatchSyringeBlock(block, block_va, origin + 1, found_origin, hook_fn),
+            "Syringe block matched a different origin");
+    for (std::size_t i = 13; i < sizeof(block); ++i) {
+        block[i] ^= 1;
+        Require(!MatchSyringeBlock(block, block_va, origin, found_origin, hook_fn),
+                "Syringe block accepted a modified tail byte");
+        block[i] ^= 1;
+    }
+
+    std::array<std::uint8_t, 0x600> buffer{};
+    constexpr std::uint32_t targets[] = {0x12345678u, 0x34567890u};
+    for (int count : {1, 2}) {
+        auto const size = EmitFastSyringeChain(buffer.data(), block_va, origin, targets, count, origin + 7);
+        Require(size > 0 && size < buffer.size() / 2, "unexpected fast Syringe chain size");
+    }
+
+#if defined(_M_IX86)
+    struct Probe {
+        SyringeRegisters first{}, last{};
+        std::uint32_t jump = 0;
+        int calls = 0;
+    };
+    static Probe probe;
+    constexpr std::uint32_t changed_ecx = 0xC0DEC0DEu;
+    using Hook = std::uint32_t (__cdecl *)(SyringeRegisters *);
+    Hook const mutate = [](SyringeRegisters *r) -> std::uint32_t {
+        ++probe.calls;
+        probe.first = *r;
+        r->ECX = changed_ecx;
+        return 0;
+    };
+    Hook const finish = [](SyringeRegisters *r) -> std::uint32_t {
+        ++probe.calls;
+        probe.last = *r;
+        return probe.jump;
+    };
+
+    auto release = [](std::uint8_t *p) { VirtualFree(p, 0, MEM_RELEASE); };
+    std::unique_ptr<std::uint8_t, decltype(release)> page(static_cast<std::uint8_t *>(
+        VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)), release);
+    Require(page != nullptr, "could not allocate executable Syringe test page");
+    auto va = [](auto *p) { return reinterpret_cast<std::uint32_t>(p); };
+    auto *cursor = page.get();
+    auto *const stub = page.get() + fast_syringe_stub_offset;
+    auto emit = [&](std::initializer_list<std::uint8_t> bytes) {
+        cursor = std::copy(bytes.begin(), bytes.end(), cursor);
+    };
+    auto emit32 = [&](std::uint32_t value) {
+        std::memcpy(cursor, &value, sizeof(value));
+        cursor += sizeof(value);
+    };
+
+    using Registers = std::array<std::uint32_t, 8>;
+    auto registers = [](const SyringeRegisters &r) {
+        return Registers{r.EAX, r.ECX, r.EDX, r.EBX, r.ESP, r.EBP, r.ESI, r.EDI};
+    };
+    constexpr unsigned ecx_index = 1, esp_index = 4;
+    Registers input{0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u,
+                    0, 0x1234FEDCu, 0x87654321u, 0xABCDEF01u};
+    Registers restored{};
+
+    // PUSHFD and PUSHAD leave the caller's flags argument at ESP + 40.
+    emit({0x9C, 0x60, 0x89, 0x25});
+    emit32(va(&input[esp_index]));
+    for (unsigned reg = 0; reg < input.size(); ++reg) {
+        if (reg == esp_index) continue;
+        emit({static_cast<std::uint8_t>(0xB8 + reg)});
+        emit32(input[reg]);
+    }
+    emit({0xFF, 0x74, 0x24, 0x28, 0x9D, 0xE9});
+    emit32(va(stub) - va(cursor + 4));
+
+    // Each exit records all eight registers before restoring the caller's stack and returning its own marker.
+    auto emit_exit = [&](std::uint32_t marker) {
+        auto const entry = va(cursor);
+        for (unsigned reg = 0; reg < restored.size(); ++reg) {
+            emit({0x89, static_cast<std::uint8_t>(0x05 | (reg << 3))});
+            emit32(va(&restored[reg]));
+        }
+        emit({0x8B, 0x25});
+        emit32(va(&input[esp_index]));
+        emit({0x61, 0x9D, 0xB8});
+        emit32(marker);
+        emit({0xC3});
+        return entry;
+    };
+    auto const fallthrough = emit_exit(1);
+    auto const override_addr = emit_exit(2);
+    Require(cursor <= stub, "Syringe caller overlaps its trampoline");
+    using Caller = std::uint32_t (__cdecl *)(std::uint32_t);
+    auto const call = reinterpret_cast<Caller>(page.get());
+    std::uint32_t const hooks[] = {va(mutate), va(finish)};
+    constexpr std::uint32_t bits[] = {0x01, 0x04, 0x10, 0x40, 0x80, 0x800};
+    constexpr std::uint32_t arithmetic = 0x8D5u;
+    for (int count : {1, 2}) {
+        auto const size = EmitFastSyringeChain(stub, va(stub), origin, hooks + (2 - count), count, fallthrough);
+        Require(size > 0 && size < buffer.size(), "invalid executable Syringe chain size");
+        Require(FlushInstructionCache(GetCurrentProcess(), page.get(), 4096) != FALSE,
+                "could not flush the Syringe test page");
+        for (unsigned pattern = 0; pattern < 64; ++pattern) {
+            std::uint32_t flags = 0;
+            for (unsigned i = 0; i < std::size(bits); ++i)
+                if (pattern & (1u << i)) flags |= bits[i];
+            for (bool redirect : {false, true}) {
+                probe = {};
+                probe.jump = redirect ? override_addr : 0;
+                input[esp_index] = 0;
+                restored.fill(0);
+                auto const marker = call(flags | 0x202u);
+                Require(marker == (redirect ? 2u : 1u) && probe.calls == count,
+                        "fast Syringe chain took the wrong exit or called the wrong number of hooks");
+                auto const &first = count == 1 ? probe.last : probe.first;
+                Require(first.origin == origin && input[esp_index] != 0 && registers(first) == input,
+                        "fast Syringe hook received the wrong origin, registers or ESP");
+                Require((first.flags & arithmetic) == flags, "fast Syringe hook received incorrect arithmetic flags");
+                auto expected = input;
+                if (count == 2) {
+                    expected[ecx_index] = changed_ecx;
+                    Require(probe.last.origin == origin && registers(probe.last) == expected,
+                            "second Syringe hook lost the ECX edit or changed another register");
+                    // TEST EAX,EAX on the first hook's zero result sets PF and ZF and leaves AF undefined.
+                    Require((probe.last.flags & (arithmetic & ~0x10u)) == 0x44u,
+                            "second Syringe hook missed the first hook's result flags");
+                }
+                Require(restored == expected, "fast Syringe exit lost a register edit or failed to restore ESP");
+            }
+        }
+    }
+#endif
+}
+
 void FastVectorFind() {
     constexpr std::uint32_t target = 0x89ABCDEFu;
     Require(FastFindPtr32(nullptr, 0, target) == -1, "FastFindPtr32 matched an empty vector");
@@ -486,6 +637,8 @@ void FastBuildingAnimFind() {
 
 void AntiStutterBudgetAndCache() {
     PluginSettings const defaults{};
+    Require(!defaults.smooth_path_budget && defaults.enable_fast_syringe_hooks && defaults.enable_fast_regular_path,
+            "smooth path budget or fast hook defaults changed");
     Require(defaults.path_budget_us == 4000 && defaults.path_min_quota == 12, "path budget defaults changed");
     RetailPaths clears{};
     clears.fast_buffer_clear = defaults.EffectiveFastBufferClear();
@@ -772,6 +925,48 @@ void ThreatRegionBounds() {
     check_guards();
     Require(std::all_of(regions, regions + region_count, [](int value) { return value == 0; }),
             "threat subtraction did not clamp the stencil to zero");
+}
+
+void RegularPathHeapAndScratchTest() {
+    RegularMinHeap heap;
+    constexpr std::array scores{4.5f, 1.0f, 3.0f, 1.0f, 7.25f, 2.5f, 3.0f};
+    for (std::uint32_t i = 0; i < scores.size(); ++i) heap.Push(scores[i], i);
+    auto sorted = scores;
+    std::sort(sorted.begin(), sorted.end());
+    std::array<bool, scores.size()> seen{};
+    for (float expected : sorted) {
+        int const idx = heap.Pop();
+        Require(idx >= 0 && static_cast<std::size_t>(idx) < scores.size() && !seen[idx],
+                "regular heap returned an invalid or duplicate node");
+        Require(scores[idx] == expected, "regular heap returned nodes out of score order");
+        seen[idx] = true;
+    }
+    Require(heap.Empty() && heap.Pop() == -1, "regular heap retained nodes after draining");
+
+    heap.Push(3.0f, 17);
+    heap.Push(5.0f, 8);
+    Require(heap.ReplaceOrPop(9, 2.0f) == 9 && heap.Size() == 2,
+            "cheaper candidate displaced the regular heap root");
+    Require(heap.ReplaceOrPop(13, 7.0f) == 17 && heap.Size() == 2,
+            "more expensive candidate failed to replace the regular heap root");
+    Require(heap.Pop() == 8 && heap.Pop() == 13 && heap.Empty(), "regular heap lost replacement order");
+    Require(heap.ReplaceOrPop(11, 2.0f) == 11 && heap.Empty() && heap.ReplaceOrPop(-1, 0.0f) == -1,
+            "empty regular heap mishandled a candidate or missing node");
+
+    RegularPathScratch scratch;
+    constexpr int grid_cells = 128;
+    Require(scratch.Reset(grid_cells), "regular path scratch initialization failed");
+    scratch.MarkFlatBlocked(42, 7);
+    Require(scratch.IsFlatBlocked(42, 7) && !scratch.IsFlatBlocked(42, 8) && !scratch.IsFlatBlocked(43, 7),
+            "flat block did not match the exact cell and height");
+    scratch.Heap().Push(1.0f, 0);
+    Require(scratch.Reset(grid_cells) && !scratch.IsFlatBlocked(42, 7) && scratch.Heap().Empty(),
+            "regular path reset retained a blocked cell or heap entry");
+    static_assert(RegularMinHeap::MaxNodes == 65536);
+    for (int i = 0; i < RegularMinHeap::MaxNodes; ++i)
+        Require(scratch.AllocNode() == i, "regular path scratch lost a node before capacity");
+    Require(scratch.AllocNode() == -1 && scratch.AllocNode() == -1, "regular path scratch exceeded capacity");
+    Require(scratch.Reset(grid_cells) && scratch.AllocNode() == 0, "regular path scratch did not recover after overflow");
 }
 
 void PathCaches() {
@@ -2197,6 +2392,7 @@ struct Signature {
     unsigned char bytes[12];
 };
 static_assert(infantry_draw_hook == 0x5190EBu);
+static_assert(find_path_regular_hook == 0x429A90u);
 constexpr Signature signatures[] = {
     {ground_hook,        6, "MTGroundScan",       {0x8B, 0x15, 0x7C, 0xEC, 0xA8, 0x00}},
     {sidebar_hook,       6, "MTSidebarPresent",   {0x8B, 0x0D, 0x00, 0x73, 0x88, 0x00}},
@@ -2264,9 +2460,10 @@ constexpr Signature signatures[] = {
     {find_path_hier_hook,   6, "MTFastHierPath",   {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8}},
     {basic_path_reuse_hook, 7, "MTBasicPathReuse", {0x8B, 0x8C, 0x24, 0xB8, 0x1F, 0x00, 0x00}},
     {basic_path_store_hook, 9, "MTBasicPathStore", {0x8B, 0x4C, 0x24, 0x14, 0xB8, 0x18, 0x00, 0x00, 0x00}},
-    {adjust_threat_hook, 6, "MTAdjustThreatSafe", {0x8B, 0x8A, 0xEC, 0x43, 0x82, 0x00}}
+    {adjust_threat_hook, 6, "MTAdjustThreatSafe", {0x8B, 0x8A, 0xEC, 0x43, 0x82, 0x00}},
+    {find_path_regular_hook, 7, "MTFastFindPathRegular", {0x83, 0xEC, 0x4C, 0x53, 0x55, 0x56, 0x57}}
 };
-static_assert(std::size(signatures) == 67);
+static_assert(std::size(signatures) == 68);
 
 struct Interval { unsigned begin, end; };
 constexpr Interval protected_sites[] = {
@@ -2367,6 +2564,7 @@ void VerifyExternalHookBufferSelfTest() {
     write_rec(0, 0x6D9427u, 9);
     Require(CheckExternalHookSection(mock, "mock-layer").size() == 2, "adjacent Ares object hook collided");
     for (unsigned addr : {dsurface_blit_hook + 4u, infantry_draw_hook - 4u, infantry_draw_hook + 5u,
+                          find_path_regular_hook + 6u,
                           flush_object_layer_hook - 4u, fast_rgb_line_hook + 6u, radar_background_hook + 5u}) {
         write_rec(1, addr, 5);
         bool caught = false;
@@ -2380,19 +2578,22 @@ void VerifyExternalHookBufferSelfTest() {
 }
 
 std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
-    for (const auto &sig : signatures) {
-        Require(sig.size >= 5 && sig.size <= sizeof(sig.bytes), "invalid hook signature size");
-        auto const opcode = sig.bytes[0];
+    auto check_instructions = [](const Signature &sig, const unsigned char *bytes) {
+        auto const opcode = bytes[0];
         Require(opcode != 0xE8 && opcode != 0xE9 && opcode != 0xEB, "hook starts with a relative call or jump");
         // Only the arrival hooks resolve their conditional branches directly.
         bool const arrival = sig.address == walk_arrive_hook || sig.address == mech_arrive_hook;
         for (unsigned i = 0; i + 1 < sig.size; ++i) {
-            auto const next = sig.bytes[i + 1];
-            if (sig.bytes[i] == 0x0F && (next & 0xF0) == 0x80) {
+            auto const next = bytes[i + 1];
+            if (bytes[i] == 0x0F && (next & 0xF0) == 0x80) {
                 Require(arrival && i == 3 && (next == 0x8D || next == 0x8E),
                         "unexpected relative conditional branch in hook");
             }
         }
+    };
+    for (const auto &sig : signatures) {
+        Require(sig.size >= 5 && sig.size <= sizeof(sig.bytes), "invalid hook signature size");
+        check_instructions(sig, sig.bytes);
     }
     if (!fs::exists(path)) {
         std::puts("Retail image absent, skipped on-disk signatures");
@@ -2417,8 +2618,8 @@ std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
                     && sig.size <= s.SizeOfRawData - off, "hook outside retail .text");
             auto pos = static_cast<std::uint64_t>(s.PointerToRawData) + off;
             Require(pos + sig.size <= file.size(), "truncated retail hook instructions");
-            // The full .text hash covers the infantry hook, and InspectRetail verifies its surrounding code.
-            Require(!std::memcmp(file.data() + pos, sig.bytes, sig.size), "retail hook instructions differ");
+            auto const *bytes = reinterpret_cast<const unsigned char *>(file.data() + pos);
+            Require(!std::memcmp(bytes, sig.bytes, sig.size), "retail hook instructions differ");
         }
         Require(s.Misc.VirtualSize <= s.SizeOfRawData && s.PointerToRawData < file.size()
                 && s.Misc.VirtualSize <= file.size() - s.PointerToRawData, "truncated retail code");
@@ -2519,7 +2720,7 @@ void CheckPatchedRetail(const void *mapped, const IMAGE_SECTION_HEADER &section,
             && paths.bullet_voxel_cache && paths.detach_bullet_fast && paths.ionblast_draw
             && paths.bullet_create_fast && paths.infantry_draw_fast && paths.unlimited_control
             && paths.unlimited_select && paths.arcing_fix && paths.fast_walk_fix
-            && paths.ground_frame_cache && paths.smooth_path_budget
+            && paths.ground_frame_cache && !paths.smooth_path_budget && paths.fast_syringe_hooks
             && paths.ground_spiral_fast && paths.ground_tile_cache
             && paths.fast_blitters && paths.detach_anim_fast && paths.fast_buffer_clear
             && paths.detach_object_fast && paths.fast_dirty_area
@@ -2571,14 +2772,15 @@ void RetailBenchmark(const fs::path &path) {
             && original_paths.bullet_voxel_cache && original_paths.detach_bullet_fast && original_paths.ionblast_draw
             && original_paths.bullet_create_fast && original_paths.infantry_draw_fast && original_paths.zone_filter
             && original_paths.unlimited_control && original_paths.unlimited_select && original_paths.arcing_fix
-            && original_paths.fast_walk_fix && original_paths.ground_frame_cache && original_paths.smooth_path_budget
+            && original_paths.fast_walk_fix && original_paths.ground_frame_cache && !original_paths.smooth_path_budget
             && original_paths.ground_spiral_fast && original_paths.ground_tile_cache
             && original_paths.fast_blitters && original_paths.detach_anim_fast && original_paths.fast_buffer_clear
             && original_paths.detach_object_fast && original_paths.fast_dirty_area
             && original_paths.parallel_blit_queue && original_paths.fast_lasers
             && original_paths.fast_radar && original_paths.fx_overdraw_dedup && original_paths.fast_alpha_shapes
             && original_paths.fast_vector_find && original_paths.fast_hier_path && original_paths.long_route_cache
-            && original_paths.threat_bounds_fix && !original_paths.owner_check, "retail paths disabled");
+            && original_paths.threat_bounds_fix && !original_paths.owner_check
+            && original_paths.fast_syringe_hooks && original_paths.fast_regular_path, "retail paths disabled");
     Require(hooked_paths.stable && hooked_paths.whole_loop && hooked_paths.sidebar
             && hooked_paths.dsurface_blit && hooked_paths.xsurface_blit && hooked_paths.xsurface_fill
             && hooked_paths.voxel_cache && hooked_paths.layer_sort && hooked_paths.fast_sort_y
@@ -2586,17 +2788,22 @@ void RetailBenchmark(const fs::path &path) {
             && hooked_paths.bullet_voxel_cache && hooked_paths.detach_bullet_fast && hooked_paths.ionblast_draw
             && hooked_paths.bullet_create_fast && hooked_paths.infantry_draw_fast && hooked_paths.zone_filter
             && hooked_paths.unlimited_control && hooked_paths.unlimited_select && hooked_paths.arcing_fix
-            && hooked_paths.fast_walk_fix && hooked_paths.ground_frame_cache && hooked_paths.smooth_path_budget
+            && hooked_paths.fast_walk_fix && hooked_paths.ground_frame_cache && !hooked_paths.smooth_path_budget
             && hooked_paths.ground_spiral_fast && hooked_paths.ground_tile_cache
             && hooked_paths.fast_blitters && hooked_paths.detach_anim_fast && hooked_paths.fast_buffer_clear
             && hooked_paths.detach_object_fast && hooked_paths.fast_dirty_area
             && hooked_paths.parallel_blit_queue && hooked_paths.fast_lasers
             && hooked_paths.fast_radar && hooked_paths.fx_overdraw_dedup && hooked_paths.fast_alpha_shapes
             && hooked_paths.fast_vector_find && hooked_paths.fast_hier_path && hooked_paths.long_route_cache
-            && hooked_paths.threat_bounds_fix,
+            && hooked_paths.threat_bounds_fix && hooked_paths.fast_syringe_hooks && hooked_paths.fast_regular_path,
             "installed Syringe hook bytes invalidated InspectRetail split hashes");
-    Require(original_paths.Mask() == 0x3FFFFFFFFFDull && original_paths.Mask() == hooked_paths.Mask(),
+    Require(original_paths.Mask() == 0xFFFFDFFFFFDull && original_paths.Mask() == hooked_paths.Mask(),
             "default retail feature mask changed after installing hooks");
+    auto budgeted = defaults;
+    budgeted.smooth_path_budget = true;
+    Require(inspect_cfg(budgeted, 0).Mask() == 0xFFFFFFFFFFDull
+            && inspect_cfg(budgeted, 0, true).Mask() == 0xFFFFFFFFFFDull,
+            "enabled smooth path budget changed the wrong retail features");
     for (unsigned va : {0x5190DFu, infantry_draw_hook + 6u, 0x519291u})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 18)),
                 "modified infantry code did not disable just the infantry draw hook");
@@ -2619,7 +2826,7 @@ void RetailBenchmark(const fs::path &path) {
                 "modified projectile code did not disable just the arcing fix");
     Require(inspect_cfg(defaults, 0x75BD30u).Mask() == (original_paths.Mask() & ~(1ull << 23)),
             "modified walk code did not disable just the fast walk fix");
-    Require(inspect_cfg(defaults, 0x42C905u).Mask() == (original_paths.Mask() & ~(1ull << 25)),
+    Require(inspect_cfg(budgeted, 0x42C905u).Mask() == original_paths.Mask(),
             "modified pathfinding code did not disable just the smooth path budget");
     Require(inspect_cfg(defaults, 0x6F9388u).Mask() == (original_paths.Mask() & ~(1ull << 26)),
             "modified ground spiral code did not disable just the ground spiral fast path");
@@ -2681,6 +2888,11 @@ void RetailBenchmark(const fs::path &path) {
     for (unsigned va : {0x4FA2E7u, adjust_threat_hook + 6u, 0x4FA349u})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 41)),
                 "modified threat adjustment code did not disable just the threat bounds fix");
+    for (unsigned va : {find_path_regular_hook + 7u, 0x429E9Bu, 0x42A45Du}) {
+        auto const changed = inspect_cfg(defaults, va);
+        Require(!changed.fast_regular_path && changed.Mask() == (original_paths.Mask() & ~(1ull << 43)),
+                "modified regular search did not disable just the fast regular path");
+    }
     for (unsigned va = 0x4FA2E0u; va < 0x4FA2E7u; ++va)
         Require(inspect_cfg(defaults, va, true).threat_bounds_fix,
                 "Ares threat adjustment hook disabled the threat bounds fix");
@@ -2742,8 +2954,9 @@ void RetailBenchmark(const fs::path &path) {
             && !gated.bullet_voxel_cache && !gated.detach_bullet_fast && !gated.ionblast_draw
             && !gated.bullet_create_fast && !gated.infantry_draw_fast && !gated.zone_filter
             && gated.reveal_area1 && gated.reveal_area3 && gated.unlimited_control && gated.unlimited_select
-            && gated.arcing_fix && gated.fast_walk_fix && !gated.ground_frame_cache && gated.smooth_path_budget
+            && gated.arcing_fix && gated.fast_walk_fix && !gated.ground_frame_cache && !gated.smooth_path_budget
             && gated.fast_hier_path && gated.long_route_cache && gated.threat_bounds_fix
+            && gated.fast_syringe_hooks && gated.fast_regular_path
             && !gated.ground_spiral_fast && !gated.ground_tile_cache
             && !gated.fast_blitters && !gated.detach_anim_fast && !gated.fast_buffer_clear
             && !gated.detach_object_fast && !gated.fast_vector_find && !gated.fast_dirty_area && !gated.parallel_blit_queue
@@ -2960,14 +3173,16 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         expected.bullet_voxel_cache = expected.detach_bullet_fast = expected.ionblast_draw = true;
         expected.bullet_create_fast = expected.infantry_draw_fast = expected.zone_filter = true;
         expected.unlimited_control = expected.unlimited_select = expected.arcing_fix = expected.fast_walk_fix = true;
-        expected.ground_frame_cache = expected.smooth_path_budget = true;
+        expected.ground_frame_cache = true;
+        expected.smooth_path_budget = false;
         expected.ground_spiral_fast = expected.ground_tile_cache = true;
         expected.fast_blitters = expected.detach_anim_fast = expected.fast_buffer_clear = true;
         expected.detach_object_fast = expected.fast_dirty_area = true;
         expected.parallel_blit_queue = expected.fast_lasers = expected.fast_radar = expected.fx_overdraw_dedup = true;
         expected.fast_alpha_shapes = expected.fast_vector_find = true;
         expected.fast_hier_path = expected.long_route_cache = expected.threat_bounds_fix = true;
-        Require(expected.Mask() == 0x3FFFFFFFFFDull && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
+        expected.fast_syringe_hooks = expected.fast_regular_path = true;
+        Require(expected.Mask() == 0xFFFFDFFFFFDull && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
                 "DLL MTSyringeInspectModule disabled retail gamemd.exe features");
         for (const auto &ext : external_dlls) {
             Require(fs::exists(ext), "external Syringe plugin DLL not found");
@@ -3011,7 +3226,10 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         check_gate(L"EnableArcingFix", 22);
         check_gate(L"EnableFastWalkFix", 23);
         check_gate(L"EnableGroundFrameCache", 24, (1ull << 26) | (1ull << 27));
-        check_gate(L"EnableSmoothPathBudget", 25);
+        Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableSmoothPathBudget", L"true", L".\\RA2MD.INI") != FALSE
+                && inspect_mod(mapped_base, disk_bytes) == 0xFFFFFFFFFFDull,
+                "DLL MTSyringeInspectModule ignored the smooth path budget opt-in");
+        fs::remove(L".\\RA2MD.INI");
         check_gate(L"EnableGroundSpiralFast", 26);
         check_gate(L"EnableGroundTileCache", 27);
         check_gate(L"EnableFastBlitters", 28, (1ull << 33) | (1ull << 36));
@@ -3028,6 +3246,8 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         check_gate(L"EnableFastHierPath", 39);
         check_gate(L"EnableLongRouteCache", 40);
         check_gate(L"EnableThreatBoundsFix", 41);
+        check_gate(L"EnableFastSyringeHooks", 42);
+        check_gate(L"EnableFastRegularPath", 43);
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"true", L".\\RA2MD.INI") != FALSE
                 && WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"false", L".\\RA2ModernMT.ini") != FALSE,
                 "arcing fix INI writes failed");
@@ -3045,11 +3265,13 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
 
 int __cdecl wmain(int argc, wchar_t **argv) {
     try {
+        FastSyringeTrampolineTest();
         Targeting();
         FastVectorFind();
         FastBuildingAnimFind();
         AntiStutterBudgetAndCache();
         ThreatRegionBounds();
+        RegularPathHeapAndScratchTest();
         PathCaches();
         Presentation();
         DirtyAreas();

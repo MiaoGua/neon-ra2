@@ -66,3 +66,4 @@
 4D3E2C = MTBasicPathReuse, 7
 4D3E7E = MTBasicPathStore, 9
 4FA307 = MTAdjustThreatSafe, 6
+429A90 = MTFastFindPathRegular, 7
