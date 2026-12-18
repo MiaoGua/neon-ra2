@@ -29,7 +29,7 @@
 - **每对象独立确定性随机数与深度空闲休眠**（`src/mt_world_opt.cpp`）：基于 `SplitMix64` 的每对象回合 RNG、深度 Idle Sleep 与共享弹体动画索引，大幅降低静止或待机单位的每帧轮询开销。
 
 ### 5. Ares 3.0 / Phobos / 心灵终结（Mental Omega 3.3.6）即装即用插件（`RA2ModernMT.dll`）
-- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.7.2**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **67 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，不通过跳板执行相对调用或分支。
+- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.7.3**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **67 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，不通过跳板执行相对调用或分支。
 - **解压即用**：直接将 `RA2ModernMT.dll`、`RA2ModernMT.dll.inj` 与可选的 `RA2ModernMT.ini` 解压到**原版心灵终结根目录**即可通过 `MentalOmegaClient.exe` 自动加载，无需修改 `RA2MO.ini` 或 `ddraw.ini`（内置 `EnableAutoMultiCore=true` 自动解除 `cnc-ddraw` 单核锁并开启 1ms Windows 高精度定时器，所有优化与修复默认开启）。
 - **已内置性能优化与原版顽疾修复**（均可在 `RA2ModernMT.ini` 中独立开关，原生 `neon-ra2` 引擎亦同步修复）：
   - **29 种 16 位 SSE2 位块传输器**（`EnableFastBlitters`）覆盖 `Bit_Blit`（`0x437878`）的 10 种模式和 `RLE_Blit`（`0x437D8F`）的 19 种模式。支持着色精灵、体素阴影、写入 Z 缓冲的建筑，以及 25%、50%、75% 半透明特效。每张图只选择一次传输器，深度或透明度缓冲区回绕时按像素处理。
@@ -44,7 +44,8 @@
   - **卷屏缓冲区清理**（`EnableFastBufferClear`）使用 SSE2 每次填充 8 个 16 位 Z 或 A 缓冲区元素。单次填充达到 65,536 个元素时可由渲染线程池并行处理。体素姿态缓存每次可跳过 16 个连续透明像素。
   - **脏矩形登记加速**（`EnableFastDirtyArea`）在 `Tactical::Register_Dirty_Area` 中先用包围盒排除不相交的区域，保留原版矩形合并与迷雾刷新规则。空间不足时由原版代码扩容。
   - **地面索敌**按阵营共享每帧的 32×32 空间位图与区域缓存（`EnableGroundFrameCache`）。警戒螺旋扫描（`EnableGroundSpiralFast`）先通过空间位图跳过无目标区域并按包围盒过滤，配合 4×4 区块共享的前四名候选目标缓存（`EnableGroundTileCache`）大幅降低索敌开销。
-  - **寻路帧预算**（`EnableSmoothPathBudget`）默认每帧预算为 3 ms（`SmoothPathBudgetUs=3000`），最低配额为 12 次（`SmoothPathMinQuota=12`）。插件按上一帧的活跃阵营数均分时间预算和寻路配额，每个阵营至少可寻路 4 次。玩家与 AI 遵循相同规则，各阵营独立统计耗时、寻路次数和优先请求配额，避免先行动的阵营耗尽其他阵营的预算。拥堵时，各阵营根据自身负载调整重试冷却时间，优先处理无路可走的单位（`PathDelay1`），让被移动单位暂时挡住的单位（`PathDelay2`）稍后重试。严重拥堵时，插件按哈希将同一阵营的单位分成 16 组，每帧轮转开放其中连续 4 组的常规重试，减少 `Logic[]` 遍历顺序对寻路机会的影响。仅在单人任务和遭遇战中生效。
+  - **按阵营轮转寻路**（`EnableSmoothPathBudget`）仅在单人任务和遭遇战中生效。默认每帧预算为 4 ms（`SmoothPathBudgetUs=4000`），最低配额为 12 次（`SmoothPathMinQuota=12`）。插件按上一帧的活跃阵营数均分预算和配额，每个阵营的配额至少为 4 次。各阵营根据自身寻路耗时独立调整轮转步长。没有路径的单位（`PathDelay1`）步长为 1–4 帧，被移动单位挡住的单位（`PathDelay2`）为 1–12 帧，新指令和刚出厂单位的首次寻路步长最多为 2 帧。
+  - **寻路顺序公平性**。同一步长下，单位地址的哈希值和当前帧号决定下次寻路时机，调度与 `Logic[]` 下标和遍历顺序无关，地图上半区和下半区的单位享有相同机会。玩家与 AI 遵循相同规则。步长为 1 时，若本帧寻路次数达到阵营配额且耗时达到预算的两倍，后续请求也会开始轮转。已获准寻路的单位在同一帧内可立即重试。
   - **分层寻路加速**（`EnableFastHierPath=true`）在 `AStarClass::Find_Path_Hierarchical`（`0x42C290`）中用二叉最小堆直接存放分数和节点下标。三级 `HierPathCache` 分别按地图拓扑版本缓存寻路结果，子区域连接变化、寻路器重置或帧号回退时缓存失效。需要规避威胁时逐次计算，遇到禁用边时交由原版寻路。
   - **长路线复用**（`EnableLongRouteCache=true`）仅在单人任务和遭遇战中启用 Carbon B+ M1。插件从 `FootClass::Basic_Path` 的 512 步平滑路径缓冲区保留最多 511 个方向，每次复用前用 `Can_Enter_Cell` 逐格验证接下来的最多 23 步。地图拓扑变化、读档导致帧号回退、单位 `UniqueID` 或目标变化时，旧路线失效。若前方 32 步内无法唯一定位当前格、途经桥梁或验证失败，插件会丢弃路线并恢复原版寻路。
   - **SSE2 指针查找**（`EnableFastVectorFind`）默认随 `EnableMultithreadedCombat` 开启。`DynamicVectorClass<AbstractClass *>::ID`（`0x4E0550`）每次比较 8 个指针，末尾不足 8 个时逐个比较。返回首个匹配项的下标，未找到时返回 `-1`。

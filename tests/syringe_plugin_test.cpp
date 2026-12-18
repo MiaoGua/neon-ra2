@@ -486,7 +486,7 @@ void FastBuildingAnimFind() {
 
 void AntiStutterBudgetAndCache() {
     PluginSettings const defaults{};
-    Require(defaults.path_budget_us == 3000 && defaults.path_min_quota == 12, "path budget defaults changed");
+    Require(defaults.path_budget_us == 4000 && defaults.path_min_quota == 12, "path budget defaults changed");
     RetailPaths clears{};
     clears.fast_buffer_clear = defaults.EffectiveFastBufferClear();
     Require(clears.AnyParallel() && clears.Mask() == (1u << 30), "buffer clears did not enable workers");
@@ -549,102 +549,92 @@ void AntiStutterBudgetAndCache() {
     }
     Require(delays == 0xFFu, "distinct units did not spread across all eight path delays");
 
-    budget.Configure(1000000, 3000, 12);
-    struct PathRequest {
-        int next_ready_frame = 100;
-        int first_grant = 0;
-        bool is_new_navcom = false;
-    };
-    std::array<PathRequest, 200> front{};
-    std::array<PathRequest, 40> tail{};
-    for (int j = 0; j < 20; ++j) tail[j].is_new_navcom = true;
-    std::array<PathRequest, 40> mid_battle{};
-    for (int k = 0; k < 40; ++k) {
-        mid_battle[k].next_ready_frame = 115;
-        mid_battle[k].is_new_navcom = k < 20;
+    budget.Configure(1000000, defaults.path_budget_us, defaults.path_min_quota);
+    frame = 90;
+    for (int i = 0; i < 27; ++i) {
+        int delay = 0;
+        Require(!budget.EvaluateDefer(0x100000 + i * 0x400, frame, false, 0, false, delay),
+                "cold frame throttled before twice the house budget");
+        run_path(300);
     }
-    std::uintptr_t last_deferred = 0;
-    for (frame = 100; frame <= 129; ++frame) {
-        int deferred = 0;
-        auto request_path = [&](std::uintptr_t unit, PathRequest &request) {
-            if (frame < request.next_ready_frame) return;
-            int delay = 0;
-            bool const defer = budget.EvaluateDefer(unit, frame, request.is_new_navcom, 0, true, delay);
-            if (frame == 101 && unit == 0x100000) {
-                Require(!budget.ShouldDefer(frame) && defer && delay >= 3 && delay <= 6,
-                        "first front unit did not yield for 3 to 6 frames before the budget filled");
-            }
-            if (defer) {
-                Require(delay > 0, "deferred path received no retry delay");
-                request.next_ready_frame = frame + delay;
-                last_deferred = unit;
-                ++deferred;
-                return;
-            }
-            if (!request.first_grant) request.first_grant = frame;
-            request.is_new_navcom = false;
-            request.next_ready_frame = frame + 1;
-            run_path(300);
-            Require(!budget.EvaluateDefer(unit, frame, false, 0, true, delay),
-                    "same-frame recursive retry was deferred after a grant");
-        };
-        for (int i = 0; i < 200; ++i) request_path(0x100000 + i * 0x400, front[i]);
-        for (int j = 0; j < 40; ++j) {
-            if (!tail[j].first_grant) request_path(0x200000 + j * 0x400, tail[j]);
-        }
-        if (frame >= 115) {
-            for (int k = 0; k < 40; ++k) {
-                if (!mid_battle[k].first_grant) request_path(0x300000 + k * 0x400, mid_battle[k]);
-            }
-        }
-        if (frame == 100) {
-            Require(front[0].first_grant == 100 && deferred > 0,
-                    "first frame did not grant the front unit and defer later requests");
+    int burst_deferrals = 0;
+    for (int i = 0; i < 100; ++i) {
+        int delay = 0;
+        bool const deferred = budget.EvaluateDefer(0x100000 + i * 0x400, frame, false, 0, false, delay);
+        if (i < 27) Require(!deferred, "burst guard deferred a same-frame retry");
+        if (deferred) {
+            Require(delay >= 1 && delay <= 3, "cold frame exceeded the four-frame block stride");
+            ++burst_deferrals;
         }
     }
-    for (int j = 0; j < 40; ++j) {
-        int const first_grant = tail[j].first_grant;
-        if (j < 20) {
-            Require(first_grant >= 100 && first_grant <= 108, "fresh tail unit missed its eight-frame cold-start deadline");
-        } else {
-            Require(first_grant >= 100 && first_grant <= 112, "AI tail unit missed its twelve-frame deadline");
-        }
-    }
-    for (auto const &request : mid_battle) {
-        int const first_grant = request.first_grant;
-        Require(first_grant >= 115 && first_grant <= 118, "mid-battle unit missed its three-frame deadline");
-    }
-    int rollback_delay = 0;
-    Require(!budget.EvaluateDefer(last_deferred, 1, false, 0, true, rollback_delay),
-            "frame rollback retained a deferred path slot");
+    Require(burst_deferrals > 0 && burst_deferrals < 73, "burst guard failed to rotate block requests");
 
-    // Both armies in MTSHOW.MAP's 2,000 vs 2,000 battle should share paths fairly in either processing order.
-    for (int first_tank : {0, 200}) {
-        budget.Configure(1000000, 3000, 12);
-        std::array<bool, 400> granted{};
-        int blue_grants = 0, red_grants = 0;
-        for (frame = 200; frame <= 259; ++frame) {
-            for (int offset = 0; offset < 400; ++offset) {
-                int const i = (first_tank + offset) % 400;
-                int const hid = i < 200 ? 0 : 3;
-                std::uintptr_t const unit = 0x400000 + i * 0x400;
-                bool const no_path = (i + frame) % 2 == 0;
-                int delay = 0;
-                if (budget.EvaluateDefer(unit, frame, false, hid, no_path, delay)) continue;
-                budget.BeginPath(frame, tick, hid);
-                tick += 300;
-                budget.EndPath(tick);
-                granted[i] = true;
-                if (hid == 0) ++blue_grants;
-                else ++red_grants;
+    auto balanced = [](int a, int b) {
+        return b > 0 && a * 100 >= b * 75 && a * 100 <= b * 133;
+    };
+    auto simulate = [&](bool no_path, bool new_orders, bool reverse) {
+        budget.Configure(1000000, defaults.path_budget_us, defaults.path_min_quota);
+        auto charge_path = [&](int hid) {
+            budget.BeginPath(frame, tick, hid);
+            tick += 300;
+            budget.EndPath(tick);
+        };
+        // Both houses reach sustained overload before the 800 units spawn.
+        for (frame = 96; frame < 100; ++frame) {
+            for (int hid : {0, 3}) {
+                for (int i = 0; i < 32; ++i) charge_path(hid);
             }
         }
-        auto const blue_distinct = std::count(granted.begin(), granted.begin() + 200, true);
-        auto const red_distinct = std::count(granted.begin() + 200, granted.end(), true);
-        Require(red_grants > 0 && blue_grants > 0, "MTSHOW.MAP starved one house of path grants");
-        Require(red_grants * 4 >= blue_grants * 3 && blue_grants * 4 >= red_grants * 3,
-                "MTSHOW.MAP path grants favored one house");
-        Require(red_distinct == 200 && blue_distinct == 200, "MTSHOW.MAP left tanks without a path after 60 frames");
+
+        int const stride = no_path ? 4 : 12;
+        std::array<std::uint64_t, 800> grants{};
+        std::array<int, 800> wake_frame{};
+        std::array<int, 4> half_grants{};
+        for (frame = 100; frame < 160; ++frame) {
+            for (int offset = 0; offset < 800; ++offset) {
+                int const i = reverse ? 799 - offset : offset;
+                if (frame < wake_frame[i]) continue;
+                int const hid = i < 400 ? 0 : 3;
+                std::uintptr_t const unit = 0x400000 + i * 0x400;
+                bool const fresh = new_orders && !grants[i];
+                int delay = 0;
+                if (budget.EvaluateDefer(unit, frame, fresh, hid, no_path, delay)) {
+                    Require(frame != wake_frame[i], "unit missed its scheduled retry under sustained overload");
+                    Require(delay > 0 && delay < (fresh ? 2 : stride), "path retry exceeded its stride");
+                    wake_frame[i] = frame + delay;
+                    continue;
+                }
+                grants[i] |= UINT64_C(1) << (frame - 100);
+                ++half_grants[i / 200];
+                charge_path(hid);
+                Require(!budget.EvaluateDefer(unit, frame, false, hid, false, delay),
+                        "same-frame recursive block retry was deferred after a grant");
+            }
+        }
+        auto const [blue_first, blue_second, red_first, red_second] = half_grants;
+        Require(balanced(blue_first, blue_second), "Blue path grants favored one half of Logic[]");
+        Require(balanced(red_first, red_second), "Red path grants favored one half of Logic[]");
+        Require(balanced(blue_first + blue_second, red_first + red_second), "path grants favored one house");
+        auto const window = (UINT64_C(1) << stride) - 1;
+        for (auto history : grants) {
+            Require(std::countr_zero(history) < (new_orders ? 2 : stride), "unit missed its first path deadline");
+            for (int start = 0; start + stride <= 60; ++start) {
+                Require(((history >> start) & window) != 0, "unit starved for an entire path stride");
+            }
+            if (!new_orders) Require(std::popcount(history) == 60 / stride, "unexpected overload grant rate");
+        }
+        for (int i = 0; i < 800; ++i) {
+            int delay = 0;
+            Require(!budget.EvaluateDefer(0x400000 + i * 0x400, 1, false, i < 400 ? 0 : 3, no_path, delay),
+                    "frame rollback retained an overloaded house stride");
+        }
+        return grants;
+    };
+    for (bool no_path : {true, false}) {
+        for (bool new_orders : {false, true}) {
+            auto const forward = simulate(no_path, new_orders, false);
+            Require(forward == simulate(no_path, new_orders, true), "Logic[] order changed a unit's grant frames");
+        }
     }
 
     constexpr int count = 320;
