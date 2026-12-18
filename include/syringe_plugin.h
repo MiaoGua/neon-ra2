@@ -136,6 +136,10 @@ inline constexpr unsigned find_path_regular_hook = 0x429A90;
 inline constexpr std::uint32_t team_ai_unstuck_hook = 0x6E9140u;
 inline constexpr std::uint32_t drive_ai_unstuck_hook = 0x4B2E9Fu;
 inline constexpr std::uint32_t foot_override_mission_hook = 0x4D8F45u;
+inline constexpr std::uint32_t foot_docked_repair_hook = 0x4DB9B0u;
+inline constexpr std::uint32_t unit_enter_idle_hook = 0x738CFAu;
+inline constexpr std::uint32_t basic_path_keep_hunt_hook = 0x4D4156u;
+inline constexpr std::uint32_t techno_guard_keep_hunt_hook = 0x70F86Bu;
 
 inline constexpr std::uint32_t retail_image_base = 0x00400000;
 inline constexpr std::uint32_t retail_min_image_size = 0x00793000;
@@ -629,7 +633,12 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(0x4B2E85u, drive_ai_unstuck_hook) == 0x5079A8D0u
         && span(drive_ai_unstuck_hook + 10, 0x4B2EC8u) == 0x63EAAABDu
         && span(foot_override_mission_hook + 7, 0x4D8F78u) == 0x09B0203Bu
-        && span(0x5B3650u, 0x5B36A3u) == 0x4AD2B345u;
+        && span(foot_docked_repair_hook + 9, 0x4DBA27u) == 0x3187D880u
+        && span(0x5B3650u, 0x5B36A3u) == 0x4AD2B345u
+        && span(unit_enter_idle_hook + 6, 0x738D2Au) == 0x408418E7u
+        && span(basic_path_keep_hunt_hook + 6, 0x4D41F3u) == 0xE58BFC38u
+        && span(0x70F850u, techno_guard_keep_hunt_hook) == 0x4BBC7D2Eu
+        && span(techno_guard_keep_hunt_hook + 6, 0x70F883u) == 0xA594E339u;
     return p;
 }
 
@@ -650,8 +659,28 @@ inline bool IsAIUnstuckAttackMission(int mission) {
     return mission == 0 || mission == 1 || mission == 46 || mission == 0x3B;
 }
 
-inline bool ShouldPreserveSuspendedRetaliation(int new_mission, int cur_mission, int sus_mission, int queued_mission) {
-    return new_mission == 1 && cur_mission == 1 && queued_mission == -1 && sus_mission != 1;
+inline bool ShouldKeepHuntOnArrival(int cur_mission, int queued_mission) {
+    return cur_mission == 15 && queued_mission == -1;
+}
+
+inline bool ShouldKeepHuntOnTechnoGuard(int cur_mission, int sus_mission, bool mind_controlled) {
+    return !mind_controlled && (cur_mission == 15 || (cur_mission == 1 && sus_mission == 15));
+}
+
+enum class UnitIdleAction { Default, KeepHunt, RestoreSuspended };
+
+inline UnitIdleAction EvaluateUnitEnterIdle(int cur_mission, int sus_mission, int queued_mission, bool is_human) {
+    if (queued_mission != -1) return UnitIdleAction::Default;
+    if (cur_mission == 15) return UnitIdleAction::KeepHunt;
+    if (cur_mission == 1 && sus_mission != -1 && sus_mission != 1 && (!is_human || sus_mission == 15))
+        return UnitIdleAction::RestoreSuspended;
+    return UnitIdleAction::Default;
+}
+
+inline bool ShouldPreserveSuspendedRetaliation(int new_mission, int cur_mission, int sus_mission,
+                                               int queued_mission, bool is_human = false) {
+    return new_mission == 1 && cur_mission == 1 && queued_mission == -1
+        && (is_human ? sus_mission == 15 : sus_mission != 1);
 }
 
 enum class TeamUnstuckAction { None, ForceActive, DropStragglerAndResume, UnjamChokepoint, ClearUnreachableTarget };

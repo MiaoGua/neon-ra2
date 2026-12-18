@@ -70,3 +70,7 @@
 6E9140 = MTTeamAIUnstuck, 6
 4B2E9F = MTDriveAIUnstuck, A
 4D8F45 = MTFootOverrideMission, 7
+4DB9B0 = MTFootDockedRepair, 9
+738CFA = MTUnitEnterIdle, 6
+4D4156 = MTBasicPathKeepHunt, 6
+70F86B = MTTechnoGuardKeepHunt, 6

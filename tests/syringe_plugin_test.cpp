@@ -902,6 +902,39 @@ void AIUnstuckTrackerTest() {
         Require(!IsAIUnstuckMoveMission(mission) && !IsAIUnstuckAttackMission(mission),
                 "AI unstuck accepted an unrelated mission");
 
+    Require(ShouldKeepHuntOnArrival(15, -1), "Hunt must continue on arrival without a queued order");
+    Require(!ShouldKeepHuntOnArrival(15, 5), "Hunt must respect a queued player Guard or Stop order");
+    Require(!ShouldKeepHuntOnArrival(2, -1), "Move must retain retail arrival behavior");
+    Require(!ShouldKeepHuntOnArrival(5, -1), "Guard must retain retail arrival behavior");
+    Require(!ShouldKeepHuntOnArrival(7, -1), "Enter must allow docking at a repair bay");
+
+    Require(ShouldKeepHuntOnTechnoGuard(15, -1, false), "TechnoClass::Guard must preserve active Hunt");
+    Require(ShouldKeepHuntOnTechnoGuard(1, 15, false), "TechnoClass::Guard must preserve Hunt suspended by Attack");
+    Require(!ShouldKeepHuntOnTechnoGuard(15, -1, true), "mind-controlled units must not keep Hunt");
+    Require(!ShouldKeepHuntOnTechnoGuard(5, -1, false), "Guard must retain retail behavior");
+    Require(!ShouldKeepHuntOnTechnoGuard(2, -1, false), "Move must retain retail behavior");
+    Require(!ShouldKeepHuntOnTechnoGuard(1, -1, false), "Attack without a suspended mission must not start Hunt");
+    Require(!ShouldKeepHuntOnTechnoGuard(1, 2, false), "Attack with a suspended Move must not start Hunt");
+
+    Require(EvaluateUnitEnterIdle(15, -1, -1, true) == UnitIdleAction::KeepHunt,
+            "player Hunt must continue on idle without a queued order");
+    Require(EvaluateUnitEnterIdle(15, -1, -1, false) == UnitIdleAction::KeepHunt,
+            "AI Hunt must continue on idle without a queued order");
+    Require(EvaluateUnitEnterIdle(15, -1, 5, true) == UnitIdleAction::Default,
+            "a queued player Guard order must take precedence over Hunt");
+    Require(EvaluateUnitEnterIdle(1, 15, -1, true) == UnitIdleAction::RestoreSuspended,
+            "player units must resume preset Hunt after losing their Attack target");
+    Require(EvaluateUnitEnterIdle(1, 2, -1, true) == UnitIdleAction::Default,
+            "a suspended player Move must retain retail idle behavior");
+    Require(EvaluateUnitEnterIdle(1, 5, -1, true) == UnitIdleAction::Default,
+            "a suspended player Guard must retain retail idle behavior");
+    Require(EvaluateUnitEnterIdle(1, 2, -1, false) == UnitIdleAction::RestoreSuspended,
+            "AI units must resume suspended Move after losing their Attack target");
+    Require(EvaluateUnitEnterIdle(2, -1, -1, true) == UnitIdleAction::Default,
+            "player Move must retain retail idle behavior");
+    Require(EvaluateUnitEnterIdle(5, -1, -1, true) == UnitIdleAction::Default,
+            "player Guard must retain retail idle behavior");
+
     Require(ShouldPreserveSuspendedRetaliation(1, 1, 15, -1),
             "repeated retaliation must preserve suspended Hunt");
     Require(ShouldPreserveSuspendedRetaliation(1, 1, 2, -1),
@@ -916,6 +949,14 @@ void AIUnstuckTrackerTest() {
             "retaliation must respect a queued Move");
     Require(!ShouldPreserveSuspendedRetaliation(2, 1, 15, -1),
             "a Move override must not preserve suspended Hunt");
+    Require(ShouldPreserveSuspendedRetaliation(1, 1, 15, -1, true),
+            "repeated retaliation must preserve preset Hunt for a human house");
+    Require(!ShouldPreserveSuspendedRetaliation(1, 1, 2, -1, true),
+            "a suspended player Move must retain retail retaliation behavior");
+    Require(!ShouldPreserveSuspendedRetaliation(1, 1, 5, -1, true),
+            "a suspended player Guard must retain retail retaliation behavior");
+    Require(!ShouldPreserveSuspendedRetaliation(1, 1, -1, -1, true),
+            "player retaliation without a suspended mission must retain retail behavior");
 
     auto check_stall = [](TeamSnapshot team, int frames, Action expected, const char *message) {
         AIUnstuckTracker tracker;
@@ -2652,9 +2693,13 @@ constexpr Signature signatures[] = {
     {find_path_regular_hook, 7, "MTFastFindPathRegular", {0x83, 0xEC, 0x4C, 0x53, 0x55, 0x56, 0x57}},
     {team_ai_unstuck_hook, 6, "MTTeamAIUnstuck", {0x83, 0xEC, 0x28, 0x53, 0x55, 0x56}},
     {drive_ai_unstuck_hook, 10, "MTDriveAIUnstuck", {0x8B, 0x45, 0x0C, 0xC6, 0x80, 0x88, 0x06, 0x00, 0x00, 0x01}},
-    {foot_override_mission_hook, 7, "MTFootOverrideMission", {0x57, 0x8B, 0x7C, 0x24, 0x14, 0x8B, 0xF1}}
+    {foot_override_mission_hook, 7, "MTFootOverrideMission", {0x57, 0x8B, 0x7C, 0x24, 0x14, 0x8B, 0xF1}},
+    {foot_docked_repair_hook, 9, "MTFootDockedRepair", {0x57, 0x8B, 0xF9, 0x8B, 0x87, 0xA4, 0x05, 0x00, 0x00}},
+    {unit_enter_idle_hook, 6, "MTUnitEnterIdle", {0x8B, 0x86, 0xAC, 0x00, 0x00, 0x00}},
+    {basic_path_keep_hunt_hook, 6, "MTBasicPathKeepHunt", {0x8B, 0x8D, 0x1C, 0x02, 0x00, 0x00}},
+    {techno_guard_keep_hunt_hook, 6, "MTTechnoGuardKeepHunt", {0x8B, 0x06, 0x6A, 0x05, 0x8B, 0xCE}}
 };
-static_assert(std::size(signatures) == 71);
+static_assert(std::size(signatures) == 75);
 
 struct Interval { unsigned begin, end; };
 constexpr Interval protected_sites[] = {
@@ -2872,6 +2917,11 @@ std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
                      "MTAdjustThreatSafe return instructions differ");
         check_return(0x4B2EC8u, {0xA1, 0x90, 0x07, 0x8A, 0x00}, "MTDriveAIUnstuck return instructions differ");
         check_return(0x4D8F74u, {0x5E, 0xC2, 0x0C, 0x00}, "MTFootOverrideMission return instructions differ");
+        check_return(0x4DBA22u, {0xC3}, "MTFootDockedRepair return instructions differ");
+        check_return(0x738D21u, {0x8A, 0x44, 0x24, 0x24, 0x5F}, "MTUnitEnterIdle return instructions differ");
+        check_return(0x4D41E5u, {0x5E, 0x5D, 0x32, 0xC0, 0x5B, 0x81},
+                     "MTBasicPathKeepHunt return instructions differ");
+        check_return(0x70F881u, {0x5E, 0xC3}, "MTTechnoGuardKeepHunt return instructions differ");
         std::uint32_t hash = 2166136261u;
         for (unsigned i = 0; i < s.Misc.VirtualSize; ++i)
             hash = (hash ^ static_cast<unsigned char>(file[s.PointerToRawData + i])) * 16777619u;
@@ -3103,7 +3153,8 @@ void RetailBenchmark(const fs::path &path) {
     for (unsigned va = 0x6E9443u; va <= 0x6E944Au; ++va)
         Require(inspect_cfg(defaults, va, true).ai_unstuck_fix,
                 "Ares/Phobos TeamClass::AI hook disabled the AI unstuck fix");
-    for (unsigned va : {0x6E9146u, 0x6EA870u, 0x4B2E85u, 0x4B2EA9u, 0x4D8F4Cu, 0x5B3650u}) {
+    for (unsigned va : {0x6E9146u, 0x6EA870u, 0x4B2E85u, 0x4B2EA9u, 0x4D415Cu,
+                        0x4D8F4Cu, 0x4DB9B9u, 0x5B3650u, 0x70F850u, 0x70F871u, 0x738D00u}) {
         auto const changed = inspect_cfg(defaults, va);
         Require(!changed.ai_unstuck_fix && changed.Mask() == (original_paths.Mask() & ~(1ull << 44)),
                 "modified team, drive or mission code did not disable just the AI unstuck fix");

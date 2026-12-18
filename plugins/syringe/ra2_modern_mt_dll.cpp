@@ -110,9 +110,13 @@ extern "C" {
         {find_path_regular_hook, 7, "MTFastFindPathRegular"},
         {team_ai_unstuck_hook, 6, "MTTeamAIUnstuck"},
         {drive_ai_unstuck_hook, 10, "MTDriveAIUnstuck"},
-        {foot_override_mission_hook, 7, "MTFootOverrideMission"}
+        {foot_override_mission_hook, 7, "MTFootOverrideMission"},
+        {foot_docked_repair_hook, 9, "MTFootDockedRepair"},
+        {unit_enter_idle_hook, 6, "MTUnitEnterIdle"},
+        {basic_path_keep_hunt_hook, 6, "MTBasicPathKeepHunt"},
+        {techno_guard_keep_hunt_hook, 6, "MTTechnoGuardKeepHunt"}
     };
-    static_assert(std::size(MTSyringeHooks) == 71);
+    static_assert(std::size(MTSyringeHooks) == 75);
     extern __declspec(allocate(".syexe00")) const SyringeHost MTRetailHost = {0x098465B3, "gamemd"};
 }
 #pragma comment(linker, "/include:_MTSyringeHooks")
@@ -2234,7 +2238,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTDriveAIUnstuck(SyringeRegist
     Address const linked = Read<Address>(r->EBP, 0x0C);
     if (!linked) return 0;
     Address const house = Read<Address>(linked, 0x21C);
-    if (IsHumanHouse(house)) return 0;
+    if (IsHumanHouse(house) && Read<int>(linked, 0xAC) != 15 && Read<int>(linked, 0xB0) != 15) return 0;
     if (Read<int>(0x00A8B238) == 0 && Read<Address>(linked, 0x34)) return 0;
 
     Write<int>(linked, 3, 0x64C);
@@ -2250,13 +2254,13 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFootOverrideMission(SyringeR
     if (!r || r->origin != foot_override_mission_hook || !Features().ai_unstuck_fix
         || !r->ECX || !r->ESP || !OfflineAIGame()) return 0;
     Address const foot = r->ECX;
-    if (IsHumanHouse(Read<Address>(foot, 0x21C))) return 0;
+    bool const is_human = IsHumanHouse(Read<Address>(foot, 0x21C));
 
     int const mission = Read<int>(r->ESP, 8);
     int const cur_mission = Read<int>(foot, 0xAC);
     int const sus_mission = Read<int>(foot, 0xB0);
     int const queued_mission = Read<int>(foot, 0xB4);
-    if (!ShouldPreserveSuspendedRetaliation(mission, cur_mission, sus_mission, queued_mission)) return 0;
+    if (!ShouldPreserveSuspendedRetaliation(mission, cur_mission, sus_mission, queued_mission, is_human)) return 0;
 
     Address const tarcom = Read<Address>(r->ESP, 12);
     Address const navcom = Read<Address>(r->ESP, 16);
@@ -2270,6 +2274,56 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFootOverrideMission(SyringeR
     Write<Address>(foot, saved_nav, 0x5A8);
     Method<void (__thiscall *)(Address, Address, bool)>(foot, 0x480)(foot, navcom, true);
     return 0x004D8F74u;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTFootDockedRepair(SyringeRegisters *r) {
+    if (!r || r->origin != foot_docked_repair_hook || !Features().ai_unstuck_fix || !r->ECX || !OfflineAIGame())
+        return 0;
+    Address const foot = r->ECX;
+    // Hunt continues when arrival clears NavCom after the target dies.
+    if (ShouldKeepHuntOnArrival(Read<int>(foot, 0xAC), Read<int>(foot, 0xB4))) {
+        r->EAX = 0;
+        return 0x004DBA22u;
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTUnitEnterIdle(SyringeRegisters *r) {
+    if (!r || r->origin != unit_enter_idle_hook || !Features().ai_unstuck_fix || !r->ESI || !OfflineAIGame())
+        return 0;
+    Address const unit = r->ESI;
+    bool const is_human = IsHumanHouse(Read<Address>(unit, 0x21C));
+    auto const act = EvaluateUnitEnterIdle(Read<int>(unit, 0xAC), Read<int>(unit, 0xB0),
+                                          Read<int>(unit, 0xB4), is_human);
+    // Skip the automatic Guard order when Hunt continues or a suspended mission resumes.
+    if (act == UnitIdleAction::KeepHunt) return 0x00738D21u;
+    if (act == UnitIdleAction::RestoreSuspended) {
+        reinterpret_cast<bool (__thiscall *)(Address)>(0x004D8F80)(unit);
+        return 0x00738D21u;
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTBasicPathKeepHunt(SyringeRegisters *r) {
+    if (!r || r->origin != basic_path_keep_hunt_hook || !Features().ai_unstuck_fix || !r->EBP || !OfflineAIGame())
+        return 0;
+    Address const foot = r->EBP;
+    // Hunt continues after Basic_Path fails if no other mission is queued.
+    if (ShouldKeepHuntOnArrival(Read<int>(foot, 0xAC), Read<int>(foot, 0xB4))) return 0x004D41E5u;
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTTechnoGuardKeepHunt(SyringeRegisters *r) {
+    if (!r || r->origin != techno_guard_keep_hunt_hook || !Features().ai_unstuck_fix || !r->ESI || !OfflineAIGame())
+        return 0;
+    Address const unit = r->ESI;
+    if (!ShouldKeepHuntOnTechnoGuard(Read<int>(unit, 0xAC), Read<int>(unit, 0xB0),
+                                     Read<Address>(unit, 0x2BC) != 0)) return 0;
+
+    Write<Address>(unit, 0, 0x218);
+    if (Read<int>(unit, 0xB0) == 15) Write<int>(unit, -1, 0xB0);
+    Method<void (__thiscall *)(Address, int)>(unit, 0x1F0)(unit, 15);
+    return 0x0070F881u;
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTGroundSpiralSkip(SyringeRegisters *r) {
