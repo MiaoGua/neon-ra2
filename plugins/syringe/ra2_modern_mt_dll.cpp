@@ -9,6 +9,7 @@
 #include <objbase.h>
 #include <ddraw.h>
 #include <cmath>
+#include <vector>
 #include "always.h"
 #include "ini.h"
 
@@ -1660,9 +1661,11 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
 
     AvoidanceGuard guard(astar, foot, avoidance);
     if (!g_RegularScratch.Reset(grid_cells)) return 0;
+    static thread_local RetailFastSqrtLut g_RegularSqrtLut;
+    auto const *sqrt_table = reinterpret_cast<const std::uint32_t *>(0x008650BCu);
     int const dx0 = from_w.x - to_w.x, dy0 = from_w.y - to_w.y;
     if (g_RegularScratch.AllocNode(reinterpret_cast<Address>(from_slot), -1, cur_height, 1, 0.0f,
-                                   std::sqrt(float(dx0 * dx0 + dy0 * dy0)), 0) < 0) return 0;
+                                   g_RegularSqrtLut.Lookup(dx0 * dx0 + dy0 * dy0, sqrt_table), 0) < 0) return 0;
     int const start_idx = from_w.x + stride * from_w.y;
     if (cur_height > start_height) {
         br_vis[start_idx] = unique_id;
@@ -1760,7 +1763,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
 
             float const new_move_cost = working.move_cost + step_cost;
             int const dx = nw.x - to_w.x, dy = nw.y - to_w.y;
-            float const new_score = new_move_cost + std::sqrt(float(dx * dx + dy * dy));
+            float const new_score = new_move_cost + g_RegularSqrtLut.Lookup(dx * dx + dy * dy, sqrt_table);
             int const new_idx = g_RegularScratch.AllocNode(reinterpret_cast<Address>(neighbor_slot), working_idx,
                 new_height, working.path_len + 1, new_move_cost, new_score, static_cast<std::uint8_t>(face));
             if (new_idx < 0) return no_path();

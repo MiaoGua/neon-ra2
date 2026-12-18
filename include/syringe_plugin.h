@@ -614,7 +614,8 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(0x429830u, 0x429A8Au) == 0x4DF5A2EAu
         && span(0x42ACF0u, 0x42B070u) == 0x823C45A2u
         && span(0x42B210u, 0x42B415u) == 0xE3DE472Du
-        && span(0x42B7F0u, 0x42BC95u) == 0x89089421u;
+        && span(0x42B7F0u, 0x42BC95u) == 0x89089421u
+        && word(0x4CAC9Cu) == 0x008650BCu;
     return p;
 }
 
@@ -639,6 +640,36 @@ inline void SafeAdjustThreatRegions(int *regions, int region_count, int region, 
         regions[idx] = val;
     }
 }
+
+inline float RetailFastSqrtFromTable(std::uint32_t d2, const std::uint32_t *tab) {
+    if (d2 == 0) return 0.0f;
+    float f = static_cast<float>(static_cast<double>(d2));
+    std::uint32_t bits;
+    std::memcpy(&bits, &f, sizeof(bits));
+    std::int16_t expo = static_cast<std::int16_t>((bits >> 23) - 127);
+    bits &= 0x007FFFFFu;
+    if (expo & 1) bits |= 0x00800000u;
+    expo >>= 1;
+    std::uint32_t const out = tab[bits >> 10] + (static_cast<std::uint32_t>(static_cast<int>(expo) + 127) << 23);
+    std::memcpy(&f, &out, sizeof(f));
+    return f;
+}
+
+class RetailFastSqrtLut {
+    std::array<float, 4096> small_{};
+    bool ready_ = false;
+
+public:
+    float Lookup(int d2, const std::uint32_t *tab) {
+        if (!ready_) {
+            for (std::uint32_t i = 0; i < small_.size(); ++i)
+                small_[i] = RetailFastSqrtFromTable(i, tab);
+            ready_ = true;
+        }
+        if (static_cast<unsigned>(d2) < 4096u) return small_[d2];
+        return RetailFastSqrtFromTable(static_cast<std::uint32_t>(d2), tab);
+    }
+};
 
 struct RegularPathNode {
     std::uint32_t cell_slot;

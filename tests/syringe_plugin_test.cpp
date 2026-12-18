@@ -928,6 +928,28 @@ void ThreatRegionBounds() {
 }
 
 void RegularPathHeapAndScratchTest() {
+    std::vector<std::uint32_t> tab(1u << 14);
+    for (std::uint32_t i = 0; i < tab.size(); ++i) tab[i] = i;
+    RetailFastSqrtLut lut;
+    auto check_sqrt = [&](int d2, std::uint32_t expected) {
+        auto const direct = RetailFastSqrtFromTable(static_cast<std::uint32_t>(d2), tab.data());
+        Require(std::bit_cast<std::uint32_t>(direct) == expected, "retail square root bits differ");
+        Require(std::bit_cast<std::uint32_t>(lut.Lookup(d2, tab.data())) == expected,
+                "regular path square root lookup bits differ");
+    };
+    check_sqrt(0, 0x00000000u);
+    check_sqrt(1, 0x3F800000u);
+    check_sqrt(2, 0x3F802000u);
+    check_sqrt(4, 0x40000000u);
+    check_sqrt(5, 0x40000800u);
+    check_sqrt(4095, 0x42003FFCu);
+    check_sqrt(5000, 0x42800710u);
+    tab[0x3FFC] = 0;
+    tab[0] = 1;
+    Require(std::bit_cast<std::uint32_t>(lut.Lookup(4095, tab.data())) == 0x42003FFCu,
+            "regular path lost the last cached square root");
+    check_sqrt(4096, 0x42800001u);
+
     RegularMinHeap heap;
     constexpr std::array scores{4.5f, 1.0f, 3.0f, 1.0f, 7.25f, 2.5f, 3.0f};
     for (std::uint32_t i = 0; i < scores.size(); ++i) heap.Push(scores[i], i);
@@ -2747,8 +2769,14 @@ void RetailBenchmark(const fs::path &path) {
     auto image = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
     Require(image != nullptr, "could not map the retail benchmark image");
     auto base = reinterpret_cast<std::uintptr_t>(image);
+    auto const *bytes = reinterpret_cast<const unsigned char *>(image);
+    auto word = [&](unsigned va) {
+        std::uint32_t value;
+        std::memcpy(&value, bytes + (va - retail_image_base), sizeof(value));
+        return value;
+    };
+    Require(word(0x4CAC9Cu) == 0x008650BCu, "retail square root table address differs");
     auto inspect_cfg = [&](const PluginSettings &cfg, unsigned changed, bool patch_our_hooks = false) {
-        auto bytes = reinterpret_cast<const unsigned char *>(image);
         return InspectRetail(cfg, [&](unsigned begin, unsigned end, unsigned hash) {
             for (unsigned i = begin; i < end; ++i) {
                 unsigned char b = bytes[i - 0x400000] ^ static_cast<unsigned char>(i == changed);
@@ -2760,7 +2788,10 @@ void RetailBenchmark(const fs::path &path) {
                 hash = (hash ^ b) * 16777619u;
             }
             return hash;
-        }, [&](unsigned va) { return *reinterpret_cast<const unsigned *>(bytes + (va - 0x400000)); });
+        }, [&](unsigned va) {
+            unsigned const offset = changed - va;
+            return word(va) ^ (offset < 4u ? 1u << (offset * 8u) : 0u);
+        });
     };
     PluginSettings defaults{};
     auto original_paths = inspect_cfg(defaults, 0, false);
@@ -2888,7 +2919,7 @@ void RetailBenchmark(const fs::path &path) {
     for (unsigned va : {0x4FA2E7u, adjust_threat_hook + 6u, 0x4FA349u})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 41)),
                 "modified threat adjustment code did not disable just the threat bounds fix");
-    for (unsigned va : {find_path_regular_hook + 7u, 0x429E9Bu, 0x42A45Du}) {
+    for (unsigned va : {find_path_regular_hook + 7u, 0x429E9Bu, 0x42A45Du, 0x4CAC9Cu, 0x4CAC9Fu}) {
         auto const changed = inspect_cfg(defaults, va);
         Require(!changed.fast_regular_path && changed.Mask() == (original_paths.Mask() & ~(1ull << 43)),
                 "modified regular search did not disable just the fast regular path");

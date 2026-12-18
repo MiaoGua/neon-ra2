@@ -29,7 +29,7 @@
 - **每对象独立确定性随机数与深度空闲休眠**（`src/mt_world_opt.cpp`）：基于 `SplitMix64` 的每对象回合 RNG、深度 Idle Sleep 与共享弹体动画索引，大幅降低静止或待机单位的每帧轮询开销。
 
 ### 5. Ares 3.0 / Phobos / 心灵终结（Mental Omega 3.3.6）即装即用插件（`RA2ModernMT.dll`）
-- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.8.0**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **68 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，钩子覆盖的原版指令不含相对调用或分支。
+- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.8.1**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **68 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，钩子覆盖的原版指令不含相对调用或分支。
 - **解压即用**。直接将 `RA2ModernMT.dll`、`RA2ModernMT.dll.inj` 与可选的 `RA2ModernMT.ini` 解压到**原版心灵终结根目录**即可通过 `MentalOmegaClient.exe` 自动加载，无需修改 `RA2MO.ini` 或 `ddraw.ini`。默认启用的 `EnableAutoMultiCore=true` 会解除 `cnc-ddraw` 单核锁并开启 1 ms Windows 高精度定时器。
 - **通用 Syringe 跳板优化**（`EnableFastSyringeHooks=true`）默认开启。插件识别标准 Syringe 跳板链，按原顺序调用钩子，用普通指令保存寄存器和捕获算术标志，避开 `PUSHAD`、`PUSHFD`、`POPFD` 和 `POPAD` 的微码开销。对于始终跳转到固定地址的钩子，插件直接跳到目标地址，省去跳板调用。
 - **已内置性能优化与原版顽疾修复**（均可在 `RA2ModernMT.ini` 中独立开关，原生 `neon-ra2` 引擎亦同步修复）：
@@ -45,7 +45,7 @@
   - **卷屏缓冲区清理**（`EnableFastBufferClear`）使用 SSE2 每次填充 8 个 16 位 Z 或 A 缓冲区元素。单次填充达到 65,536 个元素时可由渲染线程池并行处理。体素姿态缓存每次可跳过 16 个连续透明像素。
   - **脏矩形登记加速**（`EnableFastDirtyArea`）在 `Tactical::Register_Dirty_Area` 中先用包围盒排除不相交的区域，保留原版矩形合并与迷雾刷新规则。空间不足时由原版代码扩容。
   - **地面索敌**按阵营共享每帧的 32×32 空间位图与区域缓存（`EnableGroundFrameCache`）。警戒螺旋扫描（`EnableGroundSpiralFast`）先通过空间位图跳过无目标区域并按包围盒过滤，配合 4×4 区块共享的前四名候选目标缓存（`EnableGroundTileCache`）大幅降低索敌开销。
-  - **常规寻路加速**（`EnableFastRegularPath=true`）默认开启。在 `AStarClass::Find_Path_Regular`（`0x429A90`）中，插件在检查通行条件前跳过已访问的格子，用二叉最小堆直接存放分数和节点下标。平地移动成本直接计算，无需调用额外函数。每次寻路用代次标记缓存平地上的 `MOVE_NO` 结果，避免在同一高度重复检查同一格。
+  - **常规寻路加速**（`EnableFastRegularPath=true`）默认开启。在 `AStarClass::Find_Path_Regular`（`0x429A90`）中，插件在检查通行条件前跳过已访问的格子，用二叉最小堆直接存放分数和节点下标。插件使用原版快速平方根表（`0x008650BC`）和 4096 项查找表计算启发值，结果与原版逐位一致。平地移动成本直接计算，无需调用额外函数。每次寻路用代次标记缓存平地上的 `MOVE_NO` 结果，避免在同一高度重复检查同一格。
   - **按阵营轮转寻路**（`EnableSmoothPathBudget=false`）默认关闭，开启后仅在单人任务和遭遇战中生效。默认每帧预算为 4 ms（`SmoothPathBudgetUs=4000`），最低配额为 12 次（`SmoothPathMinQuota=12`）。插件按上一帧的活跃阵营数均分预算和配额，每个阵营的配额至少为 4 次。各阵营根据自身寻路耗时独立调整轮转步长。没有路径的单位（`PathDelay1`）步长为 1–4 帧，被移动单位挡住的单位（`PathDelay2`）为 1–12 帧，新指令和刚出厂单位的首次寻路步长最多为 2 帧。
   - **寻路顺序公平性**。同一步长下，单位地址的哈希值和当前帧号决定下次寻路时机，调度与 `Logic[]` 下标和遍历顺序无关，地图上半区和下半区的单位享有相同机会。玩家与 AI 遵循相同规则。步长为 1 时，若本帧寻路次数达到阵营配额且耗时达到预算的两倍，后续请求也会开始轮转。已获准寻路的单位在同一帧内可立即重试。
   - **分层寻路加速**（`EnableFastHierPath=true`）在 `AStarClass::Find_Path_Hierarchical`（`0x42C290`）中用二叉最小堆直接存放分数和节点下标。三级 `HierPathCache` 分别按地图拓扑版本缓存寻路结果，子区域连接变化、寻路器重置或帧号回退时缓存失效。需要规避威胁时逐次计算，遇到禁用边时交由原版寻路。
