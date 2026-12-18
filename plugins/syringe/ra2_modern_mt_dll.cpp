@@ -346,7 +346,12 @@ const RetailPaths &Features() {
     return features;
 }
 
-void TryDeferPathDelay(Address foot) {
+int FootHouseId(Address foot) {
+    Address const house = foot ? Read<Address>(foot, 0x21C) : 0;
+    return house ? Read<int>(house, 0x30) : -1;
+}
+
+void TryDeferPathDelay(Address foot, bool no_path) {
     if (!foot) return;
     int const st = Read<int>(0x00A8B238);
     if (st != 0 && st != 5) return;
@@ -355,11 +360,8 @@ void TryDeferPathDelay(Address foot) {
     int const timer = Read<int>(foot, 0x648);
     if ((started == -1 && timer > 0) || (started != -1 && std::int64_t(frame) - started < timer)) return;
     bool const is_new_navcom = Read<unsigned char>(foot, 0x68A) != 0;
-    Address const house = Read<Address>(foot, 0x21C);
-    Address const player = Read<Address>(0x00A83D4C);
-    bool const is_human = house != 0 && house == player;
     int delay = 0;
-    if (!g_PathBudget.EvaluateDefer(foot, frame, is_new_navcom, is_human, delay)) return;
+    if (!g_PathBudget.EvaluateDefer(foot, frame, is_new_navcom, FootHouseId(foot), no_path, delay)) return;
     Write<int>(foot, frame, 0x640);
     Write<int>(foot, 0, 0x644);
     Write<int>(foot, delay, 0x648);
@@ -1565,9 +1567,10 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTAdjustThreatSafe(SyringeRegi
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTFindPathStart(SyringeRegisters *r) {
     if (r && r->origin == find_path_start_hook && Features().smooth_path_budget) {
+        Address const foot = r->ESP ? Read<Address>(r->ESP, 0x0C) : 0;
         LARGE_INTEGER t{};
         QueryPerformanceCounter(&t);
-        g_PathBudget.BeginPath(Read<int>(0x00A8ED84), t.QuadPart);
+        g_PathBudget.BeginPath(Read<int>(0x00A8ED84), t.QuadPart, FootHouseId(foot));
     }
     return 0;
 }
@@ -1591,22 +1594,22 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFindPathEnd2(SyringeRegister
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTWalkPathDelay1(SyringeRegisters *r) {
-    if (r && r->origin == walk_path_delay1_hook && Features().smooth_path_budget) TryDeferPathDelay(r->ECX);
+    if (r && r->origin == walk_path_delay1_hook && Features().smooth_path_budget) TryDeferPathDelay(r->ECX, true);
     return 0;
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTWalkPathDelay2(SyringeRegisters *r) {
-    if (r && r->origin == walk_path_delay2_hook && Features().smooth_path_budget) TryDeferPathDelay(r->ECX);
+    if (r && r->origin == walk_path_delay2_hook && Features().smooth_path_budget) TryDeferPathDelay(r->ECX, false);
     return 0;
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTDrivePathDelay1(SyringeRegisters *r) {
-    if (r && r->origin == drive_path_delay1_hook && Features().smooth_path_budget) TryDeferPathDelay(r->EAX);
+    if (r && r->origin == drive_path_delay1_hook && Features().smooth_path_budget) TryDeferPathDelay(r->EAX, true);
     return 0;
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTDrivePathDelay2(SyringeRegisters *r) {
-    if (r && r->origin == drive_path_delay2_hook && Features().smooth_path_budget) TryDeferPathDelay(r->ECX);
+    if (r && r->origin == drive_path_delay2_hook && Features().smooth_path_budget) TryDeferPathDelay(r->ECX, false);
     return 0;
 }
 

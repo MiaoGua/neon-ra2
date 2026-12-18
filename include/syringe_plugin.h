@@ -801,6 +801,7 @@ private:
 };
 
 class PathBudgetTracker {
+public:
     struct UnitSlot {
         std::uintptr_t unit = 0;
         int first_deferred = -1;
@@ -809,17 +810,28 @@ class PathBudgetTracker {
         std::uint8_t defer_count = 0;
     };
     static constexpr unsigned Slots = 8192;
-    static constexpr int FreshCap = 24;
-    static constexpr int StarvingCap = 16;
     static constexpr int MaxDeferrals = 2;
     static constexpr int MaxWaitFrames = 8;
-    static constexpr int HogCooldownFrames = 8;
+
+private:
+    struct HouseState {
+        int paths = 0;
+        std::int64_t spent_ticks = 0;
+        int new_order_grants = 0;
+        int fresh_grants = 0;
+        int starving_grants = 0;
+        int granted_this_frame = 0;
+        int granted_prev_frame = 0;
+        int deferred_this_frame = 0;
+        int deferred_prev_frame = 0;
+        bool active_this_frame = false;
+    };
+    static constexpr unsigned MaxHouses = 32;
 
     std::vector<UnitSlot> slots_;
-    int new_order_grants_ = 0;
-    int fresh_grants_ = 0;
-    int starving_grants_ = 0;
-    int deferred_this_frame_ = 0, deferred_prev_frame_ = 0;
+    std::array<HouseState, MaxHouses> houses_{};
+    int active_houses_prev_ = 1;
+    int active_house_ = -1;
     int paths_ = 0, depth_ = 0, last_frame_ = -1;
     std::int64_t spent_ticks_ = 0, start_tick_ = 0;
     std::int64_t qpc_freq_ = 0, budget_ticks_ = INT64_MAX;
@@ -837,29 +849,52 @@ public:
         if (frame == last_frame_) return;
         if (frame < last_frame_) {
             std::fill(slots_.begin(), slots_.end(), UnitSlot{});
-            deferred_prev_frame_ = 0;
+            houses_.fill({});
+            active_houses_prev_ = 1;
         } else {
-            deferred_prev_frame_ = (frame == last_frame_ + 1) ? deferred_this_frame_ : 0;
+            bool const consecutive = frame == last_frame_ + 1;
+            int active = 0;
+            for (auto &h : houses_) {
+                if (h.active_this_frame) ++active;
+                h.deferred_prev_frame = consecutive ? h.deferred_this_frame : 0;
+                h.granted_prev_frame = consecutive ? h.granted_this_frame : 0;
+                h.paths = 0;
+                h.spent_ticks = 0;
+                h.new_order_grants = 0;
+                h.fresh_grants = 0;
+                h.starving_grants = 0;
+                h.granted_this_frame = 0;
+                h.deferred_this_frame = 0;
+                h.active_this_frame = false;
+            }
+            active_houses_prev_ = (consecutive && active > 0) ? active : 1;
         }
-        deferred_this_frame_ = 0;
-        new_order_grants_ = 0;
-        fresh_grants_ = 0;
-        starving_grants_ = 0;
         paths_ = 0;
         spent_ticks_ = 0;
         depth_ = 0;
+        active_house_ = -1;
         last_frame_ = frame;
     }
 
-    void BeginPath(int frame, std::int64_t now_tick) {
+    void BeginPath(int frame, std::int64_t now_tick, int house_id = -1) {
         SyncFrame(frame);
         ++paths_;
-        if (depth_++ == 0) start_tick_ = now_tick;
+        int const hid = (static_cast<unsigned>(house_id) < MaxHouses) ? house_id : -1;
+        if (hid >= 0) {
+            ++houses_[hid].paths;
+            houses_[hid].active_this_frame = true;
+        }
+        if (depth_++ == 0) {
+            start_tick_ = now_tick;
+            active_house_ = hid;
+        }
     }
 
     void EndPath(std::int64_t now_tick) {
         if (depth_ > 0 && --depth_ == 0 && now_tick > start_tick_) {
-            spent_ticks_ += now_tick - start_tick_;
+            auto const dt = now_tick - start_tick_;
+            spent_ticks_ += dt;
+            if (active_house_ >= 0) houses_[active_house_].spent_ticks += dt;
         }
     }
 
@@ -867,12 +902,27 @@ public:
         return frame == last_frame_ && paths_ >= min_quota_ && spent_ticks_ >= budget_ticks_;
     }
 
-    bool EvaluateDefer(std::uintptr_t unit, int frame, bool is_new_navcom, bool is_human, int &out_delay) {
+    bool HouseBudgetFull(int frame, int house_id) const {
+        if (frame != last_frame_) return false;
+        if (static_cast<unsigned>(house_id) >= MaxHouses) return ShouldDefer(frame);
+        int const active = std::max(1, active_houses_prev_);
+        std::int64_t const h_budget = std::max<std::int64_t>(1, budget_ticks_ / active);
+        int const h_quota = std::max(4, (min_quota_ + active - 1) / active);
+        auto const &h = houses_[house_id];
+        return h.paths >= h_quota && h.spent_ticks >= h_budget;
+    }
+
+    bool EvaluateDefer(std::uintptr_t unit, int frame, bool is_new_navcom, int house_id,
+                       bool no_path, int &out_delay) {
         SyncFrame(frame);
+        int const hid = (static_cast<unsigned>(house_id) < MaxHouses) ? house_id : 0;
+        auto &h = houses_[hid];
+        h.active_this_frame = true;
         if (slots_.empty()) {
             try {
                 slots_.resize(Slots);
             } catch (...) {
+                ++h.granted_this_frame;
                 return false;
             }
         }
@@ -894,24 +944,32 @@ public:
 
         auto const hash = static_cast<unsigned>((unit >> 4) ^ static_cast<std::uintptr_t>(frame));
         if (!slot) {
-            if (ShouldDefer(frame) && !is_new_navcom && (hash & 3u) != 0) {
+            if (HouseBudgetFull(frame, hid) && !is_new_navcom && (hash & 3u) != 0) {
                 out_delay = 1 + static_cast<int>(hash & 3u);
-                ++deferred_this_frame_;
+                ++h.deferred_this_frame;
                 return true;
             }
+            ++h.granted_this_frame;
             return false;
         }
 
         slot->last_seen = frame;
         if (slot->last_granted == frame) return false;
 
-        bool const budget_full = ShouldDefer(frame);
-        bool const congested = deferred_prev_frame_ > 0 || deferred_this_frame_ > 0;
-        int const fresh_limit = is_human ? (FreshCap * 2) : FreshCap;
-        int const starving_limit = is_human ? (StarvingCap * 2) : StarvingCap;
+        int const active = std::max(1, active_houses_prev_);
+        int const h_quota = std::max(4, (min_quota_ + active - 1) / active);
+        int const fresh_cap = std::max(8, 24 / active);
+        int const starving_cap = std::max(6, 16 / active);
+        bool const budget_full = HouseBudgetFull(frame, hid);
+        bool const congested = h.deferred_prev_frame > 0 || h.deferred_this_frame > 0;
+        int const adaptive_cooldown = congested
+            ? std::clamp(h.deferred_prev_frame / std::max(1, h.granted_prev_frame), 4, 24) : 0;
+        bool const starving = slot->first_deferred >= 0
+            && (slot->defer_count >= MaxDeferrals || (frame - slot->first_deferred) >= MaxWaitFrames);
 
         auto grant = [&](int *counter) {
             if (counter) ++*counter;
+            ++h.granted_this_frame;
             slot->first_deferred = -1;
             slot->defer_count = 0;
             slot->last_granted = frame;
@@ -920,7 +978,7 @@ public:
         auto defer = [&](int delay) {
             if (slot->first_deferred < 0) slot->first_deferred = frame;
             if (slot->defer_count < 255) ++slot->defer_count;
-            ++deferred_this_frame_;
+            ++h.deferred_this_frame;
             out_delay = delay;
             return true;
         };
@@ -928,33 +986,48 @@ public:
         // New orders and cold starts have separate quotas once the normal budget runs out.
         if (is_new_navcom) {
             if (!budget_full) return grant(nullptr);
-            if (new_order_grants_ < fresh_limit) return grant(&new_order_grants_);
+            if (h.new_order_grants < fresh_cap) return grant(&h.new_order_grants);
             return defer(1 + static_cast<int>(hash & 1u));
         }
 
         if (slot->last_granted < 0) {
             if (!budget_full) return grant(nullptr);
-            if (fresh_grants_ < fresh_limit) return grant(&fresh_grants_);
+            if (h.fresh_grants < fresh_cap) return grant(&h.fresh_grants);
             return defer(1 + static_cast<int>(hash & 1u));
         }
 
         // Recently granted units yield during congestion without accruing starvation priority.
-        if (congested && frame - slot->last_granted <= HogCooldownFrames) {
-            ++deferred_this_frame_;
-            out_delay = 4 + static_cast<int>(hash & 3u);
+        int const cool = no_path ? std::min(adaptive_cooldown, 8) : adaptive_cooldown;
+        if (congested && frame - slot->last_granted <= cool) {
+            ++h.deferred_this_frame;
+            out_delay = 3 + static_cast<int>(hash & 3u);
             return true;
         }
 
-        bool const starving = slot->first_deferred >= 0
-            && (slot->defer_count >= MaxDeferrals || (frame - slot->first_deferred) >= MaxWaitFrames);
+        // Each congested house rotates its retry window across four of sixteen slices per frame.
+        if (congested && h.deferred_prev_frame >= 64 && !starving) {
+            unsigned const slice = static_cast<unsigned>((unit >> 4) ^ (unit >> 12)) & 15u;
+            unsigned const phase = static_cast<unsigned>(frame + hid * 5) & 15u;
+            unsigned const dist = (slice - phase) & 15u;
+            if (dist >= 4u) return defer(std::min(static_cast<int>(dist - 3u), 6));
+        }
+
         if (starving) {
             if (!budget_full) return grant(nullptr);
-            if (starving_grants_ < starving_limit) return grant(&starving_grants_);
+            if (h.starving_grants < starving_cap) return grant(&h.starving_grants);
             return defer(1 + static_cast<int>(hash & 1u));
         }
 
-        if (!budget_full) return grant(nullptr);
-        return defer(2 + static_cast<int>(hash & 3u));
+        if (!budget_full) {
+            if (!no_path && congested && h.paths >= std::max(2, h_quota / 2))
+                return defer(3 + static_cast<int>(hash & 3u));
+            return grant(nullptr);
+        }
+        return defer((no_path ? 2 : 4) + static_cast<int>(hash & 3u));
+    }
+
+    bool EvaluateDefer(std::uintptr_t unit, int frame, bool is_new_navcom, bool is_human, int &out_delay) {
+        return EvaluateDefer(unit, frame, is_new_navcom, is_human ? 0 : 1, true, out_delay);
     }
 
     static int StaggerDelay(std::uintptr_t unit_key, int frame) {

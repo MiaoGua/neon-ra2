@@ -516,7 +516,7 @@ void AntiStutterBudgetAndCache() {
     int frame = 42;
     std::int64_t tick = 0;
     auto run_path = [&](int us) {
-        budget.BeginPath(frame, tick);
+        budget.BeginPath(frame, tick, 0);
         tick += us;
         budget.EndPath(tick);
     };
@@ -530,7 +530,7 @@ void AntiStutterBudgetAndCache() {
 
     // Nested work contributes only once to the outer path's 2000 us.
     ++frame;
-    budget.BeginPath(frame, tick);
+    budget.BeginPath(frame, tick, 0);
     tick += 500;
     run_path(1000);
     tick += 500;
@@ -569,10 +569,10 @@ void AntiStutterBudgetAndCache() {
         auto request_path = [&](std::uintptr_t unit, PathRequest &request) {
             if (frame < request.next_ready_frame) return;
             int delay = 0;
-            bool const defer = budget.EvaluateDefer(unit, frame, request.is_new_navcom, false, delay);
+            bool const defer = budget.EvaluateDefer(unit, frame, request.is_new_navcom, 0, true, delay);
             if (frame == 101 && unit == 0x100000) {
-                Require(!budget.ShouldDefer(frame) && defer && delay >= 4 && delay <= 7,
-                        "first front unit did not yield for 4 to 7 frames before the budget filled");
+                Require(!budget.ShouldDefer(frame) && defer && delay >= 3 && delay <= 6,
+                        "first front unit did not yield for 3 to 6 frames before the budget filled");
             }
             if (defer) {
                 Require(delay > 0, "deferred path received no retry delay");
@@ -585,7 +585,7 @@ void AntiStutterBudgetAndCache() {
             request.is_new_navcom = false;
             request.next_ready_frame = frame + 1;
             run_path(300);
-            Require(!budget.EvaluateDefer(unit, frame, false, false, delay),
+            Require(!budget.EvaluateDefer(unit, frame, false, 0, true, delay),
                     "same-frame recursive retry was deferred after a grant");
         };
         for (int i = 0; i < 200; ++i) request_path(0x100000 + i * 0x400, front[i]);
@@ -615,8 +615,37 @@ void AntiStutterBudgetAndCache() {
         Require(first_grant >= 115 && first_grant <= 118, "mid-battle unit missed its three-frame deadline");
     }
     int rollback_delay = 0;
-    Require(!budget.EvaluateDefer(last_deferred, 1, false, false, rollback_delay),
+    Require(!budget.EvaluateDefer(last_deferred, 1, false, 0, true, rollback_delay),
             "frame rollback retained a deferred path slot");
+
+    // Both armies in MTSHOW.MAP's 2,000 vs 2,000 battle should share paths fairly in either processing order.
+    for (int first_tank : {0, 200}) {
+        budget.Configure(1000000, 3000, 12);
+        std::array<bool, 400> granted{};
+        int blue_grants = 0, red_grants = 0;
+        for (frame = 200; frame <= 259; ++frame) {
+            for (int offset = 0; offset < 400; ++offset) {
+                int const i = (first_tank + offset) % 400;
+                int const hid = i < 200 ? 0 : 3;
+                std::uintptr_t const unit = 0x400000 + i * 0x400;
+                bool const no_path = (i + frame) % 2 == 0;
+                int delay = 0;
+                if (budget.EvaluateDefer(unit, frame, false, hid, no_path, delay)) continue;
+                budget.BeginPath(frame, tick, hid);
+                tick += 300;
+                budget.EndPath(tick);
+                granted[i] = true;
+                if (hid == 0) ++blue_grants;
+                else ++red_grants;
+            }
+        }
+        auto const blue_distinct = std::count(granted.begin(), granted.begin() + 200, true);
+        auto const red_distinct = std::count(granted.begin() + 200, granted.end(), true);
+        Require(red_grants > 0 && blue_grants > 0, "MTSHOW.MAP starved one house of path grants");
+        Require(red_grants * 4 >= blue_grants * 3 && blue_grants * 4 >= red_grants * 3,
+                "MTSHOW.MAP path grants favored one house");
+        Require(red_distinct == 200 && blue_distinct == 200, "MTSHOW.MAP left tanks without a path after 60 frames");
+    }
 
     constexpr int count = 320;
     constexpr std::uint8_t houses[] = {0, 1, 2, 5};
