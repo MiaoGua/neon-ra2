@@ -107,9 +107,11 @@ extern "C" {
         {basic_path_reuse_hook, 7, "MTBasicPathReuse"},
         {basic_path_store_hook, 9, "MTBasicPathStore"},
         {adjust_threat_hook, 6, "MTAdjustThreatSafe"},
-        {find_path_regular_hook, 7, "MTFastFindPathRegular"}
+        {find_path_regular_hook, 7, "MTFastFindPathRegular"},
+        {team_ai_unstuck_hook, 6, "MTTeamAIUnstuck"},
+        {drive_ai_unstuck_hook, 10, "MTDriveAIUnstuck"}
     };
-    static_assert(std::size(MTSyringeHooks) == 68);
+    static_assert(std::size(MTSyringeHooks) == 70);
     extern __declspec(allocate(".syexe00")) const SyringeHost MTRetailHost = {0x098465B3, "gamemd"};
 }
 #pragma comment(linker, "/include:_MTSyringeHooks")
@@ -191,6 +193,7 @@ PluginSettings ReadSettings() {
     s.enable_threat_bounds_fix = flag(L"EnableThreatBoundsFix", true);
     s.enable_fast_syringe_hooks = flag(L"EnableFastSyringeHooks", true);
     s.enable_fast_regular_path = flag(L"EnableFastRegularPath", true);
+    s.enable_ai_unstuck_fix = flag(L"EnableAIUnstuckFix", true);
     for (auto file : {mo, md, mt}) {
         s.workers = static_cast<int>(GetPrivateProfileIntW(section, L"WorkerThreads", s.workers, file));
         s.path_budget_us = static_cast<int>(GetPrivateProfileIntW(section, L"SmoothPathBudgetUs", s.path_budget_us, file));
@@ -255,6 +258,7 @@ static thread_local HierPathCache g_HierCache;
 static thread_local HierMinHeap g_HierHeap;
 static thread_local RegularPathScratch g_RegularScratch;
 static thread_local LongRouteCache g_RouteCache;
+static thread_local AIUnstuckTracker g_AIUnstuck;
 static thread_local GroundFrameCache g_GroundCache;
 static thread_local GroundTileCache g_TileCache;
 static thread_local int g_TileCacheLastFrame = -1;
@@ -398,7 +402,7 @@ const RetailPaths &Features() {
             || paths.detach_object_fast || paths.fast_dirty_area || paths.parallel_blit_queue
             || paths.fast_lasers || paths.fast_radar || paths.fx_overdraw_dedup || paths.fast_alpha_shapes
             || paths.fast_vector_find || paths.fast_hier_path || paths.long_route_cache || paths.threat_bounds_fix
-            || paths.fast_syringe_hooks || paths.fast_regular_path) {
+            || paths.fast_syringe_hooks || paths.fast_regular_path || paths.ai_unstuck_fix) {
             HMODULE pinned{};
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                     reinterpret_cast<LPCWSTR>(&MTSyringeHooks), &pinned)) {
@@ -428,6 +432,15 @@ const RetailPaths &Features() {
         return paths;
     }();
     return features;
+}
+
+bool OfflineAIGame() {
+    int const stype = Read<int>(0x00A8B238);
+    return stype == 0 || stype == 5;
+}
+
+bool IsHumanHouse(Address house) {
+    return !house || reinterpret_cast<bool (__thiscall *)(Address)>(0x0050B730)(house);
 }
 
 int FootHouseId(Address foot) {
@@ -1954,6 +1967,152 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTDrivePathDelay1(SyringeRegis
 extern "C" __declspec(dllexport) unsigned __cdecl MTDrivePathDelay2(SyringeRegisters *r) {
     if (r && r->origin == drive_path_delay2_hook && Features().smooth_path_budget) TryDeferPathDelay(r->ECX, false);
     return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTTeamAIUnstuck(SyringeRegisters *r) {
+    if (!r || r->origin != team_ai_unstuck_hook || !Features().ai_unstuck_fix || !r->ECX || !OfflineAIGame())
+        return 0;
+    Address const team = r->ECX;
+    if (Read<unsigned char>(team, 0x83) != 0 || Read<unsigned char>(team, 0x82) != 0) return 0;
+    Address const member_head = Read<Address>(team, 0x54);
+    if (!member_head) return 0;
+    Address const house = Read<Address>(team, 0x2C);
+    if (IsHumanHouse(house)) return 0;
+    int const uid = Read<int>(team, 0x10);
+    int const frame = Read<int>(0x00A8ED84);
+    if (!g_AIUnstuck.ShouldCheck(team, uid, frame)) return 0;
+
+    Address const script = Read<Address>(team, 0x28);
+    Address const team_type = Read<Address>(team, 0x24);
+    int tm_pair[2] = {-1, 0};
+    if (script) reinterpret_cast<void (__thiscall *)(Address, int *)>(0x00691500)(script, tm_pair);
+    int const mission = tm_pair[0];
+    Address const rules = Read<Address>(0x008871E0);
+    int const stray = std::max(256, rules ? Read<int>(rules,
+        (mission == 0x35 || mission == 0x36) ? 0x1720u : 0x171Cu) : 512);
+
+    constexpr int max_members = 128;
+    Address members[max_members];
+    int playing = 0;
+    std::int64_t sum_x = 0, sum_y = 0;
+    Address unit = member_head;
+    for (int step = 0; unit && step < max_members; ++step, unit = Read<Address>(unit, 0x5D8)) {
+        if (!Read<unsigned char>(unit, 0x90) || Read<int>(unit, 0x6C) <= 0 || Read<unsigned char>(unit, 0x81))
+            continue;
+        sum_x += Read<int>(unit, 0x9C);
+        sum_y += Read<int>(unit, 0xA0);
+        members[playing++] = unit;
+    }
+    if (!playing) return 0;
+
+    TeamSnapshot snap{};
+    snap.team = team;
+    snap.uid = uid;
+    snap.frame = frame;
+    snap.creation_frame = Read<int>(team, 0x50);
+    snap.mission = mission;
+    Address const assigned = Read<Address>(team, 0x40);
+    Address const target = assigned ? assigned : Read<Address>(team, 0x3C);
+    snap.target = target;
+    snap.cx = static_cast<int>(sum_x / playing);
+    snap.cy = static_cast<int>(sum_y / playing);
+    snap.playing_members = playing;
+    snap.is_moving = Read<unsigned char>(team, 0x7F) != 0;
+    snap.is_full_strength = Read<unsigned char>(team, 0x79) != 0;
+    snap.is_forced_active = Read<unsigned char>(team, 0x77) != 0;
+    snap.is_reforming = Read<unsigned char>(team, 0x7B) != 0;
+    snap.is_lagging = Read<unsigned char>(team, 0x7C) != 0;
+    snap.has_tag = Read<Address>(team, 0x70) != 0;
+    bool const is_skirmish = Read<int>(0x00A8B238) == 5;
+    bool const is_autocreate = team_type && Read<unsigned char>(team_type, 0xA9) != 0;
+    snap.is_autocreate_or_skirmish = is_skirmish || is_autocreate;
+    snap.is_move_mission = IsAIUnstuckMoveMission(mission);
+    snap.is_attack_mission = IsAIUnstuckAttackMission(mission);
+
+    Address farthest_straggler = 0;
+    bool const regrouping = snap.is_reforming || snap.is_lagging;
+    if (snap.is_moving && playing >= 2 && (regrouping || snap.is_move_mission)) {
+        Address anchor = target;
+        if (regrouping) {
+            anchor = Read<Address>(team, 0x34);
+            if (!anchor) anchor = Read<Address>(team, 0x38);
+        }
+        if (anchor) {
+            auto const dist_fn = reinterpret_cast<int (__thiscall *)(Address, Address)>(0x005F6360);
+            std::int64_t const arrival_range = std::int64_t(stray) * 2;
+            std::int64_t farthest_dist = regrouping ? stray : arrival_range;
+            int at_target = 0;
+            for (int i = 0; i < playing; ++i) {
+                Address const u = members[i];
+                int const dist = dist_fn(u, anchor);
+                if (snap.is_move_mission && dist <= arrival_range) ++at_target;
+                if (dist > farthest_dist) {
+                    farthest_dist = dist;
+                    farthest_straggler = u;
+                }
+            }
+            snap.at_target_members = at_target;
+            snap.has_straggler = farthest_straggler != 0 && (regrouping || (at_target >= 1 && at_target * 2 >= playing));
+        }
+    }
+
+    if (snap.is_moving && !snap.is_reforming && snap.is_attack_mission && target) {
+        int target_coord[3]{};
+        Method<int *(__thiscall *)(Address, int *)>(target, 0x48)(target, target_coord);
+        int ground_count = 0;
+        bool reachable = false;
+        for (int i = 0; i < playing; ++i) {
+            Address const u = members[i];
+            if (Method<QueryInt>(u, 0x2C)(u) == 2) continue;
+            ++ground_count;
+            if (Method<bool (__thiscall *)(Address, Address)>(u, 0x3AC)(u, target)
+                || Method<bool (__thiscall *)(Address, int *)>(u, 0x2CC)(u, target_coord)) {
+                reachable = true;
+                break;
+            }
+        }
+        snap.all_ground_unreachable = ground_count > 0 && !reachable;
+    }
+
+    auto const action = g_AIUnstuck.Evaluate(snap);
+    switch (action) {
+    case TeamUnstuckAction::ForceActive:
+        Write<unsigned char>(team, 1, 0x77);
+        Write<unsigned char>(team, 0, 0x7A);
+        break;
+    case TeamUnstuckAction::DropStragglerAndResume:
+        if (farthest_straggler) {
+            using RemoveMember = void (__thiscall *)(Address, Address, int, bool);
+            using Scatter = void (__thiscall *)(Address, Address, bool, bool);
+            reinterpret_cast<RemoveMember>(0x006EA870)(team, farthest_straggler, -1, false);
+            Write<unsigned char>(farthest_straggler, 0, 0x688);
+            Method<Scatter>(farthest_straggler, 0x174)(farthest_straggler, 0x00B0E968u, true, false);
+        }
+        Write<unsigned char>(team, 0, 0x7B);
+        Write<unsigned char>(team, 0, 0x7C);
+        break;
+    case TeamUnstuckAction::ClearUnreachableTarget:
+        Write<Address>(team, 0, 0x40);
+        Write<unsigned char>(team, 1, 0x81);
+        for (int i = 0; i < playing; ++i) Write<unsigned char>(members[i], 0, 0x688);
+        break;
+    case TeamUnstuckAction::None:
+        break;
+    }
+    return 0;
+}
+
+extern "C" __declspec(dllexport) unsigned __cdecl MTDriveAIUnstuck(SyringeRegisters *r) {
+    if (!r || r->origin != drive_ai_unstuck_hook || !Features().ai_unstuck_fix || !r->EBP || !OfflineAIGame())
+        return 0;
+    Address const linked = Read<Address>(r->EBP, 0x0C);
+    if (!linked) return 0;
+    Address const house = Read<Address>(linked, 0x21C);
+    if (IsHumanHouse(house)) return 0;
+
+    Write<int>(linked, 3, 0x64C);
+    Method<void (__thiscall *)(Address, Address)>(linked, 0x3C8)(linked, 0);
+    return 0x004B2EC8u;
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTGroundSpiralSkip(SyringeRegisters *r) {

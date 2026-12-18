@@ -639,6 +639,7 @@ void AntiStutterBudgetAndCache() {
     PluginSettings const defaults{};
     Require(!defaults.smooth_path_budget && defaults.enable_fast_syringe_hooks && defaults.enable_fast_regular_path,
             "smooth path budget or fast hook defaults changed");
+    Require(defaults.enable_ai_unstuck_fix, "AI unstuck fix disabled by default");
     Require(defaults.path_budget_us == 4000 && defaults.path_min_quota == 12, "path budget defaults changed");
     RetailPaths clears{};
     clears.fast_buffer_clear = defaults.EffectiveFastBufferClear();
@@ -887,6 +888,95 @@ void AntiStutterBudgetAndCache() {
     Require(tiles.Find(key, frame + 3, max_age), "ground tile cache missed a refreshed entry");
     tiles.Clear();
     Require(!tiles.Find(key, frame + 3, max_age), "ground tile cache retained targets after clear");
+}
+
+void AIUnstuckTrackerTest() {
+    using Action = TeamUnstuckAction;
+    for (int mission : {3, 4, 16, 22, 47, 48, 0x35, 0x36, 0x3A})
+        Require(IsAIUnstuckMoveMission(mission) && !IsAIUnstuckAttackMission(mission),
+                "AI unstuck misclassified a move mission");
+    for (int mission : {0, 1, 46, 0x3B})
+        Require(IsAIUnstuckAttackMission(mission) && !IsAIUnstuckMoveMission(mission),
+                "AI unstuck misclassified an attack mission");
+    for (int mission : {-1, 2, 5, 6, 7, 8, 9, 14})
+        Require(!IsAIUnstuckMoveMission(mission) && !IsAIUnstuckAttackMission(mission),
+                "AI unstuck accepted an unrelated mission");
+
+    auto check_stall = [](TeamSnapshot team, int frames, Action expected, const char *message) {
+        AIUnstuckTracker tracker;
+        int const end = team.frame + frames;
+        for (; team.frame < end; ++team.frame)
+            Require(tracker.Evaluate(team) == Action::None, message);
+        Require(tracker.Evaluate(team) == expected, message);
+        if (expected == Action::ForceActive) {
+            for (++team.frame; team.frame <= end + 240; ++team.frame)
+                Require(tracker.Evaluate(team) == Action::None, "ForceActive repeated during cooldown");
+        }
+    };
+
+    TeamSnapshot unfilled{.team = 0x1000, .uid = 1, .frame = 90, .creation_frame = 90,
+                          .playing_members = 2, .is_autocreate_or_skirmish = true};
+    auto tagged = unfilled;
+    tagged.has_tag = true;
+    check_stall(tagged, 1000, Action::None, "forced a trigger-tagged team active");
+    auto campaign = unfilled;
+    campaign.is_autocreate_or_skirmish = false;
+    check_stall(campaign, 1000, Action::None, "forced a non-autocreated campaign team active");
+
+    // Both the team's age and its time without progress must reach their thresholds.
+    check_stall(unfilled, 675, Action::ForceActive, "unfilled team ignored the 675-frame creation delay");
+    unfilled.frame = unfilled.creation_frame + 300;
+    check_stall(unfilled, 450, Action::ForceActive, "unfilled team ignored the 450-frame stall delay");
+
+    TeamSnapshot guard{.team = 0x2000, .uid = 2, .mission = 5, .playing_members = 3,
+                       .has_straggler = true, .is_moving = true};
+    guard.is_move_mission = IsAIUnstuckMoveMission(guard.mission);
+    check_stall(guard, 1000, Action::None, "guard mission dropped a straggler");
+    auto reforming = guard;
+    reforming.has_straggler = false;
+    reforming.is_reforming = true;
+    check_stall(reforming, 300, Action::DropStragglerAndResume, "reforming team missed the 300-frame threshold");
+    auto lagging = guard;
+    lagging.has_straggler = false;
+    lagging.is_lagging = true;
+    check_stall(lagging, 300, Action::DropStragglerAndResume, "lagging team missed the 300-frame threshold");
+
+    auto move = guard;
+    move.mission = 3;
+    move.is_move_mission = IsAIUnstuckMoveMission(move.mission);
+    check_stall(move, 300, Action::DropStragglerAndResume, "move straggler missed the 300-frame threshold");
+    auto together = move;
+    together.has_straggler = false;
+    check_stall(together, 1000, Action::None, "move mission dropped a member without a straggler");
+
+    for (auto axis : {&TeamSnapshot::cx, &TeamSnapshot::cy}) {
+        AIUnstuckTracker tracker;
+        auto advancing = move;
+        for (advancing.frame = 0; advancing.frame <= 1200; advancing.frame += 15) {
+            if (advancing.frame && advancing.frame % 285 == 0) advancing.*axis += 257;
+            Require(tracker.Evaluate(advancing) == Action::None, "centroid progress failed to reset the stall timer");
+        }
+    }
+
+    TeamSnapshot attack{.team = 0x3000, .uid = 3, .mission = 0, .target = 0x4000,
+                        .playing_members = 3, .is_moving = true};
+    attack.is_attack_mission = IsAIUnstuckAttackMission(attack.mission);
+    check_stall(attack, 1000, Action::None, "attack team cleared a reachable target");
+    attack.all_ground_unreachable = true;
+    check_stall(attack, 240, Action::ClearUnreachableTarget, "unreachable attack missed the 240-frame threshold");
+
+    AIUnstuckTracker tracker;
+    auto evaluate_attack = [&](int frame) {
+        attack.frame = frame;
+        return tracker.Evaluate(attack);
+    };
+    Require(evaluate_attack(900) == Action::None && evaluate_attack(1140) == Action::ClearUnreachableTarget,
+            "attack team failed to clear its target before rollback");
+    Require(evaluate_attack(30) == Action::None && evaluate_attack(255) == Action::None
+            && evaluate_attack(270) == Action::ClearUnreachableTarget,
+            "frame rollback retained the previous stall timer or cooldown");
+    Require(evaluate_attack(495) == Action::None && evaluate_attack(510) == Action::ClearUnreachableTarget,
+            "attack team failed to resume at the end of the 240-frame cooldown");
 }
 
 void ThreatRegionBounds() {
@@ -2483,9 +2573,11 @@ constexpr Signature signatures[] = {
     {basic_path_reuse_hook, 7, "MTBasicPathReuse", {0x8B, 0x8C, 0x24, 0xB8, 0x1F, 0x00, 0x00}},
     {basic_path_store_hook, 9, "MTBasicPathStore", {0x8B, 0x4C, 0x24, 0x14, 0xB8, 0x18, 0x00, 0x00, 0x00}},
     {adjust_threat_hook, 6, "MTAdjustThreatSafe", {0x8B, 0x8A, 0xEC, 0x43, 0x82, 0x00}},
-    {find_path_regular_hook, 7, "MTFastFindPathRegular", {0x83, 0xEC, 0x4C, 0x53, 0x55, 0x56, 0x57}}
+    {find_path_regular_hook, 7, "MTFastFindPathRegular", {0x83, 0xEC, 0x4C, 0x53, 0x55, 0x56, 0x57}},
+    {team_ai_unstuck_hook, 6, "MTTeamAIUnstuck", {0x83, 0xEC, 0x28, 0x53, 0x55, 0x56}},
+    {drive_ai_unstuck_hook, 10, "MTDriveAIUnstuck", {0x8B, 0x45, 0x0C, 0xC6, 0x80, 0x88, 0x06, 0x00, 0x00, 0x01}}
 };
-static_assert(std::size(signatures) == 68);
+static_assert(std::size(signatures) == 70);
 
 struct Interval { unsigned begin, end; };
 constexpr Interval protected_sites[] = {
@@ -2701,6 +2793,7 @@ std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
                      "MTBasicPathReuse return instructions differ");
         check_return(0x4FA343u, {0x5F, 0x5E, 0x5D, 0x5B, 0xC2, 0x08, 0x00},
                      "MTAdjustThreatSafe return instructions differ");
+        check_return(0x4B2EC8u, {0xA1, 0x90, 0x07, 0x8A, 0x00}, "MTDriveAIUnstuck return instructions differ");
         std::uint32_t hash = 2166136261u;
         for (unsigned i = 0; i < s.Misc.VirtualSize; ++i)
             hash = (hash ^ static_cast<unsigned char>(file[s.PointerToRawData + i])) * 16777619u;
@@ -2811,7 +2904,8 @@ void RetailBenchmark(const fs::path &path) {
             && original_paths.fast_radar && original_paths.fx_overdraw_dedup && original_paths.fast_alpha_shapes
             && original_paths.fast_vector_find && original_paths.fast_hier_path && original_paths.long_route_cache
             && original_paths.threat_bounds_fix && !original_paths.owner_check
-            && original_paths.fast_syringe_hooks && original_paths.fast_regular_path, "retail paths disabled");
+            && original_paths.fast_syringe_hooks && original_paths.fast_regular_path && original_paths.ai_unstuck_fix,
+            "retail paths disabled");
     Require(hooked_paths.stable && hooked_paths.whole_loop && hooked_paths.sidebar
             && hooked_paths.dsurface_blit && hooked_paths.xsurface_blit && hooked_paths.xsurface_fill
             && hooked_paths.voxel_cache && hooked_paths.layer_sort && hooked_paths.fast_sort_y
@@ -2826,14 +2920,15 @@ void RetailBenchmark(const fs::path &path) {
             && hooked_paths.parallel_blit_queue && hooked_paths.fast_lasers
             && hooked_paths.fast_radar && hooked_paths.fx_overdraw_dedup && hooked_paths.fast_alpha_shapes
             && hooked_paths.fast_vector_find && hooked_paths.fast_hier_path && hooked_paths.long_route_cache
-            && hooked_paths.threat_bounds_fix && hooked_paths.fast_syringe_hooks && hooked_paths.fast_regular_path,
+            && hooked_paths.threat_bounds_fix && hooked_paths.fast_syringe_hooks && hooked_paths.fast_regular_path
+            && hooked_paths.ai_unstuck_fix,
             "installed Syringe hook bytes invalidated InspectRetail split hashes");
-    Require(original_paths.Mask() == 0xFFFFDFFFFFDull && original_paths.Mask() == hooked_paths.Mask(),
+    Require(original_paths.Mask() == 0x1FFFFDFFFFFDull && original_paths.Mask() == hooked_paths.Mask(),
             "default retail feature mask changed after installing hooks");
     auto budgeted = defaults;
     budgeted.smooth_path_budget = true;
-    Require(inspect_cfg(budgeted, 0).Mask() == 0xFFFFFFFFFFDull
-            && inspect_cfg(budgeted, 0, true).Mask() == 0xFFFFFFFFFFDull,
+    Require(inspect_cfg(budgeted, 0).Mask() == 0x1FFFFFFFFFFDull
+            && inspect_cfg(budgeted, 0, true).Mask() == 0x1FFFFFFFFFFDull,
             "enabled smooth path budget changed the wrong retail features");
     for (unsigned va : {0x5190DFu, infantry_draw_hook + 6u, 0x519291u})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 18)),
@@ -2923,6 +3018,11 @@ void RetailBenchmark(const fs::path &path) {
         auto const changed = inspect_cfg(defaults, va);
         Require(!changed.fast_regular_path && changed.Mask() == (original_paths.Mask() & ~(1ull << 43)),
                 "modified regular search did not disable just the fast regular path");
+    }
+    for (unsigned va : {0x6E9146u, 0x6EA870u, 0x4B2E85u, 0x4B2EA9u}) {
+        auto const changed = inspect_cfg(defaults, va);
+        Require(!changed.ai_unstuck_fix && changed.Mask() == (original_paths.Mask() & ~(1ull << 44)),
+                "modified team or drive code did not disable just the AI unstuck fix");
     }
     for (unsigned va = 0x4FA2E0u; va < 0x4FA2E7u; ++va)
         Require(inspect_cfg(defaults, va, true).threat_bounds_fix,
@@ -3212,8 +3312,8 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         expected.parallel_blit_queue = expected.fast_lasers = expected.fast_radar = expected.fx_overdraw_dedup = true;
         expected.fast_alpha_shapes = expected.fast_vector_find = true;
         expected.fast_hier_path = expected.long_route_cache = expected.threat_bounds_fix = true;
-        expected.fast_syringe_hooks = expected.fast_regular_path = true;
-        Require(expected.Mask() == 0xFFFFDFFFFFDull && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
+        expected.fast_syringe_hooks = expected.fast_regular_path = expected.ai_unstuck_fix = true;
+        Require(expected.Mask() == 0x1FFFFDFFFFFDull && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
                 "DLL MTSyringeInspectModule disabled retail gamemd.exe features");
         for (const auto &ext : external_dlls) {
             Require(fs::exists(ext), "external Syringe plugin DLL not found");
@@ -3258,7 +3358,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         check_gate(L"EnableFastWalkFix", 23);
         check_gate(L"EnableGroundFrameCache", 24, (1ull << 26) | (1ull << 27));
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableSmoothPathBudget", L"true", L".\\RA2MD.INI") != FALSE
-                && inspect_mod(mapped_base, disk_bytes) == 0xFFFFFFFFFFDull,
+                && inspect_mod(mapped_base, disk_bytes) == 0x1FFFFFFFFFFDull,
                 "DLL MTSyringeInspectModule ignored the smooth path budget opt-in");
         fs::remove(L".\\RA2MD.INI");
         check_gate(L"EnableGroundSpiralFast", 26);
@@ -3279,6 +3379,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         check_gate(L"EnableThreatBoundsFix", 41);
         check_gate(L"EnableFastSyringeHooks", 42);
         check_gate(L"EnableFastRegularPath", 43);
+        check_gate(L"EnableAIUnstuckFix", 44);
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"true", L".\\RA2MD.INI") != FALSE
                 && WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"false", L".\\RA2ModernMT.ini") != FALSE,
                 "arcing fix INI writes failed");
@@ -3301,6 +3402,7 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         FastVectorFind();
         FastBuildingAnimFind();
         AntiStutterBudgetAndCache();
+        AIUnstuckTrackerTest();
         ThreatRegionBounds();
         RegularPathHeapAndScratchTest();
         PathCaches();

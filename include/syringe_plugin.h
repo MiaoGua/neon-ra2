@@ -133,6 +133,8 @@ inline constexpr std::uint32_t basic_path_reuse_hook = 0x4D3E2Cu;
 inline constexpr std::uint32_t basic_path_store_hook = 0x4D3E7Eu;
 inline constexpr std::uint32_t adjust_threat_hook = 0x4FA307u;
 inline constexpr unsigned find_path_regular_hook = 0x429A90;
+inline constexpr std::uint32_t team_ai_unstuck_hook = 0x6E9140u;
+inline constexpr std::uint32_t drive_ai_unstuck_hook = 0x4B2E9Fu;
 
 inline constexpr std::uint32_t retail_image_base = 0x00400000;
 inline constexpr std::uint32_t retail_min_image_size = 0x00793000;
@@ -315,6 +317,7 @@ struct PluginSettings {
     bool enable_threat_bounds_fix = true;
     bool enable_fast_syringe_hooks = true;
     bool enable_fast_regular_path = true;
+    bool enable_ai_unstuck_fix = true;
 
     bool EffectiveTargeting() const { return enable_combat && targeting; }
     bool EffectiveOwnerCheck() const { return EffectiveTargeting() && owner_check; }
@@ -354,6 +357,7 @@ struct PluginSettings {
     bool EffectiveThreatBoundsFix() const { return enable_threat_bounds_fix; }
     bool EffectiveFastSyringeHooks() const { return enable_fast_syringe_hooks; }
     bool EffectiveFastRegularPath() const { return enable_fast_regular_path; }
+    bool EffectiveAIUnstuckFix() const { return enable_ai_unstuck_fix; }
 };
 
 struct RetailPaths {
@@ -388,6 +392,7 @@ struct RetailPaths {
     bool threat_bounds_fix = false;
     bool fast_syringe_hooks = false;
     bool fast_regular_path = false;
+    bool ai_unstuck_fix = false;
 
     bool AnyParallel() const {
         return whole_loop || sidebar || dsurface_blit || xsurface_blit || xsurface_fill
@@ -416,7 +421,8 @@ struct RetailPaths {
             | (std::uint64_t(fx_overdraw_dedup) << 36) | (std::uint64_t(fast_alpha_shapes) << 37)
             | (std::uint64_t(fast_vector_find) << 38) | (std::uint64_t(fast_hier_path) << 39)
             | (std::uint64_t(long_route_cache) << 40) | (std::uint64_t(threat_bounds_fix) << 41)
-            | (std::uint64_t(fast_syringe_hooks) << 42) | (std::uint64_t(fast_regular_path) << 43);
+            | (std::uint64_t(fast_syringe_hooks) << 42) | (std::uint64_t(fast_regular_path) << 43)
+            | (std::uint64_t(ai_unstuck_fix) << 44);
     }
 };
 
@@ -616,6 +622,11 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(0x42B210u, 0x42B415u) == 0xE3DE472Du
         && span(0x42B7F0u, 0x42BC95u) == 0x89089421u
         && word(0x4CAC9Cu) == 0x008650BCu;
+    p.ai_unstuck_fix = s.EffectiveAIUnstuckFix()
+        && span(team_ai_unstuck_hook + 6, 0x6E95B3u) == 0x3560D497u
+        && span(0x6EA870u, 0x6EA8A0u) == 0x01420278u
+        && span(0x4B2E85u, drive_ai_unstuck_hook) == 0x5079A8D0u
+        && span(drive_ai_unstuck_hook + 10, 0x4B2EC8u) == 0x63EAAABDu;
     return p;
 }
 
@@ -626,6 +637,140 @@ RetailPaths InspectRetail(bool target, bool present, Hash hash, Word word) {
     s.present = present;
     return InspectRetail(s, hash, word);
 }
+
+inline bool IsAIUnstuckMoveMission(int mission) {
+    return mission == 3 || mission == 4 || mission == 16 || mission == 22 || mission == 47
+        || mission == 48 || mission == 0x35 || mission == 0x36 || mission == 0x3A;
+}
+
+inline bool IsAIUnstuckAttackMission(int mission) {
+    return mission == 0 || mission == 1 || mission == 46 || mission == 0x3B;
+}
+
+enum class TeamUnstuckAction { None, ForceActive, DropStragglerAndResume, ClearUnreachableTarget };
+
+struct TeamSnapshot {
+    std::uintptr_t team = 0;
+    int uid = 0;
+    int frame = 0;
+    int creation_frame = 0;
+    int mission = -1;
+    std::uintptr_t target = 0;
+    int cx = 0, cy = 0;
+    int playing_members = 0;
+    int at_target_members = 0;
+    bool has_straggler = false;
+    bool is_moving = false;
+    bool is_full_strength = false;
+    bool is_forced_active = false;
+    bool is_reforming = false;
+    bool is_lagging = false;
+    bool has_tag = false;
+    bool is_autocreate_or_skirmish = false;
+    bool is_move_mission = false;
+    bool is_attack_mission = false;
+    bool all_ground_unreachable = false;
+};
+
+struct TeamProgress {
+    std::uintptr_t team = 0;
+    int uid = 0;
+    int last_checked = -1;
+    int stuck_since = -1;
+    int last_action = -1;
+    int last_mission = -1;
+    std::uintptr_t last_target = 0;
+    int last_cx = 0, last_cy = 0;
+    int last_member_count = 0;
+};
+
+class AIUnstuckTracker {
+    static constexpr unsigned Slots = 256;
+    static constexpr int CheckInterval = 15;
+    static constexpr int MaxAge = 900;
+    std::array<TeamProgress, Slots> slots_{};
+    int last_frame_ = -1;
+
+    static std::uintptr_t TeamHash(std::uintptr_t team, int uid) {
+        return (team >> 4) ^ (team >> 14) ^ (static_cast<unsigned>(uid) * 0x9E3779B9u);
+    }
+
+    TeamProgress &Lookup(const TeamSnapshot &s) {
+        auto const hash = TeamHash(s.team, s.uid);
+        TeamProgress *replacement = nullptr;
+        for (unsigned probe = 0; probe < Slots; ++probe) {
+            auto &slot = slots_[(hash + probe) & (Slots - 1u)];
+            if (slot.last_checked < 0) {
+                if (!replacement || s.frame - replacement->last_checked <= MaxAge) replacement = &slot;
+                break;
+            }
+            if (slot.team == s.team && slot.uid == s.uid) {
+                if (s.frame - slot.last_checked <= MaxAge) return slot;
+                replacement = &slot;
+                break;
+            }
+            if (!replacement || slot.last_checked < replacement->last_checked) replacement = &slot;
+        }
+        *replacement = {s.team, s.uid};
+        return *replacement;
+    }
+
+public:
+    bool ShouldCheck(std::uintptr_t team, int uid, int frame) const {
+        if (frame < last_frame_) return true;
+        auto const hash = TeamHash(team, uid);
+        for (unsigned probe = 0; probe < Slots; ++probe) {
+            auto const &slot = slots_[(hash + probe) & (Slots - 1u)];
+            if (slot.last_checked < 0) break;
+            if (slot.team == team && slot.uid == uid) {
+                int const age = frame - slot.last_checked;
+                if (age > MaxAge) break;
+                return age >= CheckInterval;
+            }
+        }
+        return true;
+    }
+
+    TeamUnstuckAction Evaluate(const TeamSnapshot &s) {
+        if (s.frame < last_frame_) slots_.fill({});
+        last_frame_ = s.frame;
+        auto &slot = Lookup(s);
+        if (slot.last_checked >= 0 && s.frame - slot.last_checked < CheckInterval) return TeamUnstuckAction::None;
+        slot.last_checked = s.frame;
+
+        if (slot.stuck_since < 0 || std::abs(std::int64_t(s.cx) - slot.last_cx) > 256
+            || std::abs(std::int64_t(s.cy) - slot.last_cy) > 256 || s.mission != slot.last_mission
+            || s.target != slot.last_target || s.playing_members != slot.last_member_count) {
+            slot.last_cx = s.cx;
+            slot.last_cy = s.cy;
+            slot.last_mission = s.mission;
+            slot.last_target = s.target;
+            slot.last_member_count = s.playing_members;
+            slot.stuck_since = s.frame;
+            return TeamUnstuckAction::None;
+        }
+        if (slot.last_action >= 0 && s.frame - slot.last_action < 240) return TeamUnstuckAction::None;
+
+        int const stalled = s.frame - slot.stuck_since;
+        TeamUnstuckAction action;
+        if (!s.is_moving && !s.is_full_strength && !s.is_forced_active && !s.has_tag
+            && s.is_autocreate_or_skirmish && s.playing_members > 0
+            && std::int64_t(s.frame) - s.creation_frame >= 675 && stalled >= 450) {
+            action = TeamUnstuckAction::ForceActive;
+        } else if (s.is_moving && s.playing_members >= 2
+                   && (s.is_reforming || s.is_lagging || (s.is_move_mission && s.has_straggler))
+                   && stalled >= 300) {
+            action = TeamUnstuckAction::DropStragglerAndResume;
+        } else if (s.is_moving && !s.is_reforming && s.is_attack_mission && s.target != 0
+                   && s.all_ground_unreachable && stalled >= 240) {
+            action = TeamUnstuckAction::ClearUnreachableTarget;
+        } else {
+            return TeamUnstuckAction::None;
+        }
+        slot.last_action = slot.stuck_since = s.frame;
+        return action;
+    }
+};
 
 inline void SafeAdjustThreatRegions(int *regions, int region_count, int region, int abs_threat, bool neg) {
     static constexpr int offsets[9] = {-131, -130, -129, -1, 0, 1, 129, 130, 131};
