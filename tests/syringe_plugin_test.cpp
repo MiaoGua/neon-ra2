@@ -902,6 +902,21 @@ void AIUnstuckTrackerTest() {
         Require(!IsAIUnstuckMoveMission(mission) && !IsAIUnstuckAttackMission(mission),
                 "AI unstuck accepted an unrelated mission");
 
+    Require(ShouldPreserveSuspendedRetaliation(1, 1, 15, -1),
+            "repeated retaliation must preserve suspended Hunt");
+    Require(ShouldPreserveSuspendedRetaliation(1, 1, 2, -1),
+            "repeated retaliation must preserve suspended Move");
+    Require(ShouldPreserveSuspendedRetaliation(1, 1, -1, -1),
+            "repeated retaliation must prevent Attack from suspending itself");
+    Require(!ShouldPreserveSuspendedRetaliation(1, 15, -1, -1),
+            "first retaliation from Hunt must save Hunt normally");
+    Require(!ShouldPreserveSuspendedRetaliation(1, 1, 1, -1),
+            "retaliation must not preserve a suspended Attack");
+    Require(!ShouldPreserveSuspendedRetaliation(1, 1, 15, 2),
+            "retaliation must respect a queued Move");
+    Require(!ShouldPreserveSuspendedRetaliation(2, 1, 15, -1),
+            "a Move override must not preserve suspended Hunt");
+
     auto check_stall = [](TeamSnapshot team, int frames, Action expected, const char *message) {
         AIUnstuckTracker tracker;
         int const end = team.frame + frames;
@@ -924,9 +939,9 @@ void AIUnstuckTrackerTest() {
     check_stall(campaign, 1000, Action::None, "forced a non-autocreated campaign team active");
 
     // Both the team's age and its time without progress must reach their thresholds.
-    check_stall(unfilled, 675, Action::ForceActive, "unfilled team ignored the 675-frame creation delay");
+    check_stall(unfilled, 450, Action::ForceActive, "unfilled team ignored the 450-frame creation delay");
     unfilled.frame = unfilled.creation_frame + 300;
-    check_stall(unfilled, 450, Action::ForceActive, "unfilled team ignored the 450-frame stall delay");
+    check_stall(unfilled, 300, Action::ForceActive, "unfilled team ignored the 300-frame stall delay");
 
     TeamSnapshot guard{.team = 0x2000, .uid = 2, .mission = 5, .playing_members = 3,
                        .has_straggler = true, .is_moving = true};
@@ -935,25 +950,27 @@ void AIUnstuckTrackerTest() {
     auto reforming = guard;
     reforming.has_straggler = false;
     reforming.is_reforming = true;
-    check_stall(reforming, 300, Action::DropStragglerAndResume, "reforming team missed the 300-frame threshold");
+    check_stall(reforming, 180, Action::DropStragglerAndResume, "reforming team missed the 180-frame threshold");
     auto lagging = guard;
     lagging.has_straggler = false;
     lagging.is_lagging = true;
-    check_stall(lagging, 300, Action::DropStragglerAndResume, "lagging team missed the 300-frame threshold");
+    check_stall(lagging, 180, Action::DropStragglerAndResume, "lagging team missed the 180-frame threshold");
 
     auto move = guard;
     move.mission = 3;
     move.is_move_mission = IsAIUnstuckMoveMission(move.mission);
-    check_stall(move, 300, Action::DropStragglerAndResume, "move straggler missed the 300-frame threshold");
+    check_stall(move, 180, Action::DropStragglerAndResume, "move straggler missed the 180-frame threshold");
     auto together = move;
     together.has_straggler = false;
-    check_stall(together, 1000, Action::None, "move mission dropped a member without a straggler");
+    check_stall(together, 240, Action::UnjamChokepoint, "move team without a straggler missed the 240-frame unjam");
+    together.is_moving = false;
+    check_stall(together, 1000, Action::None, "inactive move team tried to unjam a chokepoint");
 
     for (auto axis : {&TeamSnapshot::cx, &TeamSnapshot::cy}) {
         AIUnstuckTracker tracker;
         auto advancing = move;
         for (advancing.frame = 0; advancing.frame <= 1200; advancing.frame += 15) {
-            if (advancing.frame && advancing.frame % 285 == 0) advancing.*axis += 257;
+            if (advancing.frame && advancing.frame % 165 == 0) advancing.*axis += 257;
             Require(tracker.Evaluate(advancing) == Action::None, "centroid progress failed to reset the stall timer");
         }
     }
@@ -961,22 +978,81 @@ void AIUnstuckTrackerTest() {
     TeamSnapshot attack{.team = 0x3000, .uid = 3, .mission = 0, .target = 0x4000,
                         .playing_members = 3, .is_moving = true};
     attack.is_attack_mission = IsAIUnstuckAttackMission(attack.mission);
-    check_stall(attack, 1000, Action::None, "attack team cleared a reachable target");
+    check_stall(attack, 1000, Action::None, "attack team cleared a same-landmass target with a member in range");
     attack.all_ground_unreachable = true;
-    check_stall(attack, 240, Action::ClearUnreachableTarget, "unreachable attack missed the 240-frame threshold");
+    check_stall(attack, 1000, Action::None, "attack team cleared an unreachable target with a member in range");
+    attack.zero_in_range = true;
+    check_stall(attack, 180, Action::ClearUnreachableTarget, "unreachable attack missed the 180-frame threshold");
+    auto same_landmass = attack;
+    same_landmass.all_ground_unreachable = false;
+    check_stall(same_landmass, 240, Action::ClearUnreachableTarget, "same-landmass attack missed the 240-frame threshold");
 
     AIUnstuckTracker tracker;
     auto evaluate_attack = [&](int frame) {
         attack.frame = frame;
         return tracker.Evaluate(attack);
     };
-    Require(evaluate_attack(900) == Action::None && evaluate_attack(1140) == Action::ClearUnreachableTarget,
+    Require(evaluate_attack(900) == Action::None && evaluate_attack(1080) == Action::ClearUnreachableTarget,
             "attack team failed to clear its target before rollback");
-    Require(evaluate_attack(30) == Action::None && evaluate_attack(255) == Action::None
-            && evaluate_attack(270) == Action::ClearUnreachableTarget,
+    Require(evaluate_attack(30) == Action::None && evaluate_attack(195) == Action::None
+            && evaluate_attack(210) == Action::ClearUnreachableTarget,
             "frame rollback retained the previous stall timer or cooldown");
-    Require(evaluate_attack(495) == Action::None && evaluate_attack(510) == Action::ClearUnreachableTarget,
+    Require(evaluate_attack(435) == Action::None && evaluate_attack(450) == Action::ClearUnreachableTarget,
             "attack team failed to resume at the end of the 240-frame cooldown");
+
+    using FootAction = FootUnstuckAction;
+    auto feet = std::make_unique<FootUnstuckTracker>();
+    auto check_foot_until = [&](FootSnapshot unit, int end, FootAction expected, const char *message) {
+        for (; unit.frame < end; ++unit.frame)
+            Require(feet->Evaluate(unit) == FootAction::None, message);
+        Require(feet->Evaluate(unit) == expected, message);
+    };
+
+    FootSnapshot bridge_guard{.unit = 0x5000, .uid = 5, .mission = 5, .has_team = false, .is_skirmish = false};
+    check_foot_until(bridge_guard, 1000, FootAction::None, "untouched campaign bridge guard left its post");
+
+    FootSnapshot moved{.unit = 0x6000, .uid = 6, .mission = 5};
+    Require(feet->Evaluate(moved) == FootAction::None, "campaign guard woke on first sight");
+    moved.frame = 30;
+    moved.x += 512;
+    check_foot_until(moved, moved.frame + 300, FootAction::WakeToHunt,
+                     "campaign guard missed the 300-frame idle threshold after moving 512 leptons");
+
+    FootSnapshot former_member{.unit = 0x7000, .uid = 7, .mission = 5, .has_team = true};
+    Require(feet->Evaluate(former_member) == FootAction::None, "campaign guard woke while on a team");
+    former_member.frame = 30;
+    former_member.has_team = false;
+    former_member.x += 256;
+    check_foot_until(former_member, former_member.frame + 300, FootAction::WakeToHunt,
+                     "former campaign team member missed the 300-frame idle threshold");
+
+    FootSnapshot skirmish{.unit = 0x8000, .uid = 8, .mission = 5, .has_team = false, .is_skirmish = true};
+    check_foot_until(skirmish, 300, FootAction::WakeToHunt, "skirmish guard missed the 300-frame idle threshold");
+
+    FootSnapshot attacker{.unit = 0x9000, .uid = 9, .mission = 1, .has_target = true, .in_weapon_range = false};
+    check_foot_until(attacker, 180, FootAction::ScatterOnly, "stalled attacker missed the 180-frame scatter");
+    attacker.frame = 181;
+    check_foot_until(attacker, 420, FootAction::ResetTargetAndScatter,
+                     "stalled attacker failed to reset its target at the end of the 240-frame cooldown");
+
+    FootSnapshot firing{.unit = 0xA000, .uid = 10, .mission = 1, .has_target = true, .in_weapon_range = true};
+    check_foot_until(firing, 1000, FootAction::None, "attacker in weapon range was interrupted");
+
+    FootSnapshot hunting{.unit = 0xB000, .uid = 11, .mission = 15};
+    check_foot_until(hunting, 180, FootAction::ScatterOnly, "stalled Hunt missed the 180-frame scatter");
+    FootSnapshot patrolling{.unit = 0xC000, .uid = 12, .mission = 25};
+    check_foot_until(patrolling, 180, FootAction::ScatterOnly, "stalled Patrol missed the 180-frame scatter");
+    FootSnapshot stopped{.unit = 0xD000, .uid = 13, .mission = 13};
+    check_foot_until(stopped, 1000, FootAction::None, "Stop triggered an unstuck action");
+
+    Require(feet->BeginSweep(1000) && !feet->BeginSweep(1000) && !feet->BeginSweep(1029) && feet->BeginSweep(1030),
+            "foot sweep ignored the 30-frame interval");
+    Require(feet->BeginSweep(0), "foot sweep rejected a frame rollback");
+    attacker.frame = 0;
+    Require(feet->Evaluate(attacker) == FootAction::None, "attacker acted on the rollback frame");
+    Require(!feet->BeginSweep(29) && feet->BeginSweep(30), "foot sweep throttle failed to restart after rollback");
+    attacker.frame = 30;
+    check_foot_until(attacker, 180, FootAction::ScatterOnly, "rollback retained the attacker's stall or cooldown");
 }
 
 void ThreatRegionBounds() {
@@ -2575,9 +2651,10 @@ constexpr Signature signatures[] = {
     {adjust_threat_hook, 6, "MTAdjustThreatSafe", {0x8B, 0x8A, 0xEC, 0x43, 0x82, 0x00}},
     {find_path_regular_hook, 7, "MTFastFindPathRegular", {0x83, 0xEC, 0x4C, 0x53, 0x55, 0x56, 0x57}},
     {team_ai_unstuck_hook, 6, "MTTeamAIUnstuck", {0x83, 0xEC, 0x28, 0x53, 0x55, 0x56}},
-    {drive_ai_unstuck_hook, 10, "MTDriveAIUnstuck", {0x8B, 0x45, 0x0C, 0xC6, 0x80, 0x88, 0x06, 0x00, 0x00, 0x01}}
+    {drive_ai_unstuck_hook, 10, "MTDriveAIUnstuck", {0x8B, 0x45, 0x0C, 0xC6, 0x80, 0x88, 0x06, 0x00, 0x00, 0x01}},
+    {foot_override_mission_hook, 7, "MTFootOverrideMission", {0x57, 0x8B, 0x7C, 0x24, 0x14, 0x8B, 0xF1}}
 };
-static_assert(std::size(signatures) == 70);
+static_assert(std::size(signatures) == 71);
 
 struct Interval { unsigned begin, end; };
 constexpr Interval protected_sites[] = {
@@ -2794,6 +2871,7 @@ std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
         check_return(0x4FA343u, {0x5F, 0x5E, 0x5D, 0x5B, 0xC2, 0x08, 0x00},
                      "MTAdjustThreatSafe return instructions differ");
         check_return(0x4B2EC8u, {0xA1, 0x90, 0x07, 0x8A, 0x00}, "MTDriveAIUnstuck return instructions differ");
+        check_return(0x4D8F74u, {0x5E, 0xC2, 0x0C, 0x00}, "MTFootOverrideMission return instructions differ");
         std::uint32_t hash = 2166136261u;
         for (unsigned i = 0; i < s.Misc.VirtualSize; ++i)
             hash = (hash ^ static_cast<unsigned char>(file[s.PointerToRawData + i])) * 16777619u;
@@ -3019,10 +3097,16 @@ void RetailBenchmark(const fs::path &path) {
         Require(!changed.fast_regular_path && changed.Mask() == (original_paths.Mask() & ~(1ull << 43)),
                 "modified regular search did not disable just the fast regular path");
     }
-    for (unsigned va : {0x6E9146u, 0x6EA870u, 0x4B2E85u, 0x4B2EA9u}) {
+    for (unsigned va = 0x4D8F40u; va < 0x4D8F45u; ++va)
+        Require(inspect_cfg(defaults, va, true).ai_unstuck_fix,
+                "Phobos OverrideMission hook disabled the AI unstuck fix");
+    for (unsigned va = 0x6E9443u; va <= 0x6E944Au; ++va)
+        Require(inspect_cfg(defaults, va, true).ai_unstuck_fix,
+                "Ares/Phobos TeamClass::AI hook disabled the AI unstuck fix");
+    for (unsigned va : {0x6E9146u, 0x6EA870u, 0x4B2E85u, 0x4B2EA9u, 0x4D8F4Cu, 0x5B3650u}) {
         auto const changed = inspect_cfg(defaults, va);
         Require(!changed.ai_unstuck_fix && changed.Mask() == (original_paths.Mask() & ~(1ull << 44)),
-                "modified team or drive code did not disable just the AI unstuck fix");
+                "modified team, drive or mission code did not disable just the AI unstuck fix");
     }
     for (unsigned va = 0x4FA2E0u; va < 0x4FA2E7u; ++va)
         Require(inspect_cfg(defaults, va, true).threat_bounds_fix,

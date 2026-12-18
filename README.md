@@ -29,7 +29,7 @@
 - **每对象独立确定性随机数与深度空闲休眠**（`src/mt_world_opt.cpp`）：基于 `SplitMix64` 的每对象回合 RNG、深度 Idle Sleep 与共享弹体动画索引，大幅降低静止或待机单位的每帧轮询开销。
 
 ### 5. Ares 3.0 / Phobos / 心灵终结（Mental Omega 3.3.6）即装即用插件（`RA2ModernMT.dll`）
-- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.8.2**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **70 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，钩子覆盖的原版指令不含相对调用或分支。
+- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.8.3**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **71 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，钩子覆盖的原版指令不含相对调用或分支。
 - **解压即用**。直接将 `RA2ModernMT.dll`、`RA2ModernMT.dll.inj` 与可选的 `RA2ModernMT.ini` 解压到**原版心灵终结根目录**即可通过 `MentalOmegaClient.exe` 自动加载，无需修改 `RA2MO.ini` 或 `ddraw.ini`。默认启用的 `EnableAutoMultiCore=true` 会解除 `cnc-ddraw` 单核锁并开启 1 ms Windows 高精度定时器。
 - **通用 Syringe 跳板优化**（`EnableFastSyringeHooks=true`）默认开启。插件识别标准 Syringe 跳板链，按原顺序调用钩子，用普通指令保存寄存器和捕获算术标志，避开 `PUSHAD`、`PUSHFD`、`POPFD` 和 `POPAD` 的微码开销。对于始终跳转到固定地址的钩子，插件直接跳到目标地址，省去跳板调用。
 - **已内置性能优化与原版顽疾修复**（均可在 `RA2ModernMT.ini` 中独立开关，原生 `neon-ra2` 引擎亦同步修复）：
@@ -59,7 +59,11 @@
   - **修复 `Arcing=yes` 低打高落点偏移**：移除原版 `height > 0` 硬编码 45° 与离散欧拉下坠误差，低打高自动补足初速并从高台上方落弹（`EnableArcingFix`）。
   - **修复高速步兵 / 机甲原地抽搐鬼畜**：动态扩展到达阈值并夹紧单帧步长，彻底消除高速步兵/机甲跨越子格点来回振荡（`EnableFastWalkFix`）。
   - **修复威胁值更新越界**（`EnableThreatBoundsFix=true`）在 `HouseClass::Adjust_Threat`（`0x4FA307`）中跳过越界的区域下标，防止写入 `Regions[-1]` 时覆盖 `HouseClass::AIGeneral`，导致游戏在 `0x4F855D` 处崩溃。
-  - **修复 AI 小队卡死**（`EnableAIUnstuckFix=true`）默认在单人战役和遭遇战中开启，联机时自动禁用。小队长期等不到补员、因掉队成员无法完成集结或无法抵达攻击目标时，插件会帮助小队恢复行动。插件还会处理车辆达到扫描上限后停滞的问题，并保留战役脚本的触发标签和警戒指令。
+  - **修复 AI 小队和作战单位卡死**（`EnableAIUnstuckFix=true`）默认在单人战役和遭遇战中开启，联机时自动禁用。
+    - **连续反击后恢复原任务**。原版 `FootClass::Override_Mission`（`0x4D8F45`）在 AI 单位连续受击反击时，会将 `SuspendedMission` 中的猎杀（`Hunt`）覆盖为攻击（`Attack`），导致反击目标被消灭后单位永久停留在警戒（`Guard`）状态。插件会保留首次反击前挂起的任务，让单位在反击结束后继续执行。
+    - **小队脱困**。插件会让长期等不到补员的小队出发，帮助整队堵在狭窄通道的小队恢复行进。掉队成员阻碍集结或行军时，插件会将其移出小队并下达猎杀（`Hunt`）指令。若进攻停滞且所有地面成员都在射程外，即使目标与小队位于同一块陆地上，插件也会清除该目标。
+    - **单个单位脱困**。插件每 30 个逻辑帧检查一次 AI 地面作战单位（`Walk`、`Hover`、`Mech`、`Drive`）。执行攻击、移动、猎杀或巡逻指令时，若单位在射程外长时间原地不动，插件会让它分散，持续受阻时还会清除目标。插件也会处理车辆达到扫描上限后停滞的问题。
+    - **闲置单位重新参战**。没有小队、目标或移动目的地的作战单位长期处于警戒状态时，插件会让它转入猎杀。战役中仅对曾经入队、执行过上述行动指令或离开初始位置至少两格的单位生效。一直在原地警戒的战役守桥单位和带有触发标签的单位保留原有指令。
 
 ---
 

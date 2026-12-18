@@ -135,6 +135,7 @@ inline constexpr std::uint32_t adjust_threat_hook = 0x4FA307u;
 inline constexpr unsigned find_path_regular_hook = 0x429A90;
 inline constexpr std::uint32_t team_ai_unstuck_hook = 0x6E9140u;
 inline constexpr std::uint32_t drive_ai_unstuck_hook = 0x4B2E9Fu;
+inline constexpr std::uint32_t foot_override_mission_hook = 0x4D8F45u;
 
 inline constexpr std::uint32_t retail_image_base = 0x00400000;
 inline constexpr std::uint32_t retail_min_image_size = 0x00793000;
@@ -623,10 +624,12 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(0x42B7F0u, 0x42BC95u) == 0x89089421u
         && word(0x4CAC9Cu) == 0x008650BCu;
     p.ai_unstuck_fix = s.EffectiveAIUnstuckFix()
-        && span(team_ai_unstuck_hook + 6, 0x6E95B3u) == 0x3560D497u
+        && span(team_ai_unstuck_hook + 6, 0x6E9443u) == 0xB84C8780u
         && span(0x6EA870u, 0x6EA8A0u) == 0x01420278u
         && span(0x4B2E85u, drive_ai_unstuck_hook) == 0x5079A8D0u
-        && span(drive_ai_unstuck_hook + 10, 0x4B2EC8u) == 0x63EAAABDu;
+        && span(drive_ai_unstuck_hook + 10, 0x4B2EC8u) == 0x63EAAABDu
+        && span(foot_override_mission_hook + 7, 0x4D8F78u) == 0x09B0203Bu
+        && span(0x5B3650u, 0x5B36A3u) == 0x4AD2B345u;
     return p;
 }
 
@@ -647,7 +650,11 @@ inline bool IsAIUnstuckAttackMission(int mission) {
     return mission == 0 || mission == 1 || mission == 46 || mission == 0x3B;
 }
 
-enum class TeamUnstuckAction { None, ForceActive, DropStragglerAndResume, ClearUnreachableTarget };
+inline bool ShouldPreserveSuspendedRetaliation(int new_mission, int cur_mission, int sus_mission, int queued_mission) {
+    return new_mission == 1 && cur_mission == 1 && queued_mission == -1 && sus_mission != 1;
+}
+
+enum class TeamUnstuckAction { None, ForceActive, DropStragglerAndResume, UnjamChokepoint, ClearUnreachableTarget };
 
 struct TeamSnapshot {
     std::uintptr_t team = 0;
@@ -670,6 +677,7 @@ struct TeamSnapshot {
     bool is_move_mission = false;
     bool is_attack_mission = false;
     bool all_ground_unreachable = false;
+    bool zero_in_range = false;
 };
 
 struct TeamProgress {
@@ -688,7 +696,7 @@ class AIUnstuckTracker {
     static constexpr unsigned Slots = 256;
     static constexpr int CheckInterval = 15;
     static constexpr int MaxAge = 900;
-    std::array<TeamProgress, Slots> slots_{};
+    std::vector<TeamProgress> slots_;
     int last_frame_ = -1;
 
     static std::uintptr_t TeamHash(std::uintptr_t team, int uid) {
@@ -696,6 +704,7 @@ class AIUnstuckTracker {
     }
 
     TeamProgress &Lookup(const TeamSnapshot &s) {
+        if (slots_.empty()) slots_.resize(Slots);
         auto const hash = TeamHash(s.team, s.uid);
         TeamProgress *replacement = nullptr;
         for (unsigned probe = 0; probe < Slots; ++probe) {
@@ -717,7 +726,7 @@ class AIUnstuckTracker {
 
 public:
     bool ShouldCheck(std::uintptr_t team, int uid, int frame) const {
-        if (frame < last_frame_) return true;
+        if (slots_.empty() || frame < last_frame_) return true;
         auto const hash = TeamHash(team, uid);
         for (unsigned probe = 0; probe < Slots; ++probe) {
             auto const &slot = slots_[(hash + probe) & (Slots - 1u)];
@@ -732,7 +741,7 @@ public:
     }
 
     TeamUnstuckAction Evaluate(const TeamSnapshot &s) {
-        if (s.frame < last_frame_) slots_.fill({});
+        if (s.frame < last_frame_) std::fill(slots_.begin(), slots_.end(), TeamProgress{});
         last_frame_ = s.frame;
         auto &slot = Lookup(s);
         if (slot.last_checked >= 0 && s.frame - slot.last_checked < CheckInterval) return TeamUnstuckAction::None;
@@ -755,20 +764,141 @@ public:
         TeamUnstuckAction action;
         if (!s.is_moving && !s.is_full_strength && !s.is_forced_active && !s.has_tag
             && s.is_autocreate_or_skirmish && s.playing_members > 0
-            && std::int64_t(s.frame) - s.creation_frame >= 675 && stalled >= 450) {
+            && std::int64_t(s.frame) - s.creation_frame >= 450 && stalled >= 300) {
             action = TeamUnstuckAction::ForceActive;
         } else if (s.is_moving && s.playing_members >= 2
                    && (s.is_reforming || s.is_lagging || (s.is_move_mission && s.has_straggler))
-                   && stalled >= 300) {
+                   && stalled >= 180) {
             action = TeamUnstuckAction::DropStragglerAndResume;
+        } else if (s.is_moving && s.is_move_mission && !s.has_straggler
+                   && s.playing_members >= 1 && stalled >= 240) {
+            action = TeamUnstuckAction::UnjamChokepoint;
         } else if (s.is_moving && !s.is_reforming && s.is_attack_mission && s.target != 0
-                   && s.all_ground_unreachable && stalled >= 240) {
+                   && s.zero_in_range && ((s.all_ground_unreachable && stalled >= 180) || stalled >= 240)) {
             action = TeamUnstuckAction::ClearUnreachableTarget;
         } else {
             return TeamUnstuckAction::None;
         }
         slot.last_action = slot.stuck_since = s.frame;
         return action;
+    }
+};
+
+enum class FootUnstuckAction { None, ScatterOnly, ResetTargetAndScatter, WakeToHunt };
+
+struct FootSnapshot {
+    std::uintptr_t unit = 0;
+    int uid = 0;
+    int frame = 0;
+    int x = 0, y = 0;
+    int mission = -1;
+    bool has_team = false;
+    bool has_target = false;
+    bool has_navcom = false;
+    bool in_weapon_range = false;
+    bool is_skirmish = false;
+};
+
+struct FootProgress {
+    std::uintptr_t unit = 0;
+    int uid = 0;
+    int first_x = 0, first_y = 0;
+    int last_x = 0, last_y = 0;
+    int last_seen = -1;
+    int stuck_since = -1;
+    int last_action = -1;
+    bool ever_active = false;
+};
+
+class FootUnstuckTracker {
+    static constexpr unsigned Slots = 4096;
+    static constexpr int MaxAge = 600;
+    std::vector<FootProgress> slots_;
+    int last_sweep_frame_ = -1;
+
+    static bool IsActiveOrder(int m) {
+        return m == 1 || m == 2 || m == 15 || m == 25 || m == 29;
+    }
+
+    static bool IsGuardOrder(int m) {
+        return m == 5 || m == 11;
+    }
+
+    FootProgress &Lookup(const FootSnapshot &s) {
+        auto const hash = (s.unit >> 4) ^ (s.unit >> 14) ^ (static_cast<unsigned>(s.uid) * 0x9E3779B9u);
+        FootProgress *replacement = nullptr;
+        for (unsigned probe = 0; probe < 8; ++probe) {
+            auto &slot = slots_[(hash + probe) & (Slots - 1u)];
+            if (slot.last_seen < 0) {
+                if (!replacement || s.frame - replacement->last_seen <= MaxAge) replacement = &slot;
+                break;
+            }
+            if (slot.unit == s.unit && slot.uid == s.uid) {
+                if (s.frame - slot.last_seen <= MaxAge) return slot;
+                replacement = &slot;
+                break;
+            }
+            if (!replacement || slot.last_seen < replacement->last_seen) replacement = &slot;
+        }
+        *replacement = {s.unit, s.uid};
+        return *replacement;
+    }
+
+public:
+    bool BeginSweep(int frame) {
+        if (slots_.empty()) slots_.resize(Slots);
+        if (frame < last_sweep_frame_) {
+            std::fill(slots_.begin(), slots_.end(), FootProgress{});
+        } else if (last_sweep_frame_ >= 0 && frame - last_sweep_frame_ < 30) {
+            return false;
+        }
+        last_sweep_frame_ = frame;
+        return true;
+    }
+
+    FootUnstuckAction Evaluate(const FootSnapshot &s) {
+        if (slots_.empty()) slots_.resize(Slots);
+        auto &slot = Lookup(s);
+        if (slot.last_seen < 0) {
+            slot.first_x = slot.last_x = s.x;
+            slot.first_y = slot.last_y = s.y;
+            slot.last_seen = slot.stuck_since = s.frame;
+            slot.ever_active = s.has_team || IsActiveOrder(s.mission);
+            return FootUnstuckAction::None;
+        }
+        slot.last_seen = s.frame;
+        if (!slot.ever_active && (s.has_team || IsActiveOrder(s.mission)
+            || std::abs(std::int64_t(s.x) - slot.first_x) >= 512
+            || std::abs(std::int64_t(s.y) - slot.first_y) >= 512)) {
+            slot.ever_active = true;
+        }
+        if (std::abs(std::int64_t(s.x) - slot.last_x) > 128
+            || std::abs(std::int64_t(s.y) - slot.last_y) > 128 || s.in_weapon_range) {
+            slot.last_x = s.x;
+            slot.last_y = s.y;
+            slot.stuck_since = s.frame;
+            return FootUnstuckAction::None;
+        }
+        if (slot.last_action >= 0 && s.frame - slot.last_action < 240) return FootUnstuckAction::None;
+
+        int const stalled = s.frame - slot.stuck_since;
+        if (IsActiveOrder(s.mission) && !s.in_weapon_range) {
+            if (s.has_target && stalled >= 300) {
+                slot.last_action = slot.stuck_since = s.frame;
+                return FootUnstuckAction::ResetTargetAndScatter;
+            }
+            if (stalled >= 180) {
+                // A failed scatter leaves the stall timer running for a target reset after cooldown.
+                slot.last_action = s.frame;
+                return FootUnstuckAction::ScatterOnly;
+            }
+        }
+        if (IsGuardOrder(s.mission) && !s.has_team && !s.has_target && !s.has_navcom
+            && (s.is_skirmish || slot.ever_active) && stalled >= 300) {
+            slot.last_action = slot.stuck_since = s.frame;
+            return FootUnstuckAction::WakeToHunt;
+        }
+        return FootUnstuckAction::None;
     }
 };
 
