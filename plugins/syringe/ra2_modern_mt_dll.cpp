@@ -2316,10 +2316,16 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTBasicPathKeepHunt(SyringeReg
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTTechnoGuardKeepHunt(SyringeRegisters *r) {
     if (!r || r->origin != techno_guard_keep_hunt_hook || !r->ESI
-        || !Features().ai_unstuck_fix || !SkirmishAIGame()) return 0;
+        || !Features().hunt_retention_fix || !OfflineAIGame()) return 0;
     Address const unit = r->ESI;
+    int const rtti = Method<QueryInt>(unit, 0x2C)(unit);
+    if (rtti != 1 && rtti != 15) return 0;
+    bool const blocked = Read<Address>(unit, 0x5D4) != 0 || Read<Address>(unit, 0x34) != 0
+        || Read<Address>(unit, 0x2C0) != 0 || Read<Address>(unit, 0x2CC) != 0
+        || Read<Address>(unit, 0x2DC) != 0
+        || Read<unsigned char>(unit, 0x81) != 0 || Read<unsigned char>(unit, 0x82) != 0;
     if (!ShouldKeepHuntOnTechnoGuard(Read<int>(unit, 0xAC), Read<int>(unit, 0xB0),
-                                     Read<Address>(unit, 0x2BC) != 0)) return 0;
+                                     Read<int>(unit, 0xB4), blocked)) return 0;
 
     Write<Address>(unit, 0, 0x218);
     if (Read<int>(unit, 0xB0) == 15) Write<int>(unit, -1, 0xB0);

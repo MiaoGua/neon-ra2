@@ -909,13 +909,16 @@ void AIUnstuckTrackerTest() {
     Require(!ShouldKeepHuntOnArrival(5, -1), "Guard must retain retail arrival behavior");
     Require(!ShouldKeepHuntOnArrival(7, -1), "Enter must allow docking at a repair bay");
 
-    Require(ShouldKeepHuntOnTechnoGuard(15, -1, false), "TechnoClass::Guard must preserve active Hunt");
-    Require(ShouldKeepHuntOnTechnoGuard(1, 15, false), "TechnoClass::Guard must preserve Hunt suspended by Attack");
-    Require(!ShouldKeepHuntOnTechnoGuard(15, -1, true), "mind-controlled units must not keep Hunt");
-    Require(!ShouldKeepHuntOnTechnoGuard(5, -1, false), "Guard must retain retail behavior");
-    Require(!ShouldKeepHuntOnTechnoGuard(2, -1, false), "Move must retain retail behavior");
-    Require(!ShouldKeepHuntOnTechnoGuard(1, -1, false), "Attack without a suspended mission must not start Hunt");
-    Require(!ShouldKeepHuntOnTechnoGuard(1, 2, false), "Attack with a suspended Move must not start Hunt");
+    Require(ShouldKeepHuntOnTechnoGuard(15, -1, -1, false), "TechnoClass::Guard must preserve active Hunt");
+    Require(ShouldKeepHuntOnTechnoGuard(1, 15, -1, false), "TechnoClass::Guard must preserve Hunt suspended by Attack");
+    Require(!ShouldKeepHuntOnTechnoGuard(15, -1, 5, false), "queued Guard must take precedence over active Hunt");
+    Require(!ShouldKeepHuntOnTechnoGuard(1, 15, 5, false), "queued Guard must take precedence over suspended Hunt");
+    Require(!ShouldKeepHuntOnTechnoGuard(15, -1, -1, true), "blocked units must not keep active Hunt");
+    Require(!ShouldKeepHuntOnTechnoGuard(1, 15, -1, true), "blocked units must not resume suspended Hunt");
+    Require(!ShouldKeepHuntOnTechnoGuard(5, -1, -1, false), "Guard must retain retail behavior");
+    Require(!ShouldKeepHuntOnTechnoGuard(2, -1, -1, false), "Move must retain retail behavior");
+    Require(!ShouldKeepHuntOnTechnoGuard(1, -1, -1, false), "Attack without a suspended mission must not start Hunt");
+    Require(!ShouldKeepHuntOnTechnoGuard(1, 2, -1, false), "Attack with a suspended Move must not start Hunt");
 
     Require(EvaluateUnitEnterIdle(15, -1, -1, true) == UnitIdleAction::KeepHunt,
             "player Hunt must continue on idle without a queued order");
@@ -3158,15 +3161,17 @@ void RetailBenchmark(const fs::path &path) {
     for (unsigned va = 0x4D8F40u; va < 0x4D8F45u; ++va)
         Require(inspect_cfg(defaults, va, true).hunt_retention_fix,
                 "Phobos OverrideMission hook disabled the Hunt retention fix");
-    for (unsigned va : {0x4D8F4Cu, 0x4DB9B9u, 0x5B3650u, 0x738D00u}) {
+    for (unsigned va : {0x4D8F4Cu, 0x4DB9B9u, 0x5B3650u, 0x738D00u, 0x70F850u, 0x70F871u}) {
         auto const changed = inspect_cfg(defaults, va);
         Require(!changed.hunt_retention_fix && changed.Mask() == (original_paths.Mask() & ~(1ull << 45)),
                 "modified mission code did not disable just the Hunt retention fix");
+        Require(inspect_cfg(unstuck_cfg, va).ai_unstuck_fix,
+                "modified Hunt retention code disabled the AI unstuck fix");
     }
     for (unsigned va = 0x6E9443u; va <= 0x6E944Au; ++va)
         Require(inspect_cfg(unstuck_cfg, va, true).ai_unstuck_fix,
                 "Ares/Phobos TeamClass::AI hook disabled the AI unstuck fix");
-    for (unsigned va : {0x6E9146u, 0x6EA870u, 0x4B2E85u, 0x4B2EA9u, 0x4D415Cu, 0x70F850u, 0x70F871u}) {
+    for (unsigned va : {0x6E9146u, 0x6EA870u, 0x4B2E85u, 0x4B2EA9u, 0x4D415Cu}) {
         auto const changed = inspect_cfg(unstuck_cfg, va);
         Require(!changed.ai_unstuck_fix && changed.Mask() == (unstuck_paths.Mask() & ~(1ull << 44)),
                 "modified team, drive or mission code did not disable just the AI unstuck fix");

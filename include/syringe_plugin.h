@@ -635,14 +635,14 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(0x6EA870u, 0x6EA8A0u) == 0x01420278u
         && span(0x4B2E85u, drive_ai_unstuck_hook) == 0x5079A8D0u
         && span(drive_ai_unstuck_hook + 10, 0x4B2EC8u) == 0x63EAAABDu
-        && span(basic_path_keep_hunt_hook + 6, 0x4D41F3u) == 0xE58BFC38u
-        && span(0x70F850u, techno_guard_keep_hunt_hook) == 0x4BBC7D2Eu
-        && span(techno_guard_keep_hunt_hook + 6, 0x70F883u) == 0xA594E339u;
+        && span(basic_path_keep_hunt_hook + 6, 0x4D41F3u) == 0xE58BFC38u;
     p.hunt_retention_fix = s.EffectiveHuntRetentionFix()
         && span(foot_override_mission_hook + 7, 0x4D8F78u) == 0x09B0203Bu
         && span(0x5B3650u, 0x5B36A3u) == 0x4AD2B345u
         && span(foot_docked_repair_hook + 9, 0x4DBA27u) == 0x3187D880u
-        && span(unit_enter_idle_hook + 6, 0x738D2Au) == 0x408418E7u;
+        && span(unit_enter_idle_hook + 6, 0x738D2Au) == 0x408418E7u
+        && span(0x70F850u, techno_guard_keep_hunt_hook) == 0x4BBC7D2Eu
+        && span(techno_guard_keep_hunt_hook + 6, 0x70F883u) == 0xA594E339u;
     return p;
 }
 
@@ -667,8 +667,8 @@ inline bool ShouldKeepHuntOnArrival(int cur_mission, int queued_mission) {
     return cur_mission == 15 && queued_mission == -1;
 }
 
-inline bool ShouldKeepHuntOnTechnoGuard(int cur_mission, int sus_mission, bool mind_controlled) {
-    return !mind_controlled && (cur_mission == 15 || (cur_mission == 1 && sus_mission == 15));
+inline bool ShouldKeepHuntOnTechnoGuard(int cur_mission, int sus_mission, int queued_mission, bool blocked_context) {
+    return !blocked_context && queued_mission == -1 && (cur_mission == 15 || (cur_mission == 1 && sus_mission == 15));
 }
 
 enum class UnitIdleAction { Default, KeepHunt, RestoreSuspended };

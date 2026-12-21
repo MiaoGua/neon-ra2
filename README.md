@@ -29,7 +29,7 @@
 - **每对象独立确定性随机数与深度空闲休眠**（`src/mt_world_opt.cpp`）：基于 `SplitMix64` 的每对象回合 RNG、深度 Idle Sleep 与共享弹体动画索引，大幅降低静止或待机单位的每帧轮询开销。
 
 ### 5. Ares 3.0 / Phobos / 心灵终结（Mental Omega 3.3.6）即装即用插件（`RA2ModernMT.dll`）
-- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.8.5**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **75 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，钩子覆盖的原版指令不含相对调用或分支。
+- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.8.6**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **75 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，钩子覆盖的原版指令不含相对调用或分支。
 - **解压即用**。直接将 `RA2ModernMT.dll`、`RA2ModernMT.dll.inj` 与可选的 `RA2ModernMT.ini` 解压到**原版心灵终结根目录**即可通过 `MentalOmegaClient.exe` 自动加载，无需修改 `RA2MO.ini` 或 `ddraw.ini`。默认启用的 `EnableAutoMultiCore=true` 会解除 `cnc-ddraw` 单核锁并开启 1 ms Windows 高精度定时器。
 - **通用 Syringe 跳板优化**（`EnableFastSyringeHooks=true`）默认开启。插件识别标准 Syringe 跳板链，按原顺序调用钩子，用普通指令保存寄存器和捕获算术标志，避开 `PUSHAD`、`PUSHFD`、`POPFD` 和 `POPAD` 的微码开销。对于始终跳转到固定地址的钩子，插件直接跳到目标地址，省去跳板调用。
 - **已内置性能优化与原版顽疾修复**（均可在 `RA2ModernMT.ini` 中独立开关，原生 `neon-ra2` 引擎亦同步修复）：
@@ -59,13 +59,14 @@
   - **修复 `Arcing=yes` 低打高落点偏移**：移除原版 `height > 0` 硬编码 45° 与离散欧拉下坠误差，低打高自动补足初速并从高台上方落弹（`EnableArcingFix`）。
   - **修复高速步兵 / 机甲原地抽搐鬼畜**：动态扩展到达阈值并夹紧单帧步长，彻底消除高速步兵/机甲跨越子格点来回振荡（`EnableFastWalkFix`）。
   - **修复威胁值更新越界**（`EnableThreatBoundsFix=true`）在 `HouseClass::Adjust_Threat`（`0x4FA307`）中跳过越界的区域下标，防止写入 `Regions[-1]` 时覆盖 `HouseClass::AIGeneral`，导致游戏在 `0x4F855D` 处崩溃。
-  - **`EnableHuntRetentionFix=true`**（默认开启，战役和遭遇战均可安全使用）仅修复原版引擎中两处任务丢失问题。此修复不会拆队、移动站岗单位或干预任何战役小队和脚本触发器。
+  - **`EnableHuntRetentionFix=true`**（默认开启）在单人战役和遭遇战中修复任务丢失问题。此修复不会拆队、移动站岗单位或干预战役小队脚本、触发器和玩家的正常指令。
     - 连续还击时，`FootClass::Override_Mission`（`0x4D8F45`）会保留首次还击前挂起的任务，避免覆盖 `SuspendedMission`。
     - 对于无编队且无触发标签的猎杀（`MISSION_HUNT`）单位，若没有新指令排队，`FootClass::Is_Docked_For_Repair`（`0x4DB9B0`）和 `UnitClass::Enter_Idle_Mode`（`0x738CFA`）会保留猎杀任务，避免单位意外退回警戒（`Guard`）。
+    - 从 v1.8.6 起，`MTTechnoGuardKeepHunt`（`0x70F86B`）也由此开关控制。单位受击触发 `TechnoClass::Guard()` 时，插件会保留当前的 `MISSION_HUNT`，或恢复因攻击（`Attack`）而挂起的猎杀任务。此钩子仅对无编队、无触发标签且没有排队指令的地面车辆（`Unit`）和步兵（`Infantry`）生效，跳过受心灵控制的单位、奴隶、乘客和处于 `InLimbo` 状态的单位。
   - **`EnableAIUnstuckFix=false`**（默认关闭）控制 AI 小队和单个单位的激进脱困行为。即使手动开启，也仅在单机遭遇战（`Session.Type == 5`）中生效，单人战役与联机永久禁用。
     - `MTTeamAIUnstuck` 可让长期等不到补员的小队出发，疏通堵在狭窄通道的小队，将阻碍行军的掉队成员移出小队并下达猎杀指令，或在进攻停滞时清除射程外的目标。
     - `MTDriveAIUnstuck` 处理车辆达到扫描上限后停滞的问题。`SweepStuckAIFoot` 每 30 个逻辑帧检查一次 AI 地面作战单位，让长期受阻的单位分散或清除目标，也会让无小队、无目标且无移动目的地的长期警戒单位转入猎杀。
-    - `MTBasicPathKeepHunt` 在 `FootClass::Basic_Path`（`0x4D4156`）寻路失败时保留猎杀任务。`MTTechnoGuardKeepHunt` 在 `TechnoClass::Guard`（`0x70F86B`）重置任务时为未受心灵控制的单位保留当前或挂起的猎杀任务。
+    - `MTBasicPathKeepHunt` 在 `FootClass::Basic_Path`（`0x4D4156`）寻路失败时保留猎杀任务。
 
 ---
 
