@@ -322,7 +322,8 @@ struct PluginSettings {
     bool enable_threat_bounds_fix = true;
     bool enable_fast_syringe_hooks = true;
     bool enable_fast_regular_path = true;
-    bool enable_ai_unstuck_fix = true;
+    bool enable_ai_unstuck_fix = false;
+    bool enable_hunt_retention_fix = true;
 
     bool EffectiveTargeting() const { return enable_combat && targeting; }
     bool EffectiveOwnerCheck() const { return EffectiveTargeting() && owner_check; }
@@ -363,6 +364,7 @@ struct PluginSettings {
     bool EffectiveFastSyringeHooks() const { return enable_fast_syringe_hooks; }
     bool EffectiveFastRegularPath() const { return enable_fast_regular_path; }
     bool EffectiveAIUnstuckFix() const { return enable_ai_unstuck_fix; }
+    bool EffectiveHuntRetentionFix() const { return enable_hunt_retention_fix; }
 };
 
 struct RetailPaths {
@@ -398,6 +400,7 @@ struct RetailPaths {
     bool fast_syringe_hooks = false;
     bool fast_regular_path = false;
     bool ai_unstuck_fix = false;
+    bool hunt_retention_fix = false;
 
     bool AnyParallel() const {
         return whole_loop || sidebar || dsurface_blit || xsurface_blit || xsurface_fill
@@ -427,7 +430,7 @@ struct RetailPaths {
             | (std::uint64_t(fast_vector_find) << 38) | (std::uint64_t(fast_hier_path) << 39)
             | (std::uint64_t(long_route_cache) << 40) | (std::uint64_t(threat_bounds_fix) << 41)
             | (std::uint64_t(fast_syringe_hooks) << 42) | (std::uint64_t(fast_regular_path) << 43)
-            | (std::uint64_t(ai_unstuck_fix) << 44);
+            | (std::uint64_t(ai_unstuck_fix) << 44) | (std::uint64_t(hunt_retention_fix) << 45);
     }
 };
 
@@ -632,13 +635,14 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(0x6EA870u, 0x6EA8A0u) == 0x01420278u
         && span(0x4B2E85u, drive_ai_unstuck_hook) == 0x5079A8D0u
         && span(drive_ai_unstuck_hook + 10, 0x4B2EC8u) == 0x63EAAABDu
-        && span(foot_override_mission_hook + 7, 0x4D8F78u) == 0x09B0203Bu
-        && span(foot_docked_repair_hook + 9, 0x4DBA27u) == 0x3187D880u
-        && span(0x5B3650u, 0x5B36A3u) == 0x4AD2B345u
-        && span(unit_enter_idle_hook + 6, 0x738D2Au) == 0x408418E7u
         && span(basic_path_keep_hunt_hook + 6, 0x4D41F3u) == 0xE58BFC38u
         && span(0x70F850u, techno_guard_keep_hunt_hook) == 0x4BBC7D2Eu
         && span(techno_guard_keep_hunt_hook + 6, 0x70F883u) == 0xA594E339u;
+    p.hunt_retention_fix = s.EffectiveHuntRetentionFix()
+        && span(foot_override_mission_hook + 7, 0x4D8F78u) == 0x09B0203Bu
+        && span(0x5B3650u, 0x5B36A3u) == 0x4AD2B345u
+        && span(foot_docked_repair_hook + 9, 0x4DBA27u) == 0x3187D880u
+        && span(unit_enter_idle_hook + 6, 0x738D2Au) == 0x408418E7u;
     return p;
 }
 

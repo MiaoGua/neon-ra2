@@ -29,7 +29,7 @@
 - **每对象独立确定性随机数与深度空闲休眠**（`src/mt_world_opt.cpp`）：基于 `SplitMix64` 的每对象回合 RNG、深度 Idle Sleep 与共享弹体动画索引，大幅降低静止或待机单位的每帧轮询开销。
 
 ### 5. Ares 3.0 / Phobos / 心灵终结（Mental Omega 3.3.6）即装即用插件（`RA2ModernMT.dll`）
-- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.8.4**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **75 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，钩子覆盖的原版指令不含相对调用或分支。
+- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.8.5**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **75 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，钩子覆盖的原版指令不含相对调用或分支。
 - **解压即用**。直接将 `RA2ModernMT.dll`、`RA2ModernMT.dll.inj` 与可选的 `RA2ModernMT.ini` 解压到**原版心灵终结根目录**即可通过 `MentalOmegaClient.exe` 自动加载，无需修改 `RA2MO.ini` 或 `ddraw.ini`。默认启用的 `EnableAutoMultiCore=true` 会解除 `cnc-ddraw` 单核锁并开启 1 ms Windows 高精度定时器。
 - **通用 Syringe 跳板优化**（`EnableFastSyringeHooks=true`）默认开启。插件识别标准 Syringe 跳板链，按原顺序调用钩子，用普通指令保存寄存器和捕获算术标志，避开 `PUSHAD`、`PUSHFD`、`POPFD` 和 `POPAD` 的微码开销。对于始终跳转到固定地址的钩子，插件直接跳到目标地址，省去跳板调用。
 - **已内置性能优化与原版顽疾修复**（均可在 `RA2ModernMT.ini` 中独立开关，原生 `neon-ra2` 引擎亦同步修复）：
@@ -59,15 +59,13 @@
   - **修复 `Arcing=yes` 低打高落点偏移**：移除原版 `height > 0` 硬编码 45° 与离散欧拉下坠误差，低打高自动补足初速并从高台上方落弹（`EnableArcingFix`）。
   - **修复高速步兵 / 机甲原地抽搐鬼畜**：动态扩展到达阈值并夹紧单帧步长，彻底消除高速步兵/机甲跨越子格点来回振荡（`EnableFastWalkFix`）。
   - **修复威胁值更新越界**（`EnableThreatBoundsFix=true`）在 `HouseClass::Adjust_Threat`（`0x4FA307`）中跳过越界的区域下标，防止写入 `Regions[-1]` 时覆盖 `HouseClass::AIGeneral`，导致游戏在 `0x4F855D` 处崩溃。
-  - **修复 AI 小队和作战单位卡死**（`EnableAIUnstuckFix=true`）默认在单人战役和遭遇战中开启，联机时自动禁用。
-    - **抵达格子后继续猎杀**。插件在 `FootClass::Is_Docked_For_Repair`（`0x4DB9B0`）处加入钩子。若目标在途中被消灭且没有排队中的新指令，执行猎杀（`MISSION_HUNT`）的 AI 单位和地图预设为猎杀的玩家单位抵达格子后会继续索敌，不再转入警戒（`MISSION_GUARD`）。
-    - **寻路失败后继续猎杀**。当单位因密集拥堵而寻路失败时，`FootClass::Basic_Path`（`0x4D4156`）钩子也会保留猎杀任务（`MISSION_HUNT`），防止单位转入警戒（`Guard`）或区域警戒（`GuardArea`）。
-    - **状态重置后继续猎杀**。当 EMP、`Deactivate`、`Reactivate` 或磁电坦克（Magnetron）触发任务重置时，`TechnoClass::Guard`（`0x70F86B`）钩子会为未受心灵控制的单位保留当前或挂起的猎杀任务（`MISSION_HUNT`），避免单位永久停留在警戒（`Guard`）状态。
-    - **失去攻击目标后恢复任务**。没有新指令排队时，`UnitClass::Enter_Idle_Mode`（`0x738CFA`）钩子会保留当前的猎杀任务（`MISSION_HUNT`）。攻击（`Attack`）失去所有目标后，玩家单位会恢复挂起的猎杀任务，AI 单位还可恢复其他挂起的非攻击任务，避免直接转入警戒（`Guard`）。
-    - **连续反击后恢复原任务**。没有新指令排队时，`FootClass::Override_Mission`（`0x4D8F45`）钩子会阻止连续反击覆盖 AI 单位首次反击前挂起的任务。对玩家单位，插件只保留挂起的地图预设猎杀任务（`MISSION_HUNT`），不影响玩家正常下达的警戒（`Guard`）、移动（`Move`）、攻击（`Attack`）或停止（`Stop`）指令。
-    - **小队脱困**。插件会让长期等不到补员的小队出发，帮助整队堵在狭窄通道的小队恢复行进。掉队成员阻碍集结或行军时，插件会将其移出小队并下达猎杀（`Hunt`）指令。若进攻停滞且所有地面成员都在射程外，即使目标与小队位于同一块陆地上，插件也会清除该目标。
-    - **单个单位脱困**。插件每 30 个逻辑帧检查一次 AI 地面作战单位（`Walk`、`Hover`、`Mech`、`Drive`）。执行攻击、移动、猎杀或巡逻指令时，若单位在射程外长时间原地不动，插件会让它分散，持续受阻时还会清除目标。插件也会处理车辆达到扫描上限后停滞的问题。
-    - **闲置单位重新参战**。没有小队、目标或移动目的地的作战单位长期处于警戒状态时，插件会让它转入猎杀。战役中仅对曾经入队、执行过上述行动指令或离开初始位置至少两格的单位生效。一直在原地警戒的战役守桥单位和带有触发标签的单位保留原有指令。
+  - **`EnableHuntRetentionFix=true`**（默认开启，战役和遭遇战均可安全使用）仅修复原版引擎中两处任务丢失问题。此修复不会拆队、移动站岗单位或干预任何战役小队和脚本触发器。
+    - 连续还击时，`FootClass::Override_Mission`（`0x4D8F45`）会保留首次还击前挂起的任务，避免覆盖 `SuspendedMission`。
+    - 对于无编队且无触发标签的猎杀（`MISSION_HUNT`）单位，若没有新指令排队，`FootClass::Is_Docked_For_Repair`（`0x4DB9B0`）和 `UnitClass::Enter_Idle_Mode`（`0x738CFA`）会保留猎杀任务，避免单位意外退回警戒（`Guard`）。
+  - **`EnableAIUnstuckFix=false`**（默认关闭）控制 AI 小队和单个单位的激进脱困行为。即使手动开启，也仅在单机遭遇战（`Session.Type == 5`）中生效，单人战役与联机永久禁用。
+    - `MTTeamAIUnstuck` 可让长期等不到补员的小队出发，疏通堵在狭窄通道的小队，将阻碍行军的掉队成员移出小队并下达猎杀指令，或在进攻停滞时清除射程外的目标。
+    - `MTDriveAIUnstuck` 处理车辆达到扫描上限后停滞的问题。`SweepStuckAIFoot` 每 30 个逻辑帧检查一次 AI 地面作战单位，让长期受阻的单位分散或清除目标，也会让无小队、无目标且无移动目的地的长期警戒单位转入猎杀。
+    - `MTBasicPathKeepHunt` 在 `FootClass::Basic_Path`（`0x4D4156`）寻路失败时保留猎杀任务。`MTTechnoGuardKeepHunt` 在 `TechnoClass::Guard`（`0x70F86B`）重置任务时为未受心灵控制的单位保留当前或挂起的猎杀任务。
 
 ---
 

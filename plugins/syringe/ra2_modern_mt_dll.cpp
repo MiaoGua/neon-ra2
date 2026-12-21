@@ -198,7 +198,8 @@ PluginSettings ReadSettings() {
     s.enable_threat_bounds_fix = flag(L"EnableThreatBoundsFix", true);
     s.enable_fast_syringe_hooks = flag(L"EnableFastSyringeHooks", true);
     s.enable_fast_regular_path = flag(L"EnableFastRegularPath", true);
-    s.enable_ai_unstuck_fix = flag(L"EnableAIUnstuckFix", true);
+    s.enable_ai_unstuck_fix = flag(L"EnableAIUnstuckFix", false);
+    s.enable_hunt_retention_fix = flag(L"EnableHuntRetentionFix", true);
     for (auto file : {mo, md, mt}) {
         s.workers = static_cast<int>(GetPrivateProfileIntW(section, L"WorkerThreads", s.workers, file));
         s.path_budget_us = static_cast<int>(GetPrivateProfileIntW(section, L"SmoothPathBudgetUs", s.path_budget_us, file));
@@ -408,7 +409,8 @@ const RetailPaths &Features() {
             || paths.detach_object_fast || paths.fast_dirty_area || paths.parallel_blit_queue
             || paths.fast_lasers || paths.fast_radar || paths.fx_overdraw_dedup || paths.fast_alpha_shapes
             || paths.fast_vector_find || paths.fast_hier_path || paths.long_route_cache || paths.threat_bounds_fix
-            || paths.fast_syringe_hooks || paths.fast_regular_path || paths.ai_unstuck_fix) {
+            || paths.fast_syringe_hooks || paths.fast_regular_path || paths.ai_unstuck_fix
+            || paths.hunt_retention_fix) {
             HMODULE pinned{};
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                     reinterpret_cast<LPCWSTR>(&MTSyringeHooks), &pinned)) {
@@ -443,6 +445,10 @@ const RetailPaths &Features() {
 bool OfflineAIGame() {
     int const stype = Read<int>(0x00A8B238);
     return stype == 0 || stype == 5;
+}
+
+bool SkirmishAIGame() {
+    return Read<int>(0x00A8B238) == 5;
 }
 
 bool IsHumanHouse(Address house) {
@@ -1119,11 +1125,10 @@ void ScatterAIFoot(Address u) {
 }
 
 void SweepStuckAIFoot() {
-    if (!Features().ai_unstuck_fix || !OfflineAIGame()) return;
+    if (!Features().ai_unstuck_fix || !SkirmishAIGame()) return;
     int const frame = Read<int>(0x00A8ED84);
     if (!g_FootUnstuck.BeginSweep(frame)) return;
 
-    bool const is_skirmish = Read<int>(0x00A8B238) == 5;
     int nudges = 0;
     constexpr int max_nudges = 32;
     auto scan_vec = [&](Address vec_addr, int expected_rtti) {
@@ -1153,7 +1158,7 @@ void SweepStuckAIFoot() {
             fs.has_target = tar != 0;
             fs.has_navcom = Read<Address>(u, 0x5A4) != 0;
             fs.in_weapon_range = in_range;
-            fs.is_skirmish = is_skirmish;
+            fs.is_skirmish = true;
 
             auto const act = g_FootUnstuck.Evaluate(fs);
             if (act == FootUnstuckAction::None) continue;
@@ -2070,7 +2075,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTDrivePathDelay2(SyringeRegis
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTTeamAIUnstuck(SyringeRegisters *r) {
-    if (!r || r->origin != team_ai_unstuck_hook || !Features().ai_unstuck_fix || !r->ECX || !OfflineAIGame())
+    if (!r || r->origin != team_ai_unstuck_hook || !r->ECX || !Features().ai_unstuck_fix || !SkirmishAIGame())
         return 0;
     Address const team = r->ECX;
     if (Read<unsigned char>(team, 0x83) != 0 || Read<unsigned char>(team, 0x82) != 0) return 0;
@@ -2083,7 +2088,6 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTTeamAIUnstuck(SyringeRegiste
     if (!g_AIUnstuck.ShouldCheck(team, uid, frame)) return 0;
 
     Address const script = Read<Address>(team, 0x28);
-    Address const team_type = Read<Address>(team, 0x24);
     int tm_pair[2] = {-1, 0};
     if (script) reinterpret_cast<void (__thiscall *)(Address, int *)>(0x00691500)(script, tm_pair);
     int const mission = tm_pair[0];
@@ -2123,9 +2127,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTTeamAIUnstuck(SyringeRegiste
     snap.is_reforming = Read<unsigned char>(team, 0x7B) != 0;
     snap.is_lagging = Read<unsigned char>(team, 0x7C) != 0;
     snap.has_tag = Read<Address>(team, 0x70) != 0;
-    bool const is_skirmish = Read<int>(0x00A8B238) == 5;
-    bool const is_autocreate = team_type && Read<unsigned char>(team_type, 0xA9) != 0;
-    snap.is_autocreate_or_skirmish = is_skirmish || is_autocreate;
+    snap.is_autocreate_or_skirmish = true;
     snap.is_move_mission = IsAIUnstuckMoveMission(mission);
     snap.is_attack_mission = IsAIUnstuckAttackMission(mission);
 
@@ -2185,7 +2187,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTTeamAIUnstuck(SyringeRegiste
         Write<unsigned char>(team, 0, 0x7A);
         break;
     case TeamUnstuckAction::DropStragglerAndResume:
-        if (farthest_straggler && (is_skirmish || !Read<Address>(farthest_straggler, 0x34))) {
+        if (farthest_straggler) {
             using RemoveMember = void (__thiscall *)(Address, Address, int, bool);
             reinterpret_cast<RemoveMember>(0x006EA870)(team, farthest_straggler, -1, false);
             Write<unsigned char>(farthest_straggler, 0, 0x688);
@@ -2203,7 +2205,6 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTTeamAIUnstuck(SyringeRegiste
         Write<unsigned char>(team, 0, 0x7C);
         for (int i = 0, scattered = 0; i < playing && scattered < 3; ++i) {
             Address const u = members[i];
-            if (!is_skirmish && Read<Address>(u, 0x34)) continue;
             Write<unsigned char>(u, 0, 0x688);
             Write<int>(u, 3, 0x64C);
             ScatterAIFoot(u);
@@ -2218,7 +2219,6 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTTeamAIUnstuck(SyringeRegiste
         Write<unsigned char>(team, 1, 0x81);
         for (int i = 0, scattered = 0; i < playing; ++i) {
             Address const u = members[i];
-            if (!is_skirmish && Read<Address>(u, 0x34)) continue;
             Write<unsigned char>(u, 0, 0x688);
             if (scattered < 2) {
                 ScatterAIFoot(u);
@@ -2233,13 +2233,12 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTTeamAIUnstuck(SyringeRegiste
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTDriveAIUnstuck(SyringeRegisters *r) {
-    if (!r || r->origin != drive_ai_unstuck_hook || !Features().ai_unstuck_fix || !r->EBP || !OfflineAIGame())
+    if (!r || r->origin != drive_ai_unstuck_hook || !r->EBP || !Features().ai_unstuck_fix || !SkirmishAIGame())
         return 0;
     Address const linked = Read<Address>(r->EBP, 0x0C);
     if (!linked) return 0;
     Address const house = Read<Address>(linked, 0x21C);
     if (IsHumanHouse(house) && Read<int>(linked, 0xAC) != 15 && Read<int>(linked, 0xB0) != 15) return 0;
-    if (Read<int>(0x00A8B238) == 0 && Read<Address>(linked, 0x34)) return 0;
 
     Write<int>(linked, 3, 0x64C);
     Method<void (__thiscall *)(Address, Address)>(linked, 0x3C8)(linked, 0);
@@ -2251,8 +2250,8 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTDriveAIUnstuck(SyringeRegist
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTFootOverrideMission(SyringeRegisters *r) {
-    if (!r || r->origin != foot_override_mission_hook || !Features().ai_unstuck_fix
-        || !r->ECX || !r->ESP || !OfflineAIGame()) return 0;
+    if (!r || r->origin != foot_override_mission_hook || !r->ECX || !r->ESP
+        || !Features().hunt_retention_fix || !OfflineAIGame()) return 0;
     Address const foot = r->ECX;
     bool const is_human = IsHumanHouse(Read<Address>(foot, 0x21C));
 
@@ -2277,9 +2276,10 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFootOverrideMission(SyringeR
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTFootDockedRepair(SyringeRegisters *r) {
-    if (!r || r->origin != foot_docked_repair_hook || !Features().ai_unstuck_fix || !r->ECX || !OfflineAIGame())
-        return 0;
+    if (!r || r->origin != foot_docked_repair_hook || !r->ECX
+        || !Features().hunt_retention_fix || !OfflineAIGame()) return 0;
     Address const foot = r->ECX;
+    if (Read<Address>(foot, 0x5D4) != 0 || Read<Address>(foot, 0x34) != 0) return 0;
     // Hunt continues when arrival clears NavCom after the target dies.
     if (ShouldKeepHuntOnArrival(Read<int>(foot, 0xAC), Read<int>(foot, 0xB4))) {
         r->EAX = 0;
@@ -2289,9 +2289,10 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFootDockedRepair(SyringeRegi
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTUnitEnterIdle(SyringeRegisters *r) {
-    if (!r || r->origin != unit_enter_idle_hook || !Features().ai_unstuck_fix || !r->ESI || !OfflineAIGame())
-        return 0;
+    if (!r || r->origin != unit_enter_idle_hook || !r->ESI
+        || !Features().hunt_retention_fix || !OfflineAIGame()) return 0;
     Address const unit = r->ESI;
+    if (Read<Address>(unit, 0x5D4) != 0 || Read<Address>(unit, 0x34) != 0) return 0;
     bool const is_human = IsHumanHouse(Read<Address>(unit, 0x21C));
     auto const act = EvaluateUnitEnterIdle(Read<int>(unit, 0xAC), Read<int>(unit, 0xB0),
                                           Read<int>(unit, 0xB4), is_human);
@@ -2305,8 +2306,8 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTUnitEnterIdle(SyringeRegiste
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTBasicPathKeepHunt(SyringeRegisters *r) {
-    if (!r || r->origin != basic_path_keep_hunt_hook || !Features().ai_unstuck_fix || !r->EBP || !OfflineAIGame())
-        return 0;
+    if (!r || r->origin != basic_path_keep_hunt_hook || !r->EBP
+        || !Features().ai_unstuck_fix || !SkirmishAIGame()) return 0;
     Address const foot = r->EBP;
     // Hunt continues after Basic_Path fails if no other mission is queued.
     if (ShouldKeepHuntOnArrival(Read<int>(foot, 0xAC), Read<int>(foot, 0xB4))) return 0x004D41E5u;
@@ -2314,8 +2315,8 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTBasicPathKeepHunt(SyringeReg
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTTechnoGuardKeepHunt(SyringeRegisters *r) {
-    if (!r || r->origin != techno_guard_keep_hunt_hook || !Features().ai_unstuck_fix || !r->ESI || !OfflineAIGame())
-        return 0;
+    if (!r || r->origin != techno_guard_keep_hunt_hook || !r->ESI
+        || !Features().ai_unstuck_fix || !SkirmishAIGame()) return 0;
     Address const unit = r->ESI;
     if (!ShouldKeepHuntOnTechnoGuard(Read<int>(unit, 0xAC), Read<int>(unit, 0xB0),
                                      Read<Address>(unit, 0x2BC) != 0)) return 0;

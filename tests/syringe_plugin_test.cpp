@@ -639,7 +639,8 @@ void AntiStutterBudgetAndCache() {
     PluginSettings const defaults{};
     Require(!defaults.smooth_path_budget && defaults.enable_fast_syringe_hooks && defaults.enable_fast_regular_path,
             "smooth path budget or fast hook defaults changed");
-    Require(defaults.enable_ai_unstuck_fix, "AI unstuck fix disabled by default");
+    Require(!defaults.enable_ai_unstuck_fix, "AI unstuck fix enabled by default");
+    Require(defaults.enable_hunt_retention_fix, "Hunt retention fix disabled by default");
     Require(defaults.path_budget_us == 4000 && defaults.path_min_quota == 12, "path budget defaults changed");
     RetailPaths clears{};
     clears.fast_buffer_clear = defaults.EffectiveFastBufferClear();
@@ -3032,7 +3033,8 @@ void RetailBenchmark(const fs::path &path) {
             && original_paths.fast_radar && original_paths.fx_overdraw_dedup && original_paths.fast_alpha_shapes
             && original_paths.fast_vector_find && original_paths.fast_hier_path && original_paths.long_route_cache
             && original_paths.threat_bounds_fix && !original_paths.owner_check
-            && original_paths.fast_syringe_hooks && original_paths.fast_regular_path && original_paths.ai_unstuck_fix,
+            && original_paths.fast_syringe_hooks && original_paths.fast_regular_path
+            && !original_paths.ai_unstuck_fix && original_paths.hunt_retention_fix,
             "retail paths disabled");
     Require(hooked_paths.stable && hooked_paths.whole_loop && hooked_paths.sidebar
             && hooked_paths.dsurface_blit && hooked_paths.xsurface_blit && hooked_paths.xsurface_fill
@@ -3049,15 +3051,21 @@ void RetailBenchmark(const fs::path &path) {
             && hooked_paths.fast_radar && hooked_paths.fx_overdraw_dedup && hooked_paths.fast_alpha_shapes
             && hooked_paths.fast_vector_find && hooked_paths.fast_hier_path && hooked_paths.long_route_cache
             && hooked_paths.threat_bounds_fix && hooked_paths.fast_syringe_hooks && hooked_paths.fast_regular_path
-            && hooked_paths.ai_unstuck_fix,
+            && !hooked_paths.ai_unstuck_fix && hooked_paths.hunt_retention_fix,
             "installed Syringe hook bytes invalidated InspectRetail split hashes");
-    Require(original_paths.Mask() == 0x1FFFFDFFFFFDull && original_paths.Mask() == hooked_paths.Mask(),
+    Require(original_paths.Mask() == 0x2FFFFDFFFFFDull && original_paths.Mask() == hooked_paths.Mask(),
             "default retail feature mask changed after installing hooks");
     auto budgeted = defaults;
     budgeted.smooth_path_budget = true;
-    Require(inspect_cfg(budgeted, 0).Mask() == 0x1FFFFFFFFFFDull
-            && inspect_cfg(budgeted, 0, true).Mask() == 0x1FFFFFFFFFFDull,
+    Require(inspect_cfg(budgeted, 0).Mask() == 0x2FFFFFFFFFFDull
+            && inspect_cfg(budgeted, 0, true).Mask() == 0x2FFFFFFFFFFDull,
             "enabled smooth path budget changed the wrong retail features");
+    auto unstuck_cfg = defaults;
+    unstuck_cfg.enable_ai_unstuck_fix = true;
+    auto const unstuck_paths = inspect_cfg(unstuck_cfg, 0);
+    Require(unstuck_paths.ai_unstuck_fix && unstuck_paths.Mask() == 0x3FFFFDFFFFFDull
+            && inspect_cfg(unstuck_cfg, 0, true).Mask() == unstuck_paths.Mask(),
+            "enabled AI unstuck fix changed the wrong retail features");
     for (unsigned va : {0x5190DFu, infantry_draw_hook + 6u, 0x519291u})
         Require(inspect_cfg(defaults, va).Mask() == (original_paths.Mask() & ~(1ull << 18)),
                 "modified infantry code did not disable just the infantry draw hook");
@@ -3148,15 +3156,19 @@ void RetailBenchmark(const fs::path &path) {
                 "modified regular search did not disable just the fast regular path");
     }
     for (unsigned va = 0x4D8F40u; va < 0x4D8F45u; ++va)
-        Require(inspect_cfg(defaults, va, true).ai_unstuck_fix,
-                "Phobos OverrideMission hook disabled the AI unstuck fix");
-    for (unsigned va = 0x6E9443u; va <= 0x6E944Au; ++va)
-        Require(inspect_cfg(defaults, va, true).ai_unstuck_fix,
-                "Ares/Phobos TeamClass::AI hook disabled the AI unstuck fix");
-    for (unsigned va : {0x6E9146u, 0x6EA870u, 0x4B2E85u, 0x4B2EA9u, 0x4D415Cu,
-                        0x4D8F4Cu, 0x4DB9B9u, 0x5B3650u, 0x70F850u, 0x70F871u, 0x738D00u}) {
+        Require(inspect_cfg(defaults, va, true).hunt_retention_fix,
+                "Phobos OverrideMission hook disabled the Hunt retention fix");
+    for (unsigned va : {0x4D8F4Cu, 0x4DB9B9u, 0x5B3650u, 0x738D00u}) {
         auto const changed = inspect_cfg(defaults, va);
-        Require(!changed.ai_unstuck_fix && changed.Mask() == (original_paths.Mask() & ~(1ull << 44)),
+        Require(!changed.hunt_retention_fix && changed.Mask() == (original_paths.Mask() & ~(1ull << 45)),
+                "modified mission code did not disable just the Hunt retention fix");
+    }
+    for (unsigned va = 0x6E9443u; va <= 0x6E944Au; ++va)
+        Require(inspect_cfg(unstuck_cfg, va, true).ai_unstuck_fix,
+                "Ares/Phobos TeamClass::AI hook disabled the AI unstuck fix");
+    for (unsigned va : {0x6E9146u, 0x6EA870u, 0x4B2E85u, 0x4B2EA9u, 0x4D415Cu, 0x70F850u, 0x70F871u}) {
+        auto const changed = inspect_cfg(unstuck_cfg, va);
+        Require(!changed.ai_unstuck_fix && changed.Mask() == (unstuck_paths.Mask() & ~(1ull << 44)),
                 "modified team, drive or mission code did not disable just the AI unstuck fix");
     }
     for (unsigned va = 0x4FA2E0u; va < 0x4FA2E7u; ++va)
@@ -3447,8 +3459,10 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         expected.parallel_blit_queue = expected.fast_lasers = expected.fast_radar = expected.fx_overdraw_dedup = true;
         expected.fast_alpha_shapes = expected.fast_vector_find = true;
         expected.fast_hier_path = expected.long_route_cache = expected.threat_bounds_fix = true;
-        expected.fast_syringe_hooks = expected.fast_regular_path = expected.ai_unstuck_fix = true;
-        Require(expected.Mask() == 0x1FFFFDFFFFFDull && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
+        expected.fast_syringe_hooks = expected.fast_regular_path = true;
+        expected.ai_unstuck_fix = false;
+        expected.hunt_retention_fix = true;
+        Require(expected.Mask() == 0x2FFFFDFFFFFDull && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
                 "DLL MTSyringeInspectModule disabled retail gamemd.exe features");
         for (const auto &ext : external_dlls) {
             Require(fs::exists(ext), "external Syringe plugin DLL not found");
@@ -3493,7 +3507,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         check_gate(L"EnableFastWalkFix", 23);
         check_gate(L"EnableGroundFrameCache", 24, (1ull << 26) | (1ull << 27));
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableSmoothPathBudget", L"true", L".\\RA2MD.INI") != FALSE
-                && inspect_mod(mapped_base, disk_bytes) == 0x1FFFFFFFFFFDull,
+                && inspect_mod(mapped_base, disk_bytes) == 0x2FFFFFFFFFFDull,
                 "DLL MTSyringeInspectModule ignored the smooth path budget opt-in");
         fs::remove(L".\\RA2MD.INI");
         check_gate(L"EnableGroundSpiralFast", 26);
@@ -3514,7 +3528,11 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         check_gate(L"EnableThreatBoundsFix", 41);
         check_gate(L"EnableFastSyringeHooks", 42);
         check_gate(L"EnableFastRegularPath", 43);
-        check_gate(L"EnableAIUnstuckFix", 44);
+        Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableAIUnstuckFix", L"true", L".\\RA2MD.INI") != FALSE
+                && inspect_mod(mapped_base, disk_bytes) == 0x3FFFFDFFFFFDull,
+                "DLL MTSyringeInspectModule ignored the AI unstuck opt-in");
+        fs::remove(L".\\RA2MD.INI");
+        check_gate(L"EnableHuntRetentionFix", 45);
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"true", L".\\RA2MD.INI") != FALSE
                 && WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"false", L".\\RA2ModernMT.ini") != FALSE,
                 "arcing fix INI writes failed");
