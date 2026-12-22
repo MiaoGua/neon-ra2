@@ -246,6 +246,19 @@ using namespace ra2mt;
 
 namespace {
 
+constexpr bool HasTechnoDetachOffset(unsigned offset) {
+    return std::ranges::count(techno_detach_ptr_offsets, offset) == 1;
+}
+
+static_assert(HasTechnoDetachOffset(0x2C0u), "Ares ResetMindControl at 0x707B09 requires MindControlledBy");
+static_assert(HasTechnoDetachOffset(0x2DCu), "TechnoClass::Detach must check SlaveOwner");
+constexpr unsigned other_techno_detach_offsets[] = {
+    0x11Cu, 0x12Cu, 0x130u, 0x1CCu, 0x1D0u, 0x1D4u, 0x218u, 0x21Cu,
+    0x278u, 0x2A8u, 0x2ACu, 0x2B0u, 0x2B4u, 0x2B8u, 0x2C8u, 0x2CCu,
+    0x2D4u, 0x2E0u, 0x2E4u, 0x324u, 0x428u, 0x434u, 0x500u
+};
+static_assert(std::ranges::all_of(other_techno_detach_offsets, HasTechnoDetachOffset));
+
 void Require(bool ok, const char *message) {
     if (!ok) throw std::runtime_error(message);
 }

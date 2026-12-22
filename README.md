@@ -29,7 +29,7 @@
 - **每对象独立确定性随机数与深度空闲休眠**（`src/mt_world_opt.cpp`）：基于 `SplitMix64` 的每对象回合 RNG、深度 Idle Sleep 与共享弹体动画索引，大幅降低静止或待机单位的每帧轮询开销。
 
 ### 5. Ares 3.0 / Phobos / 心灵终结（Mental Omega 3.3.6）即装即用插件（`RA2ModernMT.dll`）
-- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.8.6**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **75 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，钩子覆盖的原版指令不含相对调用或分支。
+- x86 构建生成独立的 Syringe 插件 **`RA2ModernMT.dll` v1.8.7**（静态 `/MT`），适用于依赖原版 32 位 `gamemd.exe` 地址的 Mod。插件共 **75 个钩子**，选址避开 Ares 3.0、Phobos 和 MOTrainer 的钩子，钩子覆盖的原版指令不含相对调用或分支。
 - **解压即用**。直接将 `RA2ModernMT.dll`、`RA2ModernMT.dll.inj` 与可选的 `RA2ModernMT.ini` 解压到**原版心灵终结根目录**即可通过 `MentalOmegaClient.exe` 自动加载，无需修改 `RA2MO.ini` 或 `ddraw.ini`。默认启用的 `EnableAutoMultiCore=true` 会解除 `cnc-ddraw` 单核锁并开启 1 ms Windows 高精度定时器。
 - **通用 Syringe 跳板优化**（`EnableFastSyringeHooks=true`）默认开启。插件识别标准 Syringe 跳板链，按原顺序调用钩子，用普通指令保存寄存器和捕获算术标志，避开 `PUSHAD`、`PUSHFD`、`POPFD` 和 `POPAD` 的微码开销。对于始终跳转到固定地址的钩子，插件直接跳到目标地址，省去跳板调用。
 - **已内置性能优化与原版顽疾修复**（均可在 `RA2ModernMT.ini` 中独立开关，原生 `neon-ra2` 引擎亦同步修复）：
@@ -53,6 +53,7 @@
   - **SSE2 指针查找**（`EnableFastVectorFind`）默认随 `EnableMultithreadedCombat` 开启。`DynamicVectorClass<AbstractClass *>::ID`（`0x4E0550`）每次比较 8 个指针，末尾不足 8 个时逐个比较。返回首个匹配项的下标，未找到时返回 `-1`。
   - **动画解绑加速**（`EnableDetachAnimFast`）由 `MTDetachAnimFast`（`0x725A2E`）独立串行扫描 `AnimPtrTracker`，提前 4 项预取动画数据，用 SSE2 检查建筑的动画槽，并检查其余动画引用。跳过未引用目标动画的建筑，仅在调用 `Detach` 后重新读取列表长度和存储地址。
   - **对象解绑并行预筛**（`EnableDetachObjectFast`）依赖 `EnableSyringeDetachBulletFast`。`ObjectPtrTracker` 达到 2,048 项时可由多个工作线程并行预筛。主线程按原顺序调用 `Detach`，列表长度或存储地址变化时恢复串行筛选。
+    - 从 v1.8.7 起，`ObjectNeedsDetach` 也会检查 `MindControlledBy`（`0x2C0`）和 `SlaveOwner`（`0x2DC`）。当心灵控制者失效时，预筛会保留受控单位的 `Detach` 回调，让 Ares 的 `ResetMindControl` 钩子（`0x707B09`）和 Phobos 清理心灵控制关系。
   - **与 `MOTrainer.dll` 兼容的对象预筛**始终保留弹体的 `BulletClass::Detach` 回调，让 `MOTrainer.dll` 在 `0x4684F7` 处理失效的导弹指针。`ParticleSystemClass` 快速解绑优先通知来源对象，来源为空时只通知持有该粒子系统的单位或建筑。
   - 2,048 槽单位与弹体体素姿态缓存、并行 `DSurface`/`XSurface` 位块传输与填充、离地判断加速（`MTInfantryDrawFast`）、高密度子母弹/冲击波渲染与对象解绑加速。
   - **突破大部队操作与框选上限**：解除 `OutList`（128）每帧指令丢弃上限与 `Tactical::SelectableObjects`（500 → 32,768）同屏框选上限（`EnableUnlimitedControl` / `EnableUnlimitedSelect`）。

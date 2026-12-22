@@ -3068,11 +3068,9 @@ bool ObjectNeedsDetach(Address obj, Address target, unsigned rtti, bool all) {
         if (all && Read<Address>(obj, 0x118)) return true;
         if (Read<unsigned char>(obj, 0x1D8) || Read<Address>(obj, 0x274) || Read<Address>(obj, 0x294)
             || Read<Address>(obj, 0x2BC) || Read<Address>(obj, 0x2D0)) return true;
-        if (matches(0x11C) || matches(0x12C) || matches(0x130) || matches(0x1CC) || matches(0x1D0)
-            || matches(0x1D4) || matches(0x218) || matches(0x21C) || matches(0x278) || matches(0x2A8)
-            || matches(0x2AC) || matches(0x2B0) || matches(0x2B4) || matches(0x2B8) || matches(0x2C8)
-            || matches(0x2CC) || matches(0x2D4) || matches(0x2E0) || matches(0x2E4) || matches(0x324)
-            || matches(0x428) || matches(0x434) || matches(0x500)) return true;
+        for (unsigned off : techno_detach_ptr_offsets) {
+            if (matches(off)) return true;
+        }
         for (unsigned slot = 0; slot < 8; ++slot) {
             if (matches(0x304u + slot * 4u)) return true;
         }

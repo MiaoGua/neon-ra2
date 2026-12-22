@@ -144,6 +144,12 @@ inline constexpr std::uint32_t techno_guard_keep_hunt_hook = 0x70F86Bu;
 inline constexpr std::uint32_t retail_image_base = 0x00400000;
 inline constexpr std::uint32_t retail_min_image_size = 0x00793000;
 
+inline constexpr unsigned techno_detach_ptr_offsets[] = {
+    0x11Cu, 0x12Cu, 0x130u, 0x1CCu, 0x1D0u, 0x1D4u, 0x218u, 0x21Cu,
+    0x278u, 0x2A8u, 0x2ACu, 0x2B0u, 0x2B4u, 0x2B8u, 0x2C0u, 0x2C8u,
+    0x2CCu, 0x2D4u, 0x2DCu, 0x2E0u, 0x2E4u, 0x324u, 0x428u, 0x434u, 0x500u
+};
+
 inline constexpr std::size_t parallel_min_bytes = 256u * 1024u;
 inline constexpr int layer_sort_parallel_min = 1024;
 
