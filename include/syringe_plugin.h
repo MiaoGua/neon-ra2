@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,8 @@
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
+#include <memory>
+#include <new>
 #include <optional>
 #include <vector>
 
@@ -157,6 +160,15 @@ inline constexpr int layer_sort_parallel_min = 1024;
 
 inline constexpr unsigned syringe_block_size = 0x21u;
 inline constexpr unsigned fast_syringe_stub_offset = 0x100u;
+
+inline std::uint32_t Fnv1aSpan(const std::uint8_t *data, std::size_t len,
+                              std::uint32_t hash = 0x811C9DC5u) noexcept {
+    for (std::size_t i = 0; i < len; ++i) {
+        hash ^= data[i];
+        hash *= 0x01000193u;
+    }
+    return hash;
+}
 
 inline bool StartsWithFlagConsumer(const std::uint8_t *code) {
     if (!code) return false;
@@ -324,6 +336,107 @@ inline std::size_t EmitFtolSse3(std::uint8_t *dst) {
     return sizeof(code);
 }
 
+// Flat cells return the signed base height; ramps retain the original point argument.
+inline std::size_t EmitCellGetHeightInPlace(std::uint8_t *dst, std::uint32_t site_va, std::uint32_t slow_va) {
+    static constexpr std::uint8_t body[] = {
+        0x80, 0xB9, 0x1C, 0x01, 0x00, 0x00, 0x00, 0x75, 0x11,
+        0x0F, 0xBE, 0x81, 0x1B, 0x01, 0x00, 0x00,
+        0x0F, 0xAF, 0x05, 0xC0, 0xE7, 0x89, 0x00, 0xC2, 0x04, 0x00
+    };
+    static_assert(sizeof(body) + 5 == 31);
+    return syringe_detail::EmitWithJump(dst, site_va, body, slow_va);
+}
+
+// Flat cells return Z minus terrain and bridge height. Every fallback receives the original this in ECX.
+inline std::size_t EmitObjectGetHeightInPlace(std::uint8_t *dst, std::uint32_t site_va, std::uint32_t slow_va) {
+    if (!dst) return 0;
+    // EAX holds this + 127; a nonzero (X | Y) >> 17 rejects either coordinate.
+    static constexpr std::uint8_t bounds[] = {
+        0x8D, 0x41, 0x7F, 0x8B, 0x48, 0x1D, 0x8B, 0x50, 0x21,
+        0x09, 0xD1, 0xC1, 0xE9, 0x11, 0x75, 0x00
+    };
+    // EDX indexes the map as (Y & ~255) * 2 | (X >> 8).
+    static constexpr std::uint8_t map[] = {
+        0x30, 0xD2, 0x01, 0xD2, 0x66, 0x0B, 0x50, 0x1E,
+        0x8B, 0x0D, 0x24, 0xF9, 0x87, 0x00, 0xE3, 0x00
+    };
+    static constexpr std::uint8_t cell[] = {0x8B, 0x0C, 0x91, 0xE3, 0x00};
+    static constexpr std::uint8_t ramp[] = {0x8B, 0x91, 0x1B, 0x01, 0x00, 0x00, 0x84, 0xF6, 0x75, 0x00};
+    // DL is signed height and DH is zero on the flat path.
+    static constexpr std::uint8_t ground[] = {
+        0x0F, 0xBE, 0xCA, 0x0F, 0xAF, 0x0D, 0xC0, 0xE7, 0x89, 0x00,
+        0x38, 0x70, 0x0D, 0x8B, 0x40, 0x25, 0x74, 0x00
+    };
+    static constexpr std::uint8_t bridge[] = {0x2B, 0x05, 0xBC, 0x13, 0xAC, 0x00};
+    static constexpr std::uint8_t done[] = {0x2B, 0xC1, 0xC3};
+    static constexpr std::uint8_t slow[] = {0x8D, 0x48, 0x81, 0xE9};
+    constexpr auto size = sizeof(bounds) + sizeof(map) + sizeof(cell) + sizeof(ramp) + sizeof(ground)
+        + sizeof(bridge) + sizeof(done) + sizeof(slow) + 4;
+    static_assert(size <= 82);
+    std::size_t pos = 0;
+    auto emit = [&]<std::size_t N>(const std::uint8_t (&bytes)[N]) {
+        std::memcpy(dst + pos, bytes, N);
+        pos += N;
+        return pos;
+    };
+    auto bind = [&](std::size_t after) {
+        assert(pos >= after && pos - after <= 127);
+        dst[after - 1] = static_cast<std::uint8_t>(pos - after);
+    };
+    auto const outside = emit(bounds);
+    auto const no_map = emit(map);
+    auto const no_cell = emit(cell);
+    auto const on_ramp = emit(ramp);
+    auto const no_bridge = emit(ground);
+    emit(bridge);
+    bind(no_bridge);
+    emit(done);
+    bind(outside);
+    bind(no_map);
+    bind(no_cell);
+    bind(on_ramp);
+    emit(slow);
+    assert(pos + 4 == size);
+    syringe_detail::Store32(dst + pos, slow_va - (site_va + static_cast<std::uint32_t>(size)));
+    return size;
+}
+
+// Possible rounding carries and exponents outside the normal float range use the retail conversion.
+inline std::size_t EmitFastSqrtInPlace(std::uint8_t *dst, std::uint32_t site_va, std::uint32_t fallback_va) {
+    if (!dst) return 0;
+    static constexpr std::uint8_t carry_check[] = {
+        0x8B, 0x44, 0x24, 0x08, 0x25, 0xFF, 0xFF, 0xFF, 0x7F,
+        0x8B, 0xC8, 0x83, 0xE1, 0x7F, 0x83, 0xF9, 0x7F, 0x74, 0x00
+    };
+    static constexpr std::uint8_t exponent_check[] = {
+        0x8B, 0xC8, 0xC1, 0xE8, 0x14, 0x2D, 0x81, 0x03, 0x00, 0x00,
+        0x3D, 0xFE, 0x00, 0x00, 0x00, 0x73, 0x00
+    };
+    static constexpr std::uint8_t lookup[] = {
+        0x83, 0xE8, 0x7E, 0xC1, 0xE9, 0x07, 0x81, 0xE1, 0xFF, 0x1F, 0x00, 0x00,
+        0xA8, 0x01, 0x74, 0x06, 0x81, 0xC9, 0x00, 0x20, 0x00, 0x00,
+        0xD1, 0xF8, 0x83, 0xC0, 0x7F, 0x8B, 0x0C, 0x8D, 0xBC, 0x50, 0x86, 0x00,
+        0xC1, 0xE0, 0x17, 0x03, 0xC8, 0x89, 0x4C, 0x24, 0x04, 0xD9, 0x44, 0x24, 0x04, 0xC3
+    };
+    static_assert(sizeof(carry_check) + sizeof(exponent_check) + sizeof(lookup) + 5 <= 105);
+    std::size_t p = 0;
+    auto emit = [&]<std::size_t N>(const std::uint8_t (&bytes)[N]) {
+        std::memcpy(dst + p, bytes, N);
+        p += N;
+    };
+    emit(carry_check);
+    auto const je = p - 1;
+    emit(exponent_check);
+    auto const jae = p - 1;
+    emit(lookup);
+    auto const slow = p;
+    dst[je] = static_cast<std::uint8_t>(slow - (je + 1));
+    dst[jae] = static_cast<std::uint8_t>(slow - (jae + 1));
+    dst[p++] = 0xE9;
+    syringe_detail::Store32(dst + p, fallback_va - (site_va + static_cast<std::uint32_t>(p) + 4u));
+    return p + 4;
+}
+
 // Pass EBP and the original ESP to the spotlight dispatcher, then resume drawing.
 inline std::size_t EmitSpotLightTrampoline(std::uint8_t *dst, std::uint32_t dst_va,
                                            std::uint32_t dispatch_va, std::uint32_t resume_va) {
@@ -343,6 +456,52 @@ inline std::int32_t ClampDist2DSq(std::int32_t dx, std::int32_t dy) noexcept {
     std::uint64_t const u = static_cast<std::uint64_t>(std::int64_t(dx) * dx)
         + static_cast<std::uint64_t>(std::int64_t(dy) * dy);
     return u > 0x7FFFFFFFULL ? INT32_MAX : static_cast<std::int32_t>(u);
+}
+
+inline bool IsEliteFloatBits(std::uint32_t float_bits) noexcept {
+    return static_cast<std::uint32_t>(float_bits - 0x40000000u) <= 0x3F800000u;
+}
+
+inline bool IsOutOfRange2DSafe(std::int32_t cx, std::int32_t cy, std::int32_t sx, std::int32_t sy,
+                               std::int32_t max_range) noexcept {
+    auto const dx = static_cast<std::uint64_t>(std::abs(std::int64_t(cx) - sx));
+    auto const dy = static_cast<std::uint64_t>(std::abs(std::int64_t(cy) - sy));
+    auto const dx_sq = dx * dx;
+    auto const sq = dx_sq + dy * dy;
+    auto const range = static_cast<std::uint32_t>(max_range);
+    std::uint64_t const r_safe = range + (range >> 12) + 2u;
+    // A squared distance that overflows 64 bits exceeds every positive padded range.
+    return (max_range > 0) & ((sq < dx_sq) | (sq > r_safe * r_safe));
+}
+
+inline std::int32_t MatchLocoInterfaceSse2(void *self, const std::uint32_t *riid, bool allow_piggyback,
+                                           void **out_obj) noexcept {
+    constexpr auto no_interface = static_cast<std::int32_t>(0x80004002u);
+    if (!out_obj) return no_interface;
+    void *p = nullptr;
+    if (self && riid) {
+        __m128i const iid = _mm_loadu_si128(reinterpret_cast<const __m128i *>(riid));
+        auto const mask = [iid](__m128i target) {
+            return _mm_movemask_epi8(_mm_cmpeq_epi32(iid, target));
+        };
+        constexpr int tail = static_cast<int>(0xD1AFDD24u);
+        __m128i const locomotion = _mm_setr_epi32(0x070F3290, 0x11D19841, static_cast<int>(0xA00009B7u), tail);
+        __m128i const piggyback = _mm_setr_epi32(static_cast<int>(0x92FEA800u), 0x11D1A184,
+                                                 static_cast<int>(0xA0000AB7u), tail);
+        __m128i const com = _mm_setr_epi32(0, 0, 0x000000C0, 0x46000000);
+        auto *const base = static_cast<std::uint8_t *>(self);
+        if (mask(locomotion) == 0xFFFF) {
+            p = base + 4;
+        } else if (allow_piggyback && mask(piggyback) == 0xFFFF) {
+            p = base + 0x18;
+        } else if ((mask(com) & 0xFFF0) == 0xFFF0) {
+            int const first = _mm_cvtsi128_si32(iid);
+            if (first == 0) p = base + 4;
+            else if (first == 0x109 || first == 0x10C) p = self;
+        }
+    }
+    *out_obj = p;
+    return p ? 0 : no_interface;
 }
 
 inline bool RetailFileIdentity(std::uint32_t stamp, std::uint64_t size) {
@@ -792,6 +951,30 @@ inline bool ShouldPreserveSuspendedRetaliation(int new_mission, int cur_mission,
         && (is_human ? sus_mission == 15 : sus_mission != 1);
 }
 
+struct TaskForceSlot {
+    std::int32_t amount;
+    std::uint32_t type;
+};
+
+// The first slot matching the unit type decides capacity, even if later slots have the same type.
+inline bool CanUnitPassRecruitPreFilter(
+    std::uint32_t unit_owner, std::uint32_t team_owner, bool is_aircraft,
+    std::uint32_t unit_type, std::uint32_t wanted_type, std::uint32_t cur_team, std::uint32_t team,
+    bool alive, std::int32_t health, bool in_scenario_init, bool in_limbo,
+    bool recruitable, bool recruitable_override, std::int32_t cur_team_priority, std::int32_t team_priority,
+    std::uint32_t blocked_or, const TaskForceSlot *slots, const std::int32_t *team_counts,
+    std::int32_t num_entries) noexcept {
+    if (unit_owner != team_owner || (is_aircraft && unit_type != wanted_type) || cur_team == team) return false;
+    if (!alive || health == 0 || (!in_scenario_init && in_limbo)) return false;
+    if (!recruitable && !recruitable_override) return false;
+    if (cur_team != 0 && cur_team_priority >= team_priority) return false;
+    if (blocked_or != 0 || !slots || !team_counts) return false;
+    for (std::int32_t k = 0; k < num_entries; ++k) {
+        if (slots[k].type == unit_type) return team_counts[k] < slots[k].amount;
+    }
+    return false;
+}
+
 enum class TeamUnstuckAction { None, ForceActive, DropStragglerAndResume, UnjamChokepoint, ClearUnreachableTarget };
 
 struct TeamSnapshot {
@@ -1080,8 +1263,8 @@ inline double FastMathAtan2Retail(double y_d, double x_d, float scale, const flo
         if (y == 0.0f) return 0.0;
         return y > 0.0f ? static_cast<double>(half_pi) : static_cast<double>(neg_half_pi);
     }
-    double const scaled = std::fabs((static_cast<double>(y) / static_cast<double>(x)) / static_cast<double>(scale));
-    double res = scaled < 4097.0 ? static_cast<double>(atan_table[static_cast<int>(scaled)]) : static_cast<double>(half_pi);
+    float const ratio = std::fabs(y / x) * (1.0f / scale);
+    double res = ratio < 4097.0f ? double(atan_table[static_cast<int>(ratio)]) : double(half_pi);
     if (x < 0.0f) res = pi - res;
     if (y < 0.0f) res = -res;
     return res;
@@ -1190,9 +1373,11 @@ public:
         if (size_ >= MaxNodes) return;
         if (items_.empty()) Clear();
         int pos = ++size_;
-        while (pos > 1 && score < items_[pos / 2].score) {
-            items_[pos] = items_[pos / 2];
-            pos /= 2;
+        while (pos > 1) {
+            int const parent = pos / 2;
+            if (!(score < items_[parent].score)) break;
+            items_[pos] = items_[parent];
+            pos = parent;
         }
         items_[pos] = {score, idx};
     }
@@ -1415,6 +1600,173 @@ private:
 
 static constexpr short AdjacentCellDx[8] = {0, 1, 1, 1, 0, -1, -1, -1};
 static constexpr short AdjacentCellDy[8] = {-1, -1, 0, 1, 1, 1, 0, -1};
+
+struct FlowFieldKey {
+    std::int16_t goal_bx, goal_by, base_height;
+    std::uint16_t land_mask;
+    std::uint32_t allies;
+    std::uint8_t coarse_shift = 2;
+    bool operator==(const FlowFieldKey &) const = default;
+};
+
+class FlowFieldCache {
+public:
+    static constexpr int Window = 112, Half = Window / 2, Cells = Window * Window;
+    static constexpr int Buckets = 16, MaxDist = 140, MaxMoves = 48;
+    static constexpr int NumSlots = 64, TriggerHits = 2, HitWindow = 24, TtlFrames = 24;
+
+private:
+    struct Slot {
+        FlowFieldKey key{};
+        std::uint64_t epoch = 0;
+        int first_hit_frame = -1, built_frame = -1, last_used_frame = -1, hits = 0;
+        int origin_x = 0, origin_y = 0;
+        std::vector<std::uint16_t> dist;
+        std::vector<std::uint8_t> next_dir;
+
+        int Index(int x, int y) const {
+            auto const dx = static_cast<unsigned>(x) - static_cast<unsigned>(origin_x);
+            auto const dy = static_cast<unsigned>(y) - static_cast<unsigned>(origin_y);
+            if (dx >= Window || dy >= Window) return -1;
+            return static_cast<int>(dy * Window + dx);
+        }
+    };
+    struct Storage {
+        std::array<Slot, NumSlots> slots;
+        std::vector<std::uint8_t> cost_cache_;
+        std::array<std::vector<int>, Buckets> buckets_;
+    };
+    std::unique_ptr<Storage> storage_;
+
+    Slot &Lookup(const FlowFieldKey &key, std::uint64_t epoch, int frame) {
+        if (!storage_) storage_ = std::make_unique<Storage>();
+        Slot *victim = &storage_->slots.front();
+        for (auto &s : storage_->slots) {
+            if (s.last_used_frame >= 0) {
+                bool const stale = s.built_frame < 0 ? frame - s.first_hit_frame > HitWindow
+                                                    : frame - s.built_frame > TtlFrames;
+                if (s.epoch != epoch || frame < s.last_used_frame || stale) {
+                    s.last_used_frame = -1;
+                } else if (s.key == key) {
+                    s.last_used_frame = frame;
+                    return s;
+                }
+            }
+            if (s.last_used_frame < victim->last_used_frame) victim = &s;
+        }
+        victim->key = key;
+        victim->epoch = epoch;
+        victim->first_hit_frame = victim->last_used_frame = frame;
+        victim->built_frame = -1;
+        victim->hits = 0;
+        int const shift = key.coarse_shift;
+        int const block_size = 1 << shift;
+        int const center_x = (key.goal_bx << shift) + (block_size >> 1);
+        int const center_y = (key.goal_by << shift) + (block_size >> 1);
+        victim->origin_x = center_x - Half;
+        victim->origin_y = center_y - Half;
+        return *victim;
+    }
+
+    template<class EvalCost>
+    void Build(Slot &s, int target, EvalCost &eval_cost) {
+        s.dist.assign(Cells, 0xFFFFu);
+        s.next_dir.assign(Cells, 0xFFu);
+        auto &cost_cache = storage_->cost_cache_;
+        cost_cache.assign(Cells, 0xFFu);
+        auto cost = [&](int i, int x, int y) {
+            auto &c = cost_cache[i];
+            if (c == 0xFFu) {
+                int const value = eval_cost(s.origin_x + x, s.origin_y + y);
+                c = static_cast<std::uint8_t>(value > 0 && value < Buckets ? value : 0);
+            }
+            return int(c);
+        };
+        auto &buckets = storage_->buckets_;
+        for (auto &bucket : buckets) {
+            bucket.clear();
+            bucket.reserve(512);
+        }
+        auto enqueue = [&](int i, int d) {
+            s.dist[i] = static_cast<std::uint16_t>(d);
+            buckets[d & (Buckets - 1)].push_back(i);
+        };
+        // The exact destination always attracts paths; both block sizes share only the passable 4x4 core.
+        enqueue(target, 0);
+        for (int y = Half - 2; y < Half + 2; ++y) {
+            for (int x = Half - 2; x < Half + 2; ++x) {
+                int const i = y * Window + x;
+                if (i != target && cost(i, x, y) > 0) enqueue(i, 0);
+            }
+        }
+        for (int d = 0; d <= MaxDist; ++d) {
+            auto &bucket = buckets[d & (Buckets - 1)];
+            for (int const u : bucket) {
+                int const ux = u % Window, uy = u / Window;
+                for (int face = 0; face < 8; ++face) {
+                    int const vx = ux + AdjacentCellDx[face], vy = uy + AdjacentCellDy[face];
+                    if (static_cast<unsigned>(vx) >= Window || static_cast<unsigned>(vy) >= Window) continue;
+                    int const v = vy * Window + vx;
+                    // With a fixed cost per cell and ascending distances, the first queued distance is final.
+                    if (s.dist[v] != 0xFFFFu) continue;
+                    int const c = cost(v, vx, vy);
+                    int const nd = d + c;
+                    if (!c || nd > MaxDist) continue;
+                    enqueue(v, nd);
+                    s.next_dir[v] = static_cast<std::uint8_t>((face + 4) & 7);
+                }
+            }
+            bucket.clear();
+        }
+    }
+
+    struct AllowAnyStep {
+        bool operator()(int, int) const { return true; }
+    };
+
+public:
+    template<class EvalCost, class CheckTail = AllowAnyStep>
+    bool TryBuildOrTrace(const FlowFieldKey &key, std::uint64_t epoch, int frame,
+                         int from_x, int from_y, int to_x, int to_y, EvalCost eval_cost,
+                         int *out_moves, int max_moves, int &out_steps, int &out_cost, CheckTail check_tail = {}) {
+        out_steps = out_cost = 0;
+        if (!out_moves || max_moves <= 0 || frame < 0) return false;
+        if (key.coarse_shift != 2 && key.coarse_shift != 3) return false;
+        try {
+            auto &s = Lookup(key, epoch, frame);
+            int const start = s.Index(from_x, from_y), target = s.Index(to_x, to_y);
+            if (start < 0 || target < 0) return false;
+            if (s.built_frame < 0) {
+                if (++s.hits < TriggerHits) return false;
+                Build(s, target, eval_cost);
+                s.built_frame = frame;
+            }
+            if (s.dist[start] == 0xFFFFu || s.next_dir[start] >= 8) return false;
+            int cur = start, steps = 0;
+            int const limit = std::min(max_moves, MaxMoves);
+            int moves[MaxMoves];
+            while (steps < limit && cur != target) {
+                int const dir = s.next_dir[cur];
+                if (dir >= 8) break;
+                from_x += AdjacentCellDx[dir];
+                from_y += AdjacentCellDy[dir];
+                int const next = s.Index(from_x, from_y);
+                if (next < 0 || s.dist[next] >= s.dist[cur]) return false;
+                if (steps < 2 ? eval_cost(from_x, from_y) <= 0 : !check_tail(from_x, from_y)) return false;
+                moves[steps++] = dir;
+                cur = next;
+                if (!s.dist[cur]) break;
+            }
+            if (!steps) return false;
+            std::copy_n(moves, steps, out_moves);
+            out_steps = steps;
+            out_cost = std::max<int>(1, s.dist[start]);
+            return true;
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
+    }
+};
 
 struct LongRouteEntry {
     std::uintptr_t unit = 0, navcom = 0, house = 0;
@@ -3273,7 +3625,9 @@ struct BlitCmd {
 class ParallelBlitQueue {
     static constexpr std::size_t ScratchLimit = 16u * 1024u * 1024u;
     std::vector<BlitCmd> cmds_;
-    std::vector<unsigned char> scratch_;
+    std::unique_ptr<unsigned char[]> scratch_buf_;
+    std::size_t scratch_cap_ = 0;
+    std::size_t scratch_size_ = 0;
     unsigned char *base_ = nullptr;
     std::uintptr_t target_surface_ = 0;
     int height_ = 0, stride_ = 0, min_y_ = 0, max_y_ = 0;
@@ -3281,7 +3635,7 @@ class ParallelBlitQueue {
 
     void Clear() {
         cmds_.clear();
-        scratch_.clear();
+        scratch_size_ = 0;
         min_y_ = height_;
         max_y_ = 0;
     }
@@ -3404,14 +3758,20 @@ public:
     bool EnqueueBit(BlitCmd cmd, const unsigned char *src, int src_stride) {
         if (!src || cmd.op >= BlitOp::RleTransXlat || !FitsRow(cmd)) return false;
         auto const width = std::size_t(cmd.width);
-        auto const offset = scratch_.size();
-        if (std::size_t(cmd.height) > (ScratchLimit - offset) / width) return false;
-        try {
-            scratch_.resize(offset + width * cmd.height);
-        } catch (...) {
-            return false;
+        if (std::size_t(cmd.height) > (ScratchLimit - scratch_size_) / width) return false;
+        auto const offset = scratch_size_;
+        auto const need = scratch_size_ + width * cmd.height;
+        if (need > scratch_cap_) {
+            std::size_t new_cap = scratch_cap_ ? scratch_cap_ : 1024u * 1024u;
+            while (new_cap < need) new_cap = std::min(new_cap * 2, ScratchLimit);
+            std::unique_ptr<unsigned char[]> grown(new (std::nothrow) unsigned char[new_cap]);
+            if (!grown) return false;
+            if (scratch_size_) std::memcpy(grown.get(), scratch_buf_.get(), scratch_size_);
+            scratch_buf_.swap(grown);
+            scratch_cap_ = new_cap;
         }
-        auto *out = scratch_.data() + offset;
+        scratch_size_ = need;
+        auto *out = scratch_buf_.get() + offset;
         if (src_stride == cmd.width) {
             std::memcpy(out, src, width * cmd.height);
         } else {
@@ -3425,7 +3785,7 @@ public:
         cmd.scratch_offset = offset;
         cmd.sstride = cmd.width;
         if (Push(cmd)) return true;
-        scratch_.resize(offset);
+        scratch_size_ = offset;
         return false;
     }
 
@@ -3438,7 +3798,7 @@ public:
     void ExecuteCmdRange(const BlitCmd &cmd, int ry0, int ry1) const {
         if (ry0 < 0 || ry0 >= ry1 || ry1 > cmd.height) return;
         BlitCmd c = cmd;
-        if (c.copied_bit) c.sbuffer = scratch_.data() + c.scratch_offset;
+        if (c.copied_bit) c.sbuffer = scratch_buf_.get() + c.scratch_offset;
         for (int y = 0; y < ry0; ++y) Advance(c);
         int const n = c.width, skip = c.leadskip;
         auto const *xlat = c.xlat;
@@ -4169,17 +4529,40 @@ public:
     }
 };
 
+inline void Sse2CopyKey0_8_Span(std::uint8_t *dst, const std::uint8_t *src, int length) noexcept {
+    int i = 0;
+    for (; length - i >= 16; i += 16) {
+        __m128i const v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i));
+        __m128i const zmask = _mm_cmpeq_epi8(v, _mm_setzero_si128());
+        int const zbits = _mm_movemask_epi8(zmask);
+        if (zbits == 0xFFFF) continue;
+        auto *d = reinterpret_cast<__m128i *>(dst + i);
+        if (!zbits) _mm_storeu_si128(d, v);
+        else _mm_storeu_si128(d, blit_detail::Select8(zmask, _mm_loadu_si128(d), v));
+    }
+    for (; i < length; ++i) {
+        if (src[i]) dst[i] = src[i];
+    }
+}
+
 // Decoded 8-bit RLE voxel poses are invalidated by epoch changes or arena rollback.
 class VoxelPoseCache {
     struct Pose {
         const unsigned char *packed = nullptr;
+        const unsigned char *translator = nullptr;
         int width = 0, height = 0;
         std::uint64_t epoch = 0;
         std::vector<unsigned char> decoded;
         std::vector<std::uint16_t> row_x0, row_x1;
     };
-    static constexpr unsigned Slots = 2048;
-    std::array<Pose, Slots> poses_{};
+    struct TranslatorInfo {
+        const unsigned char *translator = nullptr;
+        bool zero_free = false;
+    };
+    std::vector<std::array<Pose, 2>> sets_;
+    std::vector<std::uint8_t> next_way_;
+    std::array<TranslatorInfo, 16> translators_{};
+    unsigned next_translator_ = 0;
     std::uint64_t generation_ = 1;
     std::uint64_t last_external_epoch_ = 0;
     bool has_external_epoch_ = false;
@@ -4195,6 +4578,8 @@ class VoxelPoseCache {
 public:
     void Reset(std::uint64_t external_epoch = 0) noexcept {
         ++generation_;
+        translators_.fill({});
+        next_translator_ = 0;
         if (external_epoch != 0) {
             last_external_epoch_ = external_epoch;
             has_external_epoch_ = true;
@@ -4213,19 +4598,55 @@ public:
         if (buf != last_buf_ || (last_cur_ && cur < last_cur_)) {
             if (last_buf_ != nullptr) invalidate = true;
         }
-        if (invalidate) ++generation_;
+        if (invalidate) Reset();
         last_buf_ = buf;
         last_cur_ = cur;
     }
 
 private:
-    const Pose *DecodePose(const unsigned char *packed, const unsigned char *arena_end, int width, int height) {
+    bool TranslatorZeroFree(const unsigned char *translator) noexcept {
+        for (auto const &entry : translators_) {
+            if (entry.translator == translator) return entry.zero_free;
+            if (!entry.translator) break;
+        }
+        auto &entry = translators_[next_translator_];
+        next_translator_ = (next_translator_ + 1u) & 15u;
+        entry = {translator, false};
+        for (int i = 1; i < 256; ++i) {
+            if (translator[i] == 0) return false;
+        }
+        entry.zero_free = true;
+        return true;
+    }
+
+    const Pose *DecodePose(const unsigned char *packed, const unsigned char *arena_end, int width, int height,
+                           const unsigned char *remap_on_decode) {
         if (!packed || width <= 0 || height <= 0 || std::uint64_t(width) * height > 65536u) return nullptr;
         if (arena_end && packed >= arena_end) return nullptr;
+        if (sets_.empty() || next_way_.empty()) {
+            try {
+                sets_.resize(2048);
+                next_way_.resize(2048);
+            } catch (...) {
+                return nullptr;
+            }
+        }
         auto const key = reinterpret_cast<std::uintptr_t>(packed);
-        Pose &pose = poses_[((key >> 4) ^ (key >> 14)) % poses_.size()];
-        if (pose.epoch == generation_ && pose.packed == packed && pose.width == width && pose.height == height
-            && !pose.decoded.empty()) return &pose;
+        auto const palette = reinterpret_cast<std::uintptr_t>(remap_on_decode);
+        auto const hash = (key >> 4) ^ (key >> 14) ^ (palette >> 8) ^ (palette >> 19);
+        auto const set = hash & 2047u;
+        auto &ways = sets_[set];
+        unsigned way = next_way_[set];
+        for (unsigned i = 0; i < 2; ++i) {
+            auto const &pose = ways[i];
+            if (pose.epoch == generation_ && pose.packed == packed && pose.translator == remap_on_decode
+                && pose.width == width && pose.height == height && !pose.decoded.empty()) {
+                next_way_[set] = i == 0;
+                return &pose;
+            }
+            if (pose.epoch != generation_ || pose.decoded.empty()) way = i;
+        }
+        Pose &pose = ways[way];
 
         auto fail = [&pose]() -> const Pose * {
             pose.packed = nullptr;
@@ -4256,7 +4677,7 @@ private:
                 unsigned char const val = *in++;
                 if (val) {
                     if (x1 == 0) x0 = x;
-                    out[x++] = val;
+                    out[x++] = remap_on_decode ? remap_on_decode[val] : val;
                     x1 = x;
                 } else {
                     if (in == end || *in == 0) return fail();
@@ -4268,7 +4689,9 @@ private:
             out += width;
             row = end;
         }
+        next_way_[set] = way == 0;
         pose.packed = packed;
+        pose.translator = remap_on_decode;
         pose.width = width;
         pose.height = height;
         pose.epoch = generation_;
@@ -4277,7 +4700,7 @@ private:
 
 public:
     const unsigned char *Decode(const unsigned char *packed, const unsigned char *arena_end, int width, int height) {
-        auto const *pose = DecodePose(packed, arena_end, width, height);
+        auto const *pose = DecodePose(packed, arena_end, width, height, nullptr);
         return pose ? pose->decoded.data() : nullptr;
     }
 
@@ -4297,7 +4720,8 @@ public:
         BoxRect source = bounds;
         if (!BlitClip(draw, clip, source, bounds)) return true;
 
-        auto const *pose = DecodePose(packed, arena_end, bounds.width, bounds.height);
+        bool const zero_free = TranslatorZeroFree(translator);
+        auto const *pose = DecodePose(packed, arena_end, bounds.width, bounds.height, zero_free ? translator : nullptr);
         if (!pose) return false;
         bool const avx2 = CpuHasAvx2();
         // Only a 65536x1 pose can wrap a nonempty exclusive end to zero.
@@ -4315,6 +4739,11 @@ public:
             auto *out = first_row + std::size_t(y) * dest_stride;
             auto *__restrict dst_row = out + (x0 - source.x);
             auto const *__restrict src_row = pose->decoded.data() + std::size_t(sy) * bounds.width + x0;
+            if (zero_free) {
+                if (avx2) Avx2CopyKey0_8_Span(dst_row, src_row, span_len);
+                else Sse2CopyKey0_8_Span(dst_row, src_row, span_len);
+                continue;
+            }
             if (avx2) {
                 Avx2PlainKey0_8_RemapSpan(dst_row, src_row, span_len, translator);
                 continue;

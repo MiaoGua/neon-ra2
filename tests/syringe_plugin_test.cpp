@@ -12,8 +12,10 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <memory>
+#include <queue>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -788,6 +790,34 @@ auto MakeGuardedRleEncoder() {
     };
 }
 
+void CopyKey0SpanBitExact() {
+    constexpr int guard = 35;
+    alignas(32) std::array<std::uint8_t, 97 + 2 * guard> initial{}, source{};
+    for (std::size_t i = 0; i < initial.size(); ++i) initial[i] = static_cast<std::uint8_t>(i * 17u + 3u);
+    for (int mode : {0, 1, 2, 3}) {
+        for (int i = 0; i < 97; ++i) {
+            bool const opaque = mode == 1 || (mode == 2 && (i % 5 == 0 || i % 3 == 1))
+                || (mode == 3 && (i == 48 || i == 79 || i == 96));
+            source[1 + i] = opaque ? static_cast<std::uint8_t>(1 + (i * 73) % 255) : 0;
+        }
+        auto const original = source;
+        for (int length = 0; length <= 97; ++length) {
+            auto expected = initial;
+            for (int i = 0; i < length; ++i) {
+                if (source[1 + i]) expected[guard + i] = source[1 + i];
+            }
+            auto actual = initial;
+            Sse2CopyKey0_8_Span(actual.data() + guard, source.data() + 1, length);
+            Require(actual == expected && source == original, "SSE2 key-zero span changed pixels or guards");
+            if (CpuHasAvx2()) {
+                actual = initial;
+                Avx2CopyKey0_8_Span(actual.data() + guard, source.data() + 1, length);
+                Require(actual == expected && source == original, "AVX2 key-zero span changed pixels or guards");
+            }
+        }
+    }
+}
+
 void Avx2RemapBitExact() {
     std::array<std::uint8_t, 256> remap{};
     for (unsigned i = 0; i < remap.size(); ++i) remap[i] = static_cast<std::uint8_t>(197 * i + 13);
@@ -1093,6 +1123,20 @@ void CellHeightAndFastMathTests() {
     Require(angle(1.0, 1e-12) == half_pi && angle(-1.0, -1e-12) == -(pi - half_pi),
             "retail atan2 failed to clamp a ratio beyond the int32 index range");
 
+    constexpr float spacing = 0.01f;
+    for (int i = 0; i <= 4096; ++i) atan_table[i] = static_cast<float>(std::atan(i * double(spacing)));
+    auto lookup = [&](double y, double x) {
+        return FastMathAtan2Retail(y, x, spacing, atan_table.data(), half_pi, -half_pi, pi);
+    };
+    for (int x : {-319, -71, -3, 3, 71, 319}) {
+        for (int y = -120; y <= 120; ++y) {
+            Require(std::abs(lookup(y, x) - std::atan2(double(y), double(x))) <= spacing + 1e-6,
+                    "atan2 exceeded one table step in an unclamped quadrant");
+        }
+    }
+    Require(lookup(1, 1) == atan_table[100] && lookup(-1, -1) == -(pi - atan_table[100]),
+            "atan2 reciprocal scaling lost a table boundary");
+
     std::vector<float> sin_table(0x2800);
     for (std::size_t i = 0; i < sin_table.size(); ++i) sin_table[i] = static_cast<float>(i) + 0.25f;
     auto check_trig = [&](int raw, int sine, int cosine) {
@@ -1344,7 +1388,243 @@ void TierBGuardTests() {
 }
 #endif
 
+void InPlaceStubTests() {
+    constexpr std::uint32_t cell_site = 0x0047B3A0u, sqrt_site = 0x004CAC40u, slow = 0x00123456u;
+    std::array<std::uint8_t, 110> code;
+    auto word = [&](std::size_t offset) {
+        std::uint32_t value;
+        std::memcpy(&value, code.data() + offset, sizeof(value));
+        return value;
+    };
+    constexpr std::uint8_t cell[] = {
+        0x80, 0xB9, 0x1C, 0x01, 0x00, 0x00, 0x00, 0x75, 0x11,
+        0x0F, 0xBE, 0x81, 0x1B, 0x01, 0x00, 0x00, 0x0F, 0xAF, 0x05, 0xC0, 0xE7, 0x89, 0x00,
+        0xC2, 0x04, 0x00, 0xE9
+    };
+    code.fill(0xA5);
+    Require(EmitCellGetHeightInPlace(nullptr, cell_site, slow) == 0
+            && EmitCellGetHeightInPlace(code.data(), cell_site, slow) == 31 && code[31] == 0xA5
+            && std::equal(std::begin(cell), std::end(cell), code.begin()) && cell_site + 31u + word(27) == slow,
+            "cell height encoding, length or ramp target differs");
+
+    code.fill(0xA5);
+    Require(EmitFastSqrtInPlace(nullptr, sqrt_site, slow) == 0, "sqrt stub accepted a null destination");
+    auto const size = EmitFastSqrtInPlace(code.data(), sqrt_site, slow);
+    Require(size <= 105 && size == 89 && code[size] == 0xA5, "sqrt stub length differs");
+    Require(code[17] == 0x74 && 19 + code[18] == 84 && code[34] == 0x73 && 36 + code[35] == 84
+            && code[50] == 0x74 && 52 + code[51] == 58 && code[58] == 0xD1 && code[59] == 0xF8,
+            "sqrt carry, exponent or parity jump target differs");
+    Require(code[63] == 0x8B && code[64] == 0x0C && code[65] == 0x8D && word(66) == 0x008650BCu
+            && code[83] == 0xC3 && code[84] == 0xE9 && sqrt_site + 89u + word(85) == slow,
+            "sqrt table address, return or fallback target differs");
+#ifdef _M_IX86
+    static std::array<std::uint32_t, 16384> table{};
+    for (unsigned i = 0; i < table.size(); ++i) table[i] = i << 9;
+    static bool used_fallback;
+    using Root = float (__cdecl *)(double);
+    Root const fallback = [](double value) {
+        used_fallback = true;
+        return FastMathSqrtRetailF(value, table.data());
+    };
+    auto page = AllocateTestPages(4096, PAGE_EXECUTE_READWRITE);
+    auto const va = [](auto *ptr) { return reinterpret_cast<std::uint32_t>(ptr); };
+    Require(EmitFastSqrtInPlace(page.get(), va(page.get()), va(fallback)) == size, "relocated sqrt length differs");
+    // The executable fixture uses a distinct mantissa for every retail table index.
+    auto const table_va = va(table.data());
+    std::memcpy(page.get() + 66, &table_va, sizeof(table_va));
+    Require(FlushInstructionCache(GetCurrentProcess(), page.get(), size) != FALSE, "could not flush sqrt stub");
+    auto const root = reinterpret_cast<Root>(page.get());
+    auto check = [&](double value, bool expect_fallback) {
+        auto const expected = FastMathSqrtRetailF(value, table.data());
+        used_fallback = false;
+        float const actual = root(value);
+        Require(used_fallback == expect_fallback, "sqrt stub took the wrong path");
+        Require(std::bit_cast<std::uint32_t>(actual) == std::bit_cast<std::uint32_t>(expected),
+                "sqrt stub differs from FastMathSqrtRetailF");
+    };
+    for (double value : {1.0, -2.0, -0.375, 9.0, 12345.25, std::ldexp(1.0, -126), std::ldexp(1.0, 127),
+                         std::bit_cast<double>(UINT64_C(0x3FF0007EFFFFFFFF))}) check(value, false);
+    for (double value : {0.0, -0.0, std::bit_cast<double>(UINT64_C(0x3FF0007F00000000)),
+                         std::bit_cast<double>(UINT64_C(0x3FF0007FFFFFFFFF)),
+                         std::bit_cast<double>(UINT64_C(0x3FFFFFFFFFFFFFFF)), std::bit_cast<double>(UINT64_C(1)),
+                         std::ldexp(1.0, -130), std::ldexp(1.0, 128), 1e300, -1e300}) check(value, true);
+    for (int i = 0; i < 8192; ++i) {
+        double const v = 1.0 + (i + 0.5) / 8192.0;
+        check(v, false);
+        check(-2.0 * v, false);
+    }
+#endif
+}
+
+void ObjectHeightStubTest() {
+    constexpr std::uint32_t site = 0x005F5F40u, slow = 0x00123456u;
+    std::array<std::uint8_t, 83> code;
+    code.fill(0xA5);
+    Require(EmitObjectGetHeightInPlace(nullptr, site, slow) == 0, "object height accepted a null destination");
+    auto const size = EmitObjectGetHeightInPlace(code.data(), site, slow);
+    Require(size == 82 && code[size] == 0xA5, "object height stub exceeded its retail span");
+    auto word = [&](int pos) {
+        std::uint32_t v;
+        std::memcpy(&v, code.data() + pos, sizeof(v));
+        return v;
+    };
+    auto branch = [&](int pos, int opcode, int target) {
+        Require(code[pos] == opcode && pos + 2 + static_cast<std::int8_t>(code[pos + 1]) == target,
+                "object height short branch changed condition or destination");
+    };
+    branch(14, 0x75, 74);
+    branch(30, 0xE3, 74);
+    branch(35, 0xE3, 74);
+    branch(45, 0x75, 74);
+    branch(63, 0x74, 71);
+    Require(word(26) == 0x0087F924u && word(53) == 0x0089E7C0u && word(67) == 0x00AC13BCu,
+            "object height used incorrect map or height globals");
+    Require(code[73] == 0xC3 && code[77] == 0xE9 && site + 82u + word(78) == slow,
+            "object height return or fallback address differs");
+#ifdef _M_IX86
+    auto page = AllocateTestPages(4096, PAGE_EXECUTE_READWRITE);
+    auto *const stub = page.get();
+    auto va = [](auto *ptr) { return reinterpret_cast<std::uint32_t>(ptr); };
+    std::array<int, 0xA8 / 4> obj{};
+    std::array<unsigned char, 0x120> cell{};
+    std::vector<std::uint32_t> slots(512 * 512);
+    std::uint32_t map = 0;
+    int level = 104, bridge = 416;
+    Require(EmitObjectGetHeightInPlace(stub, va(stub), va(stub + 96)) == size, "relocated height size differs");
+    syringe_detail::Store32(stub + 26, va(&map));
+    syringe_detail::Store32(stub + 53, va(&level));
+    syringe_detail::Store32(stub + 67, va(&bridge));
+    // The fallback returns the exact object pointer it received.
+    stub[96] = 0x8B;
+    stub[97] = 0xC1;
+    stub[98] = 0xC3;
+    Require(FlushInstructionCache(GetCurrentProcess(), stub, 99) != FALSE, "could not flush object height stub");
+    auto const height = reinterpret_cast<int (__thiscall *)(const void *)>(stub);
+    auto fallback = [&] { return static_cast<std::uint32_t>(height(obj.data())) == va(obj.data()); };
+    auto &x = obj[0x9C / 4], &y = obj[0xA0 / 4];
+    obj[0xA4 / 4] = 135;
+    Require(fallback(), "null map did not preserve this");
+    map = va(slots.data());
+    Require(fallback(), "null cell did not preserve this");
+    for (int px : {0, 255, 256, 0x10000, 0x1FFFF}) {
+        for (int py : {0, 255, 256, 0x10000, 0x1FFFF}) {
+            x = px;
+            y = py;
+            auto &slot = slots[(py / 256) * 512 + px / 256];
+            slot = va(cell.data());
+            for (int h : {-128, -2, 0, 4, 127}) {
+                cell[0x11B] = static_cast<unsigned char>(h);
+                for (int on_bridge : {0, 1, 255}) {
+                    obj[0x8C / 4] = on_bridge;
+                    Require(height(obj.data()) == 135 - h * level - (on_bridge ? bridge : 0),
+                            "object height indexed the wrong cell or lost sign or bridge height");
+                }
+            }
+            cell[0x11C] = 1;
+            Require(fallback(), "ramp did not preserve this");
+            cell[0x11C] = 0;
+            slot = 0;
+        }
+    }
+    std::fill(slots.begin(), slots.end(), va(cell.data()));
+    for (int invalid : {-1, 0x20000, INT32_MIN}) {
+        x = invalid;
+        y = 0;
+        Require(fallback(), "out-of-map X did not preserve this");
+        x = 0;
+        y = invalid;
+        Require(fallback(), "out-of-map Y did not preserve this");
+    }
+#endif
+}
+
+void EliteAndRangeTests() {
+    auto elite = [](float value) { return IsEliteFloatBits(std::bit_cast<std::uint32_t>(value)); };
+    Require(!elite(0.0f) && !elite(-0.0f) && !elite(-2.0f), "zero or negative veterancy was elite");
+    Require(!elite(1.9999999f) && elite(2.0f) && elite(2.5f), "elite veterancy threshold differs");
+    Require(IsEliteFloatBits(0x7F800000u) && !IsEliteFloatBits(0xFF800000u), "elite infinity handling differs");
+    Require(!IsEliteFloatBits(0x7FC00000u) && !IsEliteFloatBits(0x7F800001u), "quiet or signaling NaN was elite");
+
+    for (int range : {0, -1, INT32_MIN})
+        Require(!IsOutOfRange2DSafe(INT32_MIN, 0, INT32_MAX, 0, range), "nonpositive range culled a target");
+    Require(!IsOutOfRange2DSafe(4099, 0, 0, 0, 4096) && IsOutOfRange2DSafe(4100, 0, 0, 0, 4096),
+            "padded range did not include exactly 4099 for range 4096");
+    Require(!IsOutOfRange2DSafe(1, 2, 4, 6, 3) && IsOutOfRange2DSafe(1, 2, 4, 7, 3),
+            "negative deltas changed the circular range boundary");
+    Require(!IsOutOfRange2DSafe(INT32_MIN, 0, 0, 0, INT32_MAX)
+            && IsOutOfRange2DSafe(INT32_MIN, 0, INT32_MAX, 0, INT32_MAX), "large range or coordinate wrapped");
+    Require(IsOutOfRange2DSafe(INT32_MIN, 0, INT32_MAX, 100000, INT32_MAX),
+            "overflow of the squared distance admitted a distant target");
+}
+
+void LocoInterfaceTests() {
+    using Iid = std::array<std::uint32_t, 4>;
+    constexpr Iid locomotion{0x070F3290u, 0x11D19841u, 0xA00009B7u, 0xD1AFDD24u};
+    constexpr Iid piggyback{0x92FEA800u, 0x11D1A184u, 0xA0000AB7u, 0xD1AFDD24u};
+    std::uint8_t self[0x20]{};
+    auto check = [&](const Iid &iid, bool allow, void *expected, const char *message) {
+        void *out = self + 1;
+        auto const hr = MatchLocoInterfaceSse2(self, iid.data(), allow, &out);
+        Require(hr == (expected ? S_OK : E_NOINTERFACE) && out == expected, message);
+    };
+    check(locomotion, false, self + 4, "IID_ILocomotion offset differs");
+    check(piggyback, true, self + 0x18, "IID_IPiggyback offset differs");
+    check(piggyback, false, nullptr, "disabled IID_IPiggyback was not rejected and cleared");
+    check({0, 0, 0xC0, 0x46000000}, false, self + 4, "IUnknown offset differs");
+    check({0x109, 0, 0xC0, 0x46000000}, false, self, "IPersistStream did not return self");
+    check({0x10C, 0, 0xC0, 0x46000000}, false, self, "IPersist did not return self");
+    check({0x10D, 0, 0xC0, 0x46000000}, true, nullptr, "unknown COM interface accepted");
+    check({0, 0, 0xC0, 0x46000001}, true, nullptr, "IUnknown with a different GUID tail accepted");
+    Require(MatchLocoInterfaceSse2(self, locomotion.data(), true, nullptr) == E_NOINTERFACE,
+            "locomotion accepted a null output pointer");
+}
+
+void RecruitPreFilterTests() {
+    static constexpr TaskForceSlot matches[] = {{2, 7}, {3, 7}};
+    static constexpr std::int32_t occupied[] = {1, 0};
+    struct Candidate {
+        std::uint32_t owner = 1;
+        bool aircraft = false;
+        std::uint32_t wanted = 7, current_team = 0;
+        bool alive = true;
+        int health = 100;
+        bool initializing = false, limbo = false, recruitable = true, override_recruit = false;
+        int priority = 0;
+        std::uint32_t blocked = 0;
+        const TaskForceSlot *slots = matches;
+        const std::int32_t *counts = occupied;
+    };
+    auto pass = [](Candidate c) {
+        return CanUnitPassRecruitPreFilter(c.owner, 1, c.aircraft, 7, c.wanted, c.current_team, 9,
+            c.alive, c.health, c.initializing, c.limbo, c.recruitable, c.override_recruit,
+            c.priority, 5, c.blocked, c.slots, c.counts, 2);
+    };
+    Require(pass({}), "eligible recruit rejected");
+    Require(!pass({.owner = 2}), "foreign recruit accepted");
+    Require(pass({.aircraft = true}) && !pass({.aircraft = true, .wanted = 8}) && pass({.wanted = 8}),
+            "aircraft type restriction differs");
+    Require(!pass({.current_team = 9}), "recruited a member of the same team");
+    Require(!pass({.alive = false}) && !pass({.health = 0}), "dead recruit accepted");
+    Require(!pass({.limbo = true}) && pass({.initializing = true, .limbo = true}), "limbo recruitment gate differs");
+    Require(!pass({.recruitable = false}) && pass({.recruitable = false, .override_recruit = true}),
+            "recruitability override differs");
+    Require(pass({.current_team = 8, .priority = 4}) && !pass({.current_team = 8, .priority = 5})
+            && !pass({.current_team = 8, .priority = 6}) && pass({.priority = 6}), "team priority gate differs");
+    Require(!pass({.blocked = 0x80000000u}) && !pass({.slots = nullptr}) && !pass({.counts = nullptr}),
+            "blocked recruit or missing task force data accepted");
+    constexpr std::int32_t first_full[] = {2, 0};
+    constexpr TaskForceSlot second_only[] = {{2, 8}, {3, 7}};
+    Require(!pass({.counts = first_full}), "open duplicate slot bypassed a full first match");
+    Require(pass({.slots = second_only, .counts = first_full}), "missed the first match in slot two");
+}
+
 void Avx2AndFastPathTests() {
+    InPlaceStubTests();
+    ObjectHeightStubTest();
+    CopyKey0SpanBitExact();
+    EliteAndRangeTests();
+    LocoInterfaceTests();
+    RecruitPreFilterTests();
     Require(ClampDist2DSq(0, 0) == 0 && ClampDist2DSq(3, 4) == 25, "incorrect squared distance");
     Require(ClampDist2DSq(-30000, 40000) == INT32_MAX && ClampDist2DSq(46340, 0) == 2147395600
             && ClampDist2DSq(46341, 0) == INT32_MAX, "squared distance saturation boundary differs");
@@ -1401,18 +1681,29 @@ void Avx2AndFastPathTests() {
 
 void FastVectorFind() {
     constexpr std::uint32_t target = 0x89ABCDEFu;
-    Require(FastFindPtr32(nullptr, 0, target) == -1, "FastFindPtr32 matched an empty vector");
-    for (int count = 1; count <= 25; ++count) {
-        std::uint32_t vec[26]{};
+    auto check = [&](const std::uint32_t *vec, int count, int expected) {
+        auto verify = [&](int actual, const char *name) {
+            if (actual == expected) return;
+            char message[112];
+            std::snprintf(message, sizeof(message), "%s count=%d got=%d expected=%d", name, count, actual, expected);
+            throw std::runtime_error(message);
+        };
+        verify(FastFindPtr32(vec, count, target), "FastFindPtr32");
+        if (CpuHasAvx2()) verify(Avx2FindPtr32(vec, count, target), "Avx2FindPtr32");
+    };
+    check(nullptr, 0, -1);
+    for (int count = 1; count <= 73; ++count) {
+        alignas(32) std::uint32_t storage[75]{};
+        auto *vec = storage + 1;
         vec[count] = target;
-        Require(FastFindPtr32(vec, count, target) == -1, "FastFindPtr32 matched beyond the active count");
+        check(vec, count, -1);
         vec[count] = 0;
         for (int i = 0; i < count; ++i) {
             vec[i] = target;
-            Require(FastFindPtr32(vec, count, target) == i, "FastFindPtr32 missed a single match");
+            check(vec, count, i);
             for (int j = i + 1; j < count; ++j) {
                 vec[j] = target;
-                Require(FastFindPtr32(vec, count, target) == i, "FastFindPtr32 returned a later duplicate");
+                check(vec, count, i);
                 vec[j] = 0;
             }
             vec[i] = 0;
@@ -1991,6 +2282,39 @@ void RegularPathHeapAndScratchTest() {
     Require(heap.ReplaceOrPop(11, 2.0f) == 11 && heap.Empty() && heap.ReplaceOrPop(-1, 0.0f) == -1,
             "empty regular heap mishandled a candidate or missing node");
 
+    heap.Push(0.0f, 0);
+    heap.Push(3.0f, 1);
+    for (unsigned i = 2; i <= 4; ++i) heap.Push(1.0f, i);
+    heap.Push(4.0f, 5);
+    // Node 3 overtakes node 1 and becomes the left child, tied with node 2 on the right.
+    Require(heap.Pop() == 0 && heap.ReplaceOrPop(6, 1.0f) == 3 && heap.Pop() == 6
+            && heap.Pop() == 4 && heap.Pop() == 2 && heap.Pop() == 1 && heap.Pop() == 5 && heap.Empty(),
+            "binary heap did not keep the left minimum child or replaced an equal score");
+    heap.Clear();
+    using ScoredNode = std::pair<float, int>;
+    std::priority_queue<ScoredNode, std::vector<ScoredNode>, std::greater<>> reference;
+    auto score = [](int i) { return float((733 * i + 91) % 2000) * 0.125f; };
+    for (int i = 0; i < 1000; ++i) {
+        heap.Push(score(i), static_cast<std::uint32_t>(i));
+        reference.emplace(score(i), i);
+    }
+    auto check_min = [&](int idx) {
+        Require(idx == reference.top().second, "regular heap minimum differs from priority_queue");
+        reference.pop();
+        Require(heap.Size() == static_cast<int>(reference.size()) && heap.Empty() == reference.empty(),
+                "regular heap size differs from priority_queue");
+    };
+    for (int i = 1000; i < 2000; ++i) {
+        reference.emplace(score(i), i);
+        check_min(heap.ReplaceOrPop(i, score(i)));
+    }
+    for (int i = 0; i < 1000; ++i) check_min(i % 2 ? heap.Pop() : heap.ReplaceOrPop(-1, 0.0f));
+    Require(heap.Pop() == -1, "regular heap retained a node after stress drain");
+    for (int i = RegularMinHeap::MaxNodes; i > 0; --i) heap.Push(float(i), static_cast<unsigned>(i));
+    heap.Push(0.0f, 0);
+    Require(heap.Size() == RegularMinHeap::MaxNodes, "regular heap capacity changed");
+    for (int i = 1; i <= RegularMinHeap::MaxNodes; ++i) Require(heap.Pop() == i, "full binary heap lost a node");
+
     RegularPathScratch scratch;
     constexpr int grid_cells = 128;
     Require(scratch.Reset(grid_cells), "regular path scratch initialization failed");
@@ -2005,6 +2329,183 @@ void RegularPathHeapAndScratchTest() {
         Require(scratch.AllocNode() == i, "regular path scratch lost a node before capacity");
     Require(scratch.AllocNode() == -1 && scratch.AllocNode() == -1, "regular path scratch exceeded capacity");
     Require(scratch.Reset(grid_cells) && scratch.AllocNode() == 0, "regular path scratch did not recover after overflow");
+}
+
+void FlowFieldCacheTest() {
+    static_assert(sizeof(FlowFieldCache) <= 4 * sizeof(void *));
+    static_assert(FlowFieldCache::Window == 112 && FlowFieldCache::Half == 56 && FlowFieldCache::Cells == 12544);
+    static_assert(FlowFieldCache::NumSlots == 64 && FlowFieldCache::Buckets == 16);
+    static_assert(FlowFieldCache::MaxDist == 140 && FlowFieldCache::MaxMoves == 48);
+    static_assert(FlowFieldCache::TriggerHits == 2 && FlowFieldCache::HitWindow == 24 && FlowFieldCache::TtlFrames == 24);
+    static_assert(FlowFieldKey{}.coarse_shift == 2);
+    static_assert(FlowFieldKey{} != FlowFieldKey{.coarse_shift = 3});
+    FlowFieldCache cache;
+    FlowFieldKey key{16, 16, 2, 0x1234u, 3u, 2};
+    std::array<int, FlowFieldCache::MaxMoves + 1> moves;
+    int steps, cost;
+    std::uint64_t epoch = 7;
+    std::vector<int> calls(FlowFieldCache::Cells);
+    constexpr int origin = 64 + 2 - FlowFieldCache::Half;
+    constexpr int end = origin + FlowFieldCache::Window;
+    int blocked_x = origin - 1, blocked_y = origin - 1;
+    auto index = [](int x, int y) {
+        Require(x >= origin && x < end && y >= origin && y < end, "flow field left its window");
+        return (y - origin) * FlowFieldCache::Window + x - origin;
+    };
+    auto terrain = [](int x, int y) {
+        if (x == 52 && y >= 59 && y <= 69) return y == 64 ? 4 : 0;
+        return 1;
+    };
+    auto request = [&](int frame, int x = 40, int limit = FlowFieldCache::MaxMoves, int goal = 64) {
+        moves.fill(-2);
+        return cache.TryBuildOrTrace(key, epoch, frame, x, 64, goal, goal, [&](int cx, int cy) {
+            ++calls[index(cx, cy)];
+            return cx == blocked_x && cy == blocked_y ? 0 : terrain(cx, cy);
+        }, moves.data(), limit, steps, cost);
+    };
+    auto cold_hits = [&](int frame) {
+        for (int hit = 1; hit < FlowFieldCache::TriggerHits; ++hit) {
+            if (request(frame, 42, FlowFieldCache::MaxMoves, 67) || steps || cost || moves[0] != -2) return false;
+        }
+        return true;
+    };
+    Require(cold_hits(10) && std::ranges::all_of(calls, [](int n) { return n == 0; }),
+            "isolated units built a flow field");
+    constexpr int built = 12;
+    Require(request(built) && steps == 24 && cost == 24 && moves[steps] == -2,
+            "triggering block hit missed the shortest open flank");
+    int x = 40, y = 64;
+    std::vector<bool> seen(FlowFieldCache::Cells);
+    seen[index(x, y)] = true;
+    std::array<std::pair<int, int>, 2> first{};
+    for (int i = 0; i < steps; ++i) {
+        int const dir = moves[i];
+        Require(static_cast<unsigned>(dir) < 8u, "invalid flow direction");
+        x += AdjacentCellDx[dir];
+        y += AdjacentCellDy[dir];
+        int const slot = index(x, y);
+        Require(!seen[slot] && terrain(x, y) == 1, "flow looped or crossed a barrier or allied bottleneck");
+        seen[slot] = true;
+        if (i < 2) {
+            first[i] = {x, y};
+            Require(calls[slot] == 2, "flow did not recheck the first two live steps");
+            --calls[slot];
+        }
+    }
+    Require(x / 4 == 16 && y / 4 == 16 && std::ranges::all_of(calls, [](int n) { return n <= 1; }),
+            "flow missed its goal block or evaluated a cell twice during expansion");
+    for (int i = 0; i < 2; ++i) {
+        blocked_x = first[i].first;
+        blocked_y = first[i].second;
+        Require(!request(13) && steps == 0 && moves[0] == -2, "live blocker did not trigger a clean A* fallback");
+    }
+    blocked_x = blocked_y = origin - 1;
+    Require(!request(14, origin - 1) && !request(14, end) && !request(14, 64) && !request(14, 40, 0),
+            "flow accepted an outside start, zero-distance seed or empty output");
+    Require(request(14, 61) && steps == 3 && cost == 3 && moves[steps] == -2, "three-cell approach failed");
+    Require(request(14, 12, 100) && steps == FlowFieldCache::MaxMoves && cost == 52 && moves.back() == -2,
+            "flow lost the full cost or exceeded its trace limit");
+    constexpr int last = built + FlowFieldCache::TtlFrames;
+    Require(request(last, 40, 3, 67) && steps == 3 && moves[3] == -2 && cold_hits(last + 1),
+            "flow ignored its construction TTL or exceeded a caller limit");
+    Require(request(last + 2), "expired field did not retrigger");
+    ++epoch;
+    Require(cold_hits(last + 3) && request(last + 4), "flow survived a topology change");
+    ++key.allies;
+    constexpr int restart = last + 5 + FlowFieldCache::HitWindow + 1;
+    Require(cold_hits(last + 5) && cold_hits(restart) && request(restart + FlowFieldCache::HitWindow),
+            "flow mixed alliances or miscounted the trigger window");
+    Require(!request(1), "flow survived a frame rollback");
+
+    FlowFieldCache lane;
+    FlowFieldKey const lane_key{8, 8, 2, 0x1234u, 3u, 3};
+    auto approach = [&](int from, int guard_x = -1) {
+        moves.fill(-2);
+        return lane.TryBuildOrTrace(lane_key, epoch, 5, from, 64, 64, 64, [guard_x](int cx, int cy) {
+            return cy == 64 && cx < 64 && cx != guard_x ? 4 : 0;
+        }, moves.data(), FlowFieldCache::MaxMoves, steps, cost, [guard_x](int cx, int) { return cx != guard_x; });
+    };
+    constexpr int start = 64 - FlowFieldCache::MaxDist / 4;
+    for (int hit = 1; hit < FlowFieldCache::TriggerHits; ++hit)
+        Require(!approach(start), "weighted flow built before the trigger");
+    Require(approach(start) && steps == 35 && moves[steps] == -2 && cost == FlowFieldCache::MaxDist
+            && std::all_of(moves.begin(), moves.begin() + steps, [](int dir) { return dir == 2; }),
+            "flow failed to trace 35 allied ranks at cost 140");
+    Require(!approach(start - 1) && !approach(63), "flow exceeded its cost limit or ignored a blocked immediate goal");
+    for (int target : {41, 42, 56, 64})
+        Require(!approach(40, target) && !steps && !cost && moves[0] == -2,
+                "shared flow crossed a Guard Area target or published a partial path");
+    Require(approach(40, 65) && steps == 24 && cost == 96, "unrelated Guard Area target disabled shared flow");
+
+    FlowFieldCache front;
+    for (int hit = 1; hit <= FlowFieldCache::TriggerHits + 1; ++hit) {
+        for (int i = 0; i < FlowFieldCache::NumSlots; ++i) {
+            auto sector = key;
+            sector.goal_bx = static_cast<std::int16_t>(16 + i);
+            int const goal = sector.goal_bx * 4, weight = i % 2 ? 4 : 1;
+            int evaluations = 0;
+            bool const ok = front.TryBuildOrTrace(sector, epoch, hit, goal - 4, 64, goal, 64, [&](int, int cy) {
+                ++evaluations;
+                return cy == 64 ? weight : 0;
+            }, moves.data(), FlowFieldCache::MaxMoves, steps, cost);
+            if (hit < FlowFieldCache::TriggerHits) Require(!ok && !evaluations, "cold sector evaluated terrain");
+            else Require(ok && steps == 4 && cost == 4 * weight, "front lost a sector or reused another field's costs");
+            if (hit > FlowFieldCache::TriggerHits) Require(evaluations == 2, "active sector was rebuilt");
+        }
+    }
+}
+
+void FlowFieldCongestionTest() {
+    FlowFieldCache cache;
+    FlowFieldKey key{12, 12, 2, 0x1234u, 3u, 3};
+    std::array<int, FlowFieldCache::MaxMoves + 1> moves{};
+    int steps, cost, evaluations = 0;
+    constexpr std::uint16_t occupied_land = 0x4u;
+    auto allied = [](int x, int y) { return x >= 88 && x <= 90 && std::abs(y - 100) <= 14; };
+    auto trace = [&](int frame) {
+        evaluations = 0;
+        return cache.TryBuildOrTrace(key, 7, frame, 80, 100, 100, 100, [&](int x, int y) {
+            ++evaluations;
+            if (!allied(x, y)) return 1;
+            return (key.land_mask & occupied_land) ? 4 : 0;
+        }, moves.data(), FlowFieldCache::MaxMoves, steps, cost);
+    };
+    auto crossings = [&] {
+        int x = 80, y = 100, count = 0;
+        for (int i = 0; i < steps; ++i) {
+            int const dir = moves[i];
+            Require(static_cast<unsigned>(dir) < 8u, "invalid congestion flow direction");
+            x += AdjacentCellDx[dir];
+            y += AdjacentCellDy[dir];
+            if (allied(x, y)) ++count;
+        }
+        Require(x >= 98 && x <= 101 && y >= 98 && y <= 101, "distant flow stopped outside the 4x4 core");
+        return count;
+    };
+    Require(!trace(1) && trace(2) && steps == 18 && cost == 27 && crossings() == 3,
+            "cost-4 flow did not cut through three allied ranks instead of taking the longer flank");
+    Require(trace(3) && evaluations == 2 && steps == 18 && cost == 27 && crossings() == 3,
+            "shared congestion field was rebuilt or changed the allied cost");
+    key.land_mask ^= occupied_land;
+    Require(!trace(4) && trace(5) && steps == 30 && cost == 30 && crossings() == 0,
+            "flow reused a different land mask or crossed impassable terrain");
+
+    auto back_row = [&](int from, int goal) {
+        evaluations = 0;
+        moves.fill(-2);
+        return cache.TryBuildOrTrace(key, 8, 5, from, 100, goal, 100, [&](int x, int y) {
+            ++evaluations;
+            if (y != 100 || x == 96) return 0;
+            return x >= 48 && x <= 76 ? 4 : 1;
+        }, moves.data(), FlowFieldCache::MaxMoves, steps, cost);
+    };
+    Require(!back_row(44, 96) && !evaluations && back_row(44, 96) && steps == FlowFieldCache::MaxMoves
+            && moves.back() == -2 && cost == 29 * 4 + 23
+            && std::all_of(moves.begin(), moves.begin() + steps, [](int d) { return d == 2; }),
+            "52-cell back row missed the occupied outer goal or lost its full congestion cost");
+    Require(back_row(125, 100) && evaluations == 2 && steps == 24 && cost == 24
+            && std::all_of(moves.begin(), moves.begin() + steps, [](int d) { return d == 6; }),
+            "a different goal in the same 8x8 block did not reuse the central 4x4 seeds");
 }
 
 void PathCaches() {
@@ -2404,10 +2905,10 @@ void FastBlittersBitExact() {
             }
             packed[start] = static_cast<unsigned char>(packed.size() - start);
         }
-        VoxelPoseCache cache;
+        auto cache = std::make_unique<VoxelPoseCache>();
         for (int pass = 0; pass < 2; ++pass) {
             std::fill(actual.begin(), actual.end(), 0xA6);
-            Require(cache.TryBlit(actual.data(), 59, height + 2, pitch, {2, 1, 55, height}, {-1, 0, width, height},
+            Require(cache->TryBlit(actual.data(), 59, height + 2, pitch, {2, 1, 55, height}, {-1, 0, width, height},
                                   packed.data(), packed.data() + packed.size(), translator.data())
                     && actual == expected, "voxel zero blocks, translated lanes, clipped tail or padding differ");
         }
@@ -2551,6 +3052,16 @@ void FastBlittersBitExact() {
             FastRLEBlitTransXlatAlphaZRead16(dst, encoded, length, leadskip, z_min, zb, ab,
                                              z_end, z_size, a_end, a_size, zs, palette, alpha_row);
             compare(rle_alpha, "FastRLEBlitTransXlatAlphaZRead16");
+            if (CpuHasAvx2()) {
+                // With zero shape offsets, the scalar unshaped depth test applies to every decoded literal.
+                static constexpr std::array<signed char, max_length> flat_z{};
+                Avx2RleTransXlatAlphaZRead16(dst, encoded, length, leadskip, z_min, zb, ab, z_end, z_size,
+                                              a_end, a_size, flat_z.data(), palette, alpha_row);
+                compare(bit_alpha, "Avx2RleTransXlatAlphaZRead16 flat Z");
+                Avx2RleTransXlatAlphaZRead16(dst, encoded, length, leadskip, z_min, zb, ab, z_end, z_size,
+                                              a_end, a_size, zs, palette, alpha_row);
+                compare(rle_alpha, "Avx2RleTransXlatAlphaZRead16 mixed Z");
+            }
             FastRLEBlitTransXlatAlphaZRead16(dst, encoded, length, leadskip, z_min, zb, ab,
                                              z_end, z_size, a_end, a_size, zs, palette, alpha_row, tint);
             compare(rle_tinted, "FastRLEBlitTransXlatAlphaZRead16 tinted");
@@ -2989,6 +3500,41 @@ void BlitQueueTargetIsolation() {
     Require(queue.TargetSurface() == 0, "ended queue retained its target surface");
 }
 
+void BlitQueueScratchGrowth() {
+    constexpr int width = 1024, height = 1024, stride = width * 2;
+    std::vector<std::uint16_t> pixels(width * height, 0xBEEF);
+    std::vector<unsigned char> source(width * height);
+    std::array<std::uint16_t, 256> palette{};
+    ParallelBlitQueue queue;
+    BlitCmd cmd;
+    cmd.op = BlitOp::BitTransXlat;
+    cmd.width = width;
+    cmd.height = height;
+    cmd.dstride = stride;
+    cmd.dbuffer = reinterpret_cast<unsigned char *>(pixels.data());
+    cmd.xlat = palette.data();
+    queue.BeginPass(cmd.dbuffer, height, stride);
+    for (int block = 0; block < 16; ++block) {
+        palette[block + 1] = static_cast<std::uint16_t>(0x7000 + block);
+        for (int y = 0; y < height; ++y) source[y * width + block] = static_cast<unsigned char>(block + 1);
+        Require(queue.EnqueueBit(cmd, source.data(), width), "scratch rejected a full MiB before 16 MiB");
+        for (int y = 0; y < height; ++y) source[y * width + block] = 0;
+    }
+    cmd.height = cmd.width = 1;
+    Require(!queue.EnqueueBit(cmd, source.data(), 1) && queue.HasPending(), "scratch accepted byte 16 MiB + 1");
+    auto serial = [](int count, auto work) { work(0, count); };
+    queue.Flush(1, serial);
+    for (int y = 0; y < height; ++y) {
+        for (int block = 0; block < 16; ++block)
+            Require(pixels[y * width + block] == palette[block + 1], "scratch growth lost earlier sprite pixels");
+        Require(pixels[y * width + 16] == 0xBEEF, "scratch growth changed transparent pixels");
+    }
+    source[0] = 16;
+    Require(queue.EnqueueBit(cmd, source.data(), 1), "flush did not reset scratch usage");
+    queue.Flush(1, serial);
+    Require(pixels[0] == palette[16] && pixels[1] == palette[2], "reused scratch replayed stale pixels");
+}
+
 void BlitQueueBounds() {
     ParallelBlitQueue queue;
     constexpr int w = 1024, h = 128, stride = w * 2;
@@ -3242,6 +3788,73 @@ void IonBlasts() {
     Require(!seen.SeenOrInsert(8, 0, 16), "full ion table suppressed a unique ripple");
 }
 
+void VoxelPoseRemapTest() {
+    auto cache = std::make_unique<VoxelPoseCache>();
+    constexpr int width = 55;
+    std::array<unsigned char, width> pixels{};
+    std::vector<unsigned char> packed{0, 0};
+    for (int x = 0; x < width; ++x) {
+        if (x % 6 == 0) {
+            packed.insert(packed.end(), {0, 1});
+        } else {
+            pixels[x] = x == 1 || x == 53 ? 255 : static_cast<unsigned char>(x);
+            packed.push_back(pixels[x]);
+        }
+    }
+    packed[0] = static_cast<unsigned char>(packed.size());
+    auto const *end = packed.data() + packed.size();
+    cache->SyncArena(packed.data(), end, 1);
+    using Palette = std::array<unsigned char, 256>;
+    Palette first{}, second{};
+    for (unsigned i = 0; i < 256; ++i) {
+        first[i] = static_cast<unsigned char>(3 * i);
+        second[i] = static_cast<unsigned char>(5 * i);
+    }
+    first[0] = second[0] = 99;
+    auto check = [&](const Palette &translator, const Palette &expected_palette) {
+        std::array<unsigned char, width + 8> actual;
+        actual.fill(0xE5);
+        auto expected = actual;
+        for (int x = 0; x < width; ++x) {
+            if (pixels[x]) expected[3 + x] = expected_palette[pixels[x]];
+        }
+        Require(cache->TryBlit(actual.data(), width + 6, 1, width + 8, {3, 0, width, 1}, {0, 0, width, 1},
+                               packed.data(), end, translator.data()) && actual == expected,
+                "voxel remap changed a literal, transparent run or row guard");
+    };
+    auto const original = first;
+    check(first, original);
+    first[255] = 7;
+    check(second, second);
+    check(first, original);
+    auto const *raw = cache->Decode(packed.data(), end, width, 1);
+    Require(raw && std::equal(pixels.begin(), pixels.end(), raw), "raw decode reused pre-remapped pixels");
+    first[255] = 0;
+    cache->Reset();
+    check(first, first);
+    check(first, first);
+    second[255] = 0;
+    check(second, second);
+    first[255] = 17;
+    cache->SyncArena(packed.data(), end, 2);
+    check(first, first);
+    first[255] = 33;
+    cache->SyncArena(packed.data(), end, 3);
+    check(first, first);
+
+    unsigned char row[] = {5, 0, 11, 12, 13};
+    auto decode = [&](int w) {
+        auto const *data = cache->Decode(row, row + sizeof(row), w, 1);
+        Require(data != nullptr, "voxel collision fixture did not decode");
+        return data[0];
+    };
+    Require(decode(1) == 11, "first voxel way missed");
+    row[2] = 22;
+    Require(decode(2) == 22 && decode(1) == 11, "two voxel dimensions did not coexist");
+    row[2] = 33;
+    Require(decode(3) == 33 && decode(1) == 11 && decode(2) == 33, "voxel eviction ignored the last hit");
+}
+
 void VoxelCacheAndSort() {
     std::array<unsigned char, 256> xlat{};
     for (int i = 0; i < 256; ++i) xlat[static_cast<std::size_t>(i)] = static_cast<unsigned char>((i * 3 + 7) & 0xFF);
@@ -3258,7 +3871,8 @@ void VoxelCacheAndSort() {
     push_row({9, 0, 3});
     push_row({1, 2, 3, 4});
 
-    VoxelPoseCache cache;
+    auto cache_storage = std::make_unique<VoxelPoseCache>();
+    auto &cache = *cache_storage;
     cache.SyncArena(arena.data(), arena.data() + arena.size(), 1);
     std::vector<unsigned char> surf(16 * 16, 0xEE);
     Require(cache.TryBlit(surf.data(), 16, 16, 16, {2, 2, 12, 12}, {1, 1, 4, 3},
@@ -3282,7 +3896,8 @@ void VoxelCacheAndSort() {
             "post-reset voxel blit failed");
     Require(surf[2] == xlat[42], "voxel cache reset did not invalidate stale pose");
 
-    VoxelPoseCache epoch_cache;
+    auto epoch_storage = std::make_unique<VoxelPoseCache>();
+    auto &epoch_cache = *epoch_storage;
     arena[4] = 7;
     epoch_cache.SyncArena(arena.data(), arena.data() + arena.size(), 1);
     std::fill(surf.begin(), surf.end(), 0xEE);
@@ -3697,6 +4312,7 @@ std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
                      "MTMechArrive arrival instructions differ");
         check_return(0x5B14AAu, {0x8B, 0x01, 0x68, 0x00, 0x00, 0xF0, 0x3F, 0x6A},
                      "MTMechArrive movement instructions differ");
+        check_return(0x6F8960u, {0x8B, 0x44, 0x24, 0x14, 0x53}, "Evaluate_Cell retail prologue differs");
         check_return(0x6F9DA1u, {0x8B, 0x44, 0x24, 0x20, 0x5F, 0x5E, 0x5D, 0x5B, 0x83, 0xC4},
                      "MTGroundSpiralSkip return instructions differ");
         check_return(0x43797Au, {0x8B, 0x7C, 0x24, 0x30, 0x8B, 0x17, 0x8B, 0xCF},
@@ -3806,6 +4422,43 @@ void RetailBenchmark(const fs::path &path) {
         return value;
     };
     Require(word(0x4CAC9Cu) == 0x008650BCu, "retail square root table address differs");
+    auto check_call = [&](unsigned va, unsigned target) {
+        Require(bytes[va - retail_image_base] == 0xE8 && va + 5u + word(va + 1u) == target,
+                "direct fast path call has a different retail target");
+    };
+    check_call(0x006E9281u, 0x006EAA90u);
+    for (unsigned va : {0x006F9440u, 0x006F95EDu, 0x006F97CEu, 0x006F9982u}) check_call(va, 0x006F8960u);
+    for (unsigned va : {0x0046B0F6u, 0x00706F52u, 0x00707331u, 0x00749CBEu, 0x00749DA8u}) check_call(va, 0x00753E00u);
+    for (unsigned va : {0x006F3970u, 0x006F8960u, 0x00756AF3u}) {
+        std::printf("Direct retail prologue %08X:", va);
+        for (unsigned i = 0; i < 16; ++i) std::printf(" %02X", unsigned(bytes[va - retail_image_base + i]));
+        std::puts("");
+    }
+    for (unsigned va : {0x753E00u, 0x757120u, 0x757360u, 0x757980u, 0x757BF0u, 0x7581F0u, 0x758430u}) {
+        std::printf("Voxel routine %08X RET ends:", va);
+        for (unsigned i = va + 1; i < va + 0x300u; ++i) {
+            auto const *p = bytes + (i - retail_image_base);
+            if (p[-1] == 0xC3 && (*p == 0xCC || *p == 0x90 || !(i & 15) || (p[-2] & 0xF8) == 0x58))
+                std::printf(" %X", i);
+        }
+        std::puts("");
+    }
+    constexpr Interval recruit_ranges[] = {{0x6EAA90, 0x6EAE28}, {0x6EA610, 0x6EA862}, {0x6F1870, 0x6F18D9}};
+    for (auto [lo, hi] : recruit_ranges) {
+        std::printf("Recruit %X field accesses (offset:op/modrm+disp):", lo);
+        for (unsigned va = lo; va < hi; ++va) {
+            auto const *p = bytes + (va - retail_image_base);
+            if (p[0] == 0xA1 || p[0] == 0xA0) std::printf(" %X:%02X@%X", va - lo, unsigned(p[0]), word(va + 1));
+            if (p[0] != 0x8B && p[0] != 0x8A && p[0] != 0x80 && p[0] != 0x83 && p[0] != 0x38
+                && p[0] != 0x39 && p[0] != 0x3A && p[0] != 0x3B && p[0] != 0x8D && p[0] != 0xB6) continue;
+            unsigned const mode = p[1] >> 6, rm = p[1] & 7;
+            if (mode == 3 || (!mode && rm != 5) || (rm == 4 && p[2] == 0x24)) continue;
+            unsigned const where = va + (rm == 4 ? 3u : 2u);
+            unsigned const disp = mode == 1 ? word(where) & 255u : word(where);
+            if (disp < 0xB93000u) std::printf(" %X:%02X%02X+%X", va - lo, unsigned(p[0]), unsigned(p[1]), disp);
+        }
+        std::puts("");
+    }
     auto inspect_cfg = [&](const PluginSettings &cfg, unsigned changed, bool patch_our_hooks = false) {
         return InspectRetail(cfg, [&](unsigned begin, unsigned end, unsigned hash) {
             for (unsigned i = begin; i < end; ++i) {
@@ -4369,6 +5022,8 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         AIUnstuckTrackerTest();
         ThreatRegionBounds();
         RegularPathHeapAndScratchTest();
+        FlowFieldCacheTest();
+        FlowFieldCongestionTest();
         PathCaches();
         Presentation();
         DirtyAreas();
@@ -4378,9 +5033,11 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         FastRGBLineBitExact();
         BlitQueueTargetIsolation();
         BlitQueueBounds();
+        BlitQueueScratchGrowth();
         ParallelBlitQueueBitExact();
         FxOverdrawLimits();
         RadarDirtyCells();
+        VoxelPoseRemapTest();
         VoxelCacheAndSort();
         BulletVoxels();
         ArcingBallistics();

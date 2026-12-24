@@ -79,6 +79,41 @@ void Avx2FillRow16(unsigned char *dst, int count, std::uint16_t value) noexcept 
     _mm256_zeroupper();
 }
 
+int Avx2FindPtr32(const std::uint32_t *items, int count, std::uint32_t target) noexcept {
+    __m256i const needle = _mm256_set1_epi32(static_cast<int>(target));
+    int i = 0;
+    for (; count - i >= 32; i += 32) {
+        __m256i const a = _mm256_cmpeq_epi32(needle, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(items + i)));
+        __m256i const b = _mm256_cmpeq_epi32(needle, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(items + i + 8)));
+        __m256i const c = _mm256_cmpeq_epi32(needle, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(items + i + 16)));
+        __m256i const d = _mm256_cmpeq_epi32(needle, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(items + i + 24)));
+        __m256i const any = _mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, d));
+        if (_mm256_testz_si256(any, any)) continue;
+
+        unsigned mask = _mm256_movemask_ps(_mm256_castsi256_ps(a));
+        if (!mask) { i += 8; mask = _mm256_movemask_ps(_mm256_castsi256_ps(b)); }
+        if (!mask) { i += 8; mask = _mm256_movemask_ps(_mm256_castsi256_ps(c)); }
+        if (!mask) { i += 8; mask = _mm256_movemask_ps(_mm256_castsi256_ps(d)); }
+        unsigned long lane;
+        _BitScanForward(&lane, mask);
+        _mm256_zeroupper();
+        return i + static_cast<int>(lane);
+    }
+    for (; count - i >= 8; i += 8) {
+        __m256i const v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(items + i));
+        __m256i const eq = _mm256_cmpeq_epi32(v, needle);
+        unsigned const mask = _mm256_movemask_ps(_mm256_castsi256_ps(eq));
+        if (!mask) continue;
+        unsigned long lane;
+        _BitScanForward(&lane, mask);
+        _mm256_zeroupper();
+        return i + static_cast<int>(lane);
+    }
+    while (i < count && items[i] != target) ++i;
+    _mm256_zeroupper();
+    return i < count ? i : -1;
+}
+
 void __cdecl Avx2AlphaLightRect(const std::uint8_t *alpha, std::uint16_t *dst, int alpha_pitch,
                                 int dst_pitch, int width, int height, const std::uint32_t *lut) noexcept {
     if (!alpha || !dst || !lut || width <= 0 || height <= 0) {
@@ -252,6 +287,38 @@ void Avx2SpotLightBlendRect(const std::uint8_t *alpha, std::uint16_t *dst, int a
             arow += alpha_pitch;
             drow += dst_pitch_bytes;
         }
+    }
+    _mm256_zeroupper();
+}
+
+void Avx2CopyKey0_8_Span(std::uint8_t *dst, const std::uint8_t *src, int length) noexcept {
+    if (!dst || !src || length <= 0) {
+        _mm256_zeroupper();
+        return;
+    }
+    __m256i const zero = _mm256_setzero_si256();
+    int i = 0;
+    for (; length - i >= 32; i += 32) {
+        __m256i const v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
+        if (_mm256_testz_si256(v, v)) continue;
+        __m256i const zmask = _mm256_cmpeq_epi8(v, zero);
+        auto *d = reinterpret_cast<__m256i *>(dst + i);
+        __m256i const old = _mm256_loadu_si256(d);
+        _mm256_storeu_si256(d, _mm256_blendv_epi8(v, old, zmask));
+    }
+    if (length - i >= 16) {
+        __m128i const v16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i));
+        if (!_mm_testz_si128(v16, v16)) {
+            __m128i const zero128 = _mm256_castsi256_si128(zero);
+            __m128i const zmask = _mm_cmpeq_epi8(v16, zero128);
+            auto *d = reinterpret_cast<__m128i *>(dst + i);
+            __m128i const old = _mm_loadu_si128(d);
+            _mm_storeu_si128(d, _mm_blendv_epi8(v16, old, zmask));
+        }
+        i += 16;
+    }
+    for (; i < length; ++i) {
+        if (src[i]) dst[i] = src[i];
     }
     _mm256_zeroupper();
 }
@@ -489,18 +556,23 @@ void Avx2RleTransXlatAlphaZRead16(std::uint16_t *dst, const unsigned char *src, 
     }
 
     bool const vector_depth = z_min >= 128 && z_min <= 65407;
-    __m256i const zmin256 = _mm256_set1_epi16(static_cast<short>(z_min));
+    __m256i const zmin_vec = _mm256_set1_epi16(static_cast<short>(z_min));
+    __m256i const zmin_biased = _mm256_set1_epi16(static_cast<short>(z_min ^ 0x8000));
     __m256i const sign256 = _mm256_set1_epi16(-32768);
     int i = 0;
     while (i < length) {
         if (vector_depth && length - i >= 16 && RleOpaque16(src)) {
             __m128i const offsets = _mm_loadu_si128(reinterpret_cast<const __m128i *>(zs + i));
-            __m256i const zs16 = _mm256_cvtepi8_epi16(offsets);
-            __m256i const depth = _mm256_sub_epi16(zmin256, zs16);
             __m256i const old_z = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(zb + i));
-            __m256i const closer = _mm256_cmpgt_epi16(_mm256_xor_si256(old_z, sign256),
-                                                       _mm256_xor_si256(depth, sign256));
-            unsigned const pass32 = static_cast<unsigned>(_mm256_movemask_epi8(closer));
+            __m256i depth = zmin_vec;
+            __m256i z_pass;
+            if (_mm_testz_si128(offsets, offsets)) {
+                z_pass = _mm256_cmpgt_epi16(_mm256_xor_si256(old_z, sign256), zmin_biased);
+            } else {
+                depth = _mm256_sub_epi16(depth, _mm256_cvtepi8_epi16(offsets));
+                z_pass = _mm256_cmpgt_epi16(_mm256_xor_si256(old_z, sign256), _mm256_xor_si256(depth, sign256));
+            }
+            unsigned const pass32 = static_cast<unsigned>(_mm256_movemask_epi8(z_pass));
             if (pass32) {
                 __m256i const a16 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(ab + i));
                 __m256i const first = _mm256_set1_epi16(static_cast<short>(ab[i]));
