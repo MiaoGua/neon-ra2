@@ -149,6 +149,113 @@ void __cdecl Avx2AlphaLightRect(const std::uint8_t *alpha, std::uint16_t *dst, i
     _mm256_zeroupper();
 }
 
+void Avx2SpotLightBlendRect(const std::uint8_t *alpha, std::uint16_t *dst, int alpha_pitch,
+                            int dst_pitch_bytes, int width, int height, std::uint32_t spot_flags,
+                            const std::uint32_t *channel_shifts) noexcept {
+    if (!alpha || !dst || !channel_shifts || width <= 0 || height <= 0) {
+        _mm256_zeroupper();
+        return;
+    }
+
+    unsigned const shRPos = channel_shifts[0] & 31u, shRLoss = channel_shifts[1] & 31u;
+    unsigned const shBPos = channel_shifts[2] & 31u, shBLoss = channel_shifts[3] & 31u;
+    unsigned const shGPos = channel_shifts[4] & 31u, shGLoss = channel_shifts[5] & 31u;
+    bool const rgb565 = shRPos == 11 && shRLoss == 3 && shBPos == 0 && shBLoss == 3 &&
+                        shGPos == 5 && shGLoss == 2;
+    bool const darken = (spot_flags & 1u) != 0;
+    bool const brighten_r = (spot_flags & 2u) == 0;
+    bool const brighten_g = (spot_flags & 4u) == 0;
+    bool const brighten_b = (spot_flags & 8u) == 0;
+
+    const std::uint8_t *arow = alpha;
+    unsigned char *drow = reinterpret_cast<unsigned char *>(dst);
+    auto const blend_scalar = [&](int x, int end) noexcept {
+        for (; x < end; ++x) {
+            std::uint8_t const a = arow[x];
+            if (!a) continue;
+            auto *out = drow + std::size_t(x) * 2u;
+            std::uint16_t px;
+            std::memcpy(&px, out, sizeof(px));
+            std::int32_t const sc = darken ? 256 - a : 256 + a;
+            auto const channel = [=](unsigned pos, unsigned loss, bool brighten) noexcept {
+                std::uint32_t const bits = static_cast<std::uint8_t>(px >> pos);
+                std::int32_t c = static_cast<std::uint8_t>(bits << loss);
+                if (darken) c = (c * sc) >> 8;
+                else if (brighten) c = std::min(255, (c * sc) >> 8);
+                return (static_cast<std::uint32_t>(c) >> loss) << pos;
+            };
+            px = static_cast<std::uint16_t>(channel(shRPos, shRLoss, brighten_r) |
+                                            channel(shGPos, shGLoss, brighten_g) |
+                                            channel(shBPos, shBLoss, brighten_b));
+            std::memcpy(out, &px, sizeof(px));
+        }
+    };
+
+    int const vector_width = width & ~15;
+    __m256i const zero = _mm256_setzero_si256();
+    __m256i const mask_f8 = _mm256_set1_epi16(0x00F8);
+    __m256i const mask_fc = _mm256_set1_epi16(0x00FC);
+    __m256i const c255 = _mm256_set1_epi16(255);
+    __m256i const c256 = _mm256_set1_epi16(256);
+    for (int y = 0; y < height; ++y) {
+        int x = 0;
+        if (rgb565) {
+            while (x < vector_width) {
+                int block_end = vector_width;
+                if (width - x >= 32) {
+                    block_end = x + 32;
+                    __m256i const a32 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(arow + x));
+                    if (_mm256_testz_si256(a32, a32)) {
+                        x = block_end;
+                        continue;
+                    }
+                }
+                for (; x < block_end; x += 16) {
+                    __m128i const a8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(arow + x));
+                    if (_mm_testz_si128(a8, a8)) continue;
+                    __m256i const a16 = _mm256_cvtepu8_epi16(a8);
+                    auto *out = reinterpret_cast<__m256i *>(drow + std::size_t(x) * 2u);
+                    __m256i const px = _mm256_loadu_si256(out);
+                    __m256i const r8 = _mm256_and_si256(_mm256_srli_epi16(px, 8), mask_f8);
+                    __m256i const g8 = _mm256_and_si256(_mm256_srli_epi16(px, 3), mask_fc);
+                    __m256i const b8 = _mm256_and_si256(_mm256_slli_epi16(px, 3), mask_f8);
+                    __m256i r, g, b;
+                    if (darken) {
+                        __m256i const sc = _mm256_sub_epi16(c256, a16);
+                        r = _mm256_and_si256(_mm256_srli_epi16(_mm256_mullo_epi16(r8, sc), 8), mask_f8);
+                        g = _mm256_and_si256(_mm256_srli_epi16(_mm256_mullo_epi16(g8, sc), 8), mask_fc);
+                        b = _mm256_srli_epi16(_mm256_mullo_epi16(b8, sc), 11);
+                    } else {
+                        auto const brighten = [&](const __m256i &c8) noexcept {
+                            __m256i const gain = _mm256_srli_epi16(_mm256_mullo_epi16(c8, a16), 8);
+                            return _mm256_min_epu16(_mm256_add_epi16(c8, gain), c255);
+                        };
+                        r = _mm256_and_si256(brighten_r ? brighten(r8) : r8, mask_f8);
+                        g = _mm256_and_si256(brighten_g ? brighten(g8) : g8, mask_fc);
+                        b = _mm256_srli_epi16(brighten_b ? brighten(b8) : b8, 3);
+                    }
+                    __m256i const out_px = _mm256_or_si256(
+                        _mm256_or_si256(_mm256_slli_epi16(r, 8), _mm256_slli_epi16(g, 3)), b);
+                    __m256i const res = _mm256_blendv_epi8(out_px, px, _mm256_cmpeq_epi16(a16, zero));
+                    _mm256_storeu_si256(out, res);
+                }
+            }
+        } else {
+            for (; x < vector_width; x += 16) {
+                __m128i const a8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(arow + x));
+                if (_mm_testz_si128(a8, a8)) continue;
+                blend_scalar(x, x + 16);
+            }
+        }
+        blend_scalar(x, width);
+        if (y + 1 < height) {
+            arow += alpha_pitch;
+            drow += dst_pitch_bytes;
+        }
+    }
+    _mm256_zeroupper();
+}
+
 void Avx2PlainKey0_8_RemapSpan(std::uint8_t *dst, const std::uint8_t *src, int length,
                                const std::uint8_t *remap) noexcept {
     if (length <= 0 || !dst || !src || !remap) {

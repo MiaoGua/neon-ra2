@@ -311,6 +311,34 @@ inline std::size_t EmitDist2DObjUnwind(std::uint8_t *dst, std::uint32_t dst_va, 
     return syringe_detail::EmitWithJump(dst, dst_va, body, fn_va);
 }
 
+// Pop ST(0) and return its truncated signed 64-bit value in EDX:EAX.
+inline std::size_t EmitFtolSse3(std::uint8_t *dst) {
+    if (!dst) return 0;
+    static constexpr std::uint8_t code[] = {
+        0x83, 0xEC, 0x08, 0xDD, 0x0C, 0x24,
+        0x8B, 0x04, 0x24, 0x8B, 0x54, 0x24, 0x04,
+        0x83, 0xC4, 0x08, 0xC3
+    };
+    static_assert(sizeof(code) == 17);
+    std::memcpy(dst, code, sizeof(code));
+    return sizeof(code);
+}
+
+// Pass EBP and the original ESP to the spotlight dispatcher, then resume drawing.
+inline std::size_t EmitSpotLightTrampoline(std::uint8_t *dst, std::uint32_t dst_va,
+                                           std::uint32_t dispatch_va, std::uint32_t resume_va) {
+    if (!dst) return 0;
+    dst[0] = 0x8B;
+    dst[1] = 0xD4;
+    dst[2] = 0x8B;
+    dst[3] = 0xCD;
+    dst[4] = 0xE8;
+    syringe_detail::Store32(dst + 5, dispatch_va - (dst_va + 9u));
+    dst[9] = 0xE9;
+    syringe_detail::Store32(dst + 10, resume_va - (dst_va + 14u));
+    return 14;
+}
+
 inline std::int32_t ClampDist2DSq(std::int32_t dx, std::int32_t dy) noexcept {
     std::uint64_t const u = static_cast<std::uint64_t>(std::int64_t(dx) * dx)
         + static_cast<std::uint64_t>(std::int64_t(dy) * dy);
@@ -1026,6 +1054,54 @@ inline void SafeAdjustThreatRegions(int *regions, int region_count, int region, 
     }
 }
 
+inline float FastMathSqrtRetailF(double value, const std::uint32_t *sqrt_table) noexcept {
+    if (value == 0.0) return 0.0f;
+    if (value < 0.0) value = -value;
+    // Keep the narrowed float bits in registers on x86 MSVC.
+    std::uint32_t const bits = static_cast<std::uint32_t>(
+        _mm_cvtsi128_si32(_mm_castps_si128(_mm_cvtsd_ss(_mm_setzero_ps(), _mm_set_sd(value)))));
+    int exp = static_cast<int>(bits >> 23) - 127;
+    std::uint32_t mant = bits & 0x7FFFFFu;
+    if (exp & 1) mant |= 0x800000u;
+    exp >>= 1;
+    std::uint32_t const out = sqrt_table[mant >> 10] + (static_cast<std::uint32_t>(exp + 127) << 23);
+    return std::bit_cast<float>(out);
+}
+
+inline double FastMathSqrtRetail(double value, const std::uint32_t *sqrt_table) noexcept {
+    return static_cast<double>(FastMathSqrtRetailF(value, sqrt_table));
+}
+
+inline double FastMathAtan2Retail(double y_d, double x_d, float scale, const float *atan_table,
+                                  float half_pi, float neg_half_pi, double pi) noexcept {
+    float const x = static_cast<float>(x_d);
+    float const y = static_cast<float>(y_d);
+    if (x == 0.0f) {
+        if (y == 0.0f) return 0.0;
+        return y > 0.0f ? static_cast<double>(half_pi) : static_cast<double>(neg_half_pi);
+    }
+    double const scaled = std::fabs((static_cast<double>(y) / static_cast<double>(x)) / static_cast<double>(scale));
+    double res = scaled < 4097.0 ? static_cast<double>(atan_table[static_cast<int>(scaled)]) : static_cast<double>(half_pi);
+    if (x < 0.0f) res = pi - res;
+    if (y < 0.0f) res = -res;
+    return res;
+}
+
+// Odd samples advance one entry unless already at the end of the sine or cosine range.
+inline float FastMathSinCosRetailF(double rad, float scale, const float *sin_table, bool is_cos) noexcept {
+    int const raw = static_cast<int>(rad * static_cast<double>(scale));
+    bool const odd = (raw & 1) != 0;
+    int idx = (raw / 2) % 8192;
+    if (idx < 0) idx += 8192;
+    if (is_cos) idx += 2048;
+    if (odd && idx < (is_cos ? 0x27FF : 0x1FFF)) ++idx;
+    return sin_table[idx];
+}
+
+inline double FastMathSinCosRetail(double rad, float scale, const float *sin_table, bool is_cos) noexcept {
+    return static_cast<double>(FastMathSinCosRetailF(rad, scale, sin_table, is_cos));
+}
+
 inline float RetailFastSqrtFromTable(std::uint32_t d2, const std::uint32_t *tab) {
     if (d2 == 0) return 0.0f;
     float f = static_cast<float>(static_cast<double>(d2));
@@ -1055,6 +1131,35 @@ public:
         return RetailFastSqrtFromTable(static_cast<std::uint32_t>(d2), tab);
     }
 };
+
+// A start frame of -1 keeps the remaining rotation time fixed.
+inline bool FacingIsRotatingAt(int start_frame, int timer_frames, std::int16_t rot, int cur_frame) noexcept {
+    if (rot <= 0) return false;
+    int rem = timer_frames;
+    if (start_frame != -1) {
+        int const elapsed = cur_frame - start_frame;
+        if (elapsed >= rem) return false;
+        rem -= elapsed;
+    }
+    return rem != 0;
+}
+
+inline std::uint16_t FacingCurrentRawAt(std::uint16_t desired, std::uint16_t start, int start_frame,
+                                        int timer_frames, std::int16_t rot, int cur_frame) noexcept {
+    if (rot <= 0) return desired;
+    int rem = timer_frames;
+    if (start_frame != -1) {
+        int const elapsed = cur_frame - start_frame;
+        if (elapsed >= rem) return desired;
+        rem -= elapsed;
+    }
+    if (rem == 0) return desired;
+    int const diff = static_cast<int>(static_cast<std::int16_t>(desired - start));
+    int const abs_diff = diff < 0 ? -diff : diff;
+    int const steps = static_cast<std::int16_t>(abs_diff / static_cast<int>(rot));
+    if (steps <= 0) return desired;
+    return static_cast<std::uint16_t>(desired - static_cast<std::uint16_t>((diff / steps) * rem));
+}
 
 struct RegularPathNode {
     std::uint32_t cell_slot;
@@ -2614,6 +2719,60 @@ inline void __cdecl Sse2AlphaLightRect(const std::uint8_t *alpha, std::uint16_t 
     }
 }
 
+// Zero alpha leaves pixels untouched. Darkening affects all channels regardless of the brighten flags.
+inline void Sse2SpotLightBlendRect(const std::uint8_t *alpha, std::uint16_t *dst, int alpha_pitch,
+                                   int dst_pitch_bytes, int width, int height, std::uint32_t spot_flags,
+                                   const std::uint32_t *channel_shifts) noexcept {
+    if (!alpha || !dst || !channel_shifts || width <= 0 || height <= 0) return;
+
+    unsigned const shRPos = channel_shifts[0] & 31u, shRLoss = channel_shifts[1] & 31u;
+    unsigned const shBPos = channel_shifts[2] & 31u, shBLoss = channel_shifts[3] & 31u;
+    unsigned const shGPos = channel_shifts[4] & 31u, shGLoss = channel_shifts[5] & 31u;
+    bool const darken = (spot_flags & 1u) != 0;
+    bool const brighten_r = (spot_flags & 2u) == 0;
+    bool const brighten_g = (spot_flags & 4u) == 0;
+    bool const brighten_b = (spot_flags & 8u) == 0;
+
+    const std::uint8_t *arow = alpha;
+    unsigned char *drow = reinterpret_cast<unsigned char *>(dst);
+    auto const blend_scalar = [&](int x, int end) noexcept {
+        for (; x < end; ++x) {
+            std::uint8_t const a = arow[x];
+            if (!a) continue;
+            auto *out = drow + std::size_t(x) * 2u;
+            std::uint16_t px;
+            std::memcpy(&px, out, sizeof(px));
+            std::int32_t const sc = darken ? 256 - a : 256 + a;
+            auto const channel = [=](unsigned pos, unsigned loss, bool brighten) noexcept {
+                std::uint32_t const bits = static_cast<std::uint8_t>(px >> pos);
+                std::int32_t c = static_cast<std::uint8_t>(bits << loss);
+                if (darken) c = (c * sc) >> 8;
+                else if (brighten) c = std::min(255, (c * sc) >> 8);
+                return (static_cast<std::uint32_t>(c) >> loss) << pos;
+            };
+            px = static_cast<std::uint16_t>(channel(shRPos, shRLoss, brighten_r) |
+                                            channel(shGPos, shGLoss, brighten_g) |
+                                            channel(shBPos, shBLoss, brighten_b));
+            std::memcpy(out, &px, sizeof(px));
+        }
+    };
+
+    __m128i const zero = _mm_setzero_si128();
+    for (int y = 0; y < height; ++y) {
+        int x = 0;
+        for (; width - x >= 16; x += 16) {
+            __m128i const chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(arow + x));
+            if (_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, zero)) == 0xFFFF) continue;
+            blend_scalar(x, x + 16);
+        }
+        blend_scalar(x, width);
+        if (y + 1 < height) {
+            arow += alpha_pitch;
+            drow += dst_pitch_bytes;
+        }
+    }
+}
+
 inline int FastFindPtr32(const std::uint32_t *vec, int count, std::uint32_t target) {
     __m128i const needle = _mm_set1_epi32(static_cast<int>(target));
     int i = 0;
@@ -3482,6 +3641,31 @@ inline constexpr signed char cell_shadow_lut[256] = {
 inline int EvalCellShadowFromMask(bool visible, bool mapped, unsigned unmapped_neighbor_mask) {
     if (!mapped) return visible ? -1 : -2;
     return static_cast<int>(cell_shadow_lut[unmapped_neighbor_mask & 0xFFu]);
+}
+
+// Add the clamped ramp height to the cell base before truncating toward zero.
+inline int EvalCellHeight(int cell_height, unsigned ramp, int rx, int ry, int level_height) noexcept {
+    int const base = cell_height * level_height;
+    if (ramp == 0u || ramp > 20u) return base;
+
+    struct RampControl {
+        int xc, yc;
+        double base_m, max_m, extra_m;
+    };
+    static constexpr RampControl _ramp_control[20] = {
+        {1, 0, 0, 1, 0},  {0, 1, 0, 1, 0},  {-1, 0, 1, 1, 0},  {0, -1, 1, 1, 0},
+        {1, 1, -1, 1, 0}, {-1, 1, 0, 1, 0}, {-1, -1, 1, 1, 0}, {1, -1, 0, 1, 0},
+        {1, 1, 0, 1, 0},  {-1, 1, 0, 1, 0}, {-1, -1, 2, 1, 0}, {1, -1, 1, 1, 0},
+        {1, 1, 0, 2, 0},  {-1, 1, 1, 2, 0}, {-1, -1, 2, 2, 0}, {1, -1, 1, 2, 0},
+        {0, 0, 0, 0.5, 0.5}, {0, 0, 1, 0.5, -0.5}, {0, 0, 0, 0.5, 0.5}, {0, 0, 1, 0.5, -0.5}
+    };
+    auto const &rc = _ramp_control[ramp - 1u];
+    double const lh = static_cast<double>(level_height), slope = lh * (1.0 / 256.0);
+    double rh = (rx & 255) * rc.xc * slope + (ry & 255) * rc.yc * slope + rc.base_m * lh + rc.extra_m * lh;
+    double const max_h = rc.max_m * lh;
+    if (rh < 0.0) rh = 0.0;
+    else if (rh > max_h) rh = max_h;
+    return static_cast<int>(static_cast<double>(base) + rh);
 }
 
 struct LocalRadarBounds {

@@ -679,6 +679,85 @@ void AlphaLightRectBitExact() {
     }
 }
 
+void SpotLightBitExact() {
+    constexpr std::uint32_t shifts565[] = {11, 3, 0, 3, 5, 2};
+    constexpr std::uint32_t shifts555[] = {10, 3, 0, 3, 5, 3};
+
+    // Darkening rounds each channel's loss up regardless of the masks. Zero alpha preserves even the RGB555 spare bit.
+    auto reference = [](std::uint16_t px, unsigned a, std::uint32_t flags, bool rgb565) {
+        if (!a) return px;
+        auto channel = [=](unsigned value, unsigned limit, unsigned disable) {
+            if (flags & 1u) return value - (value * a + 255u) / 256u;
+            if (flags & disable) return value;
+            return std::min(limit, value + value * a / 256u);
+        };
+        unsigned const red_shift = rgb565 ? 11u : 10u, green_max = rgb565 ? 63u : 31u;
+        unsigned const r = channel((px >> red_shift) & 31u, 31u, 2u);
+        unsigned const g = channel((px >> 5) & green_max, green_max, 4u);
+        unsigned const b = channel(px & 31u, 31u, 8u);
+        return static_cast<std::uint16_t>((r << red_shift) | (g << 5) | b);
+    };
+
+    auto check = [&](int width, int height, auto sample) {
+        constexpr int guard = 33;
+        int const alpha_pitch = width + 13, stride = width + 7;
+        std::vector<std::uint8_t> alpha(alpha_pitch * height + 2 * guard, 0xD3);
+        std::vector<std::uint16_t> initial(stride * height + 2 * guard, 0xA55A);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                auto const [px, a] = sample(x, y);
+                alpha[guard + y * alpha_pitch + x] = a;
+                initial[guard + y * stride + x] = px;
+            }
+        }
+        auto const original_alpha = alpha;
+        auto expected = initial, actual = initial;
+        auto check_mode = [&](bool rgb565, std::uint32_t flags) {
+            for (int y = 0; y < height; ++y) {
+                auto const *row = alpha.data() + guard + y * alpha_pitch;
+                for (int x = 0; x < width; ++x) {
+                    int const i = guard + y * stride + x;
+                    expected[i] = reference(initial[i], row[x], flags, rgb565);
+                }
+            }
+            auto compare = [&](auto blend, const char *name) {
+                actual = initial;
+                blend(alpha.data() + guard, actual.data() + guard, alpha_pitch, stride * 2, width, height,
+                      flags, rgb565 ? shifts565 : shifts555);
+                Require(alpha == original_alpha, "spotlight modified alpha or its guards");
+                if (actual == expected) return;
+                auto const diff = std::mismatch(actual.begin(), actual.end(), expected.begin());
+                auto const i = diff.first - actual.begin();
+                char message[192];
+                std::snprintf(message, sizeof(message),
+                    "%s RGB%d flags=%u width=%d row=%td column=%td pixel=%04X got=%04X expected=%04X",
+                    name, rgb565 ? 565 : 555, unsigned(flags), width, (i - guard) / stride, (i - guard) % stride,
+                    unsigned(initial[i]), unsigned(*diff.first), unsigned(*diff.second));
+                throw std::runtime_error(message);
+            };
+            compare(Sse2SpotLightBlendRect, "Sse2SpotLightBlendRect");
+            if (CpuHasAvx2()) compare(Avx2SpotLightBlendRect, "Avx2SpotLightBlendRect");
+        };
+        for (std::uint32_t flags = 0; flags < 16; ++flags) {
+            check_mode(true, flags);
+            check_mode(false, flags);
+        }
+    };
+
+    constexpr std::uint8_t levels[] = {0, 1, 17, 127, 128, 254, 255};
+    check(65536, static_cast<int>(std::size(levels)), [&](int x, int y) {
+        return std::pair{static_cast<std::uint16_t>(x), levels[y]};
+    });
+    for (int width : {1, 15, 17, 31, 33, 49}) {
+        check(width, 5, [&](int x, int y) {
+            auto const px = static_cast<std::uint16_t>(0x8123 + 7919 * x + 3511 * y);
+            auto a = y == 0 ? levels[x % std::size(levels)] : static_cast<std::uint8_t>(37 * x + 61 * y + 3);
+            if (y == 1 || (y == 2 && x < 32) || (y == 3 && x >= 16 && x < 32)) a = 0;
+            return std::pair{px, a};
+        });
+    }
+}
+
 auto MakeGuardedRleEncoder() {
     SYSTEM_INFO info{};
     GetSystemInfo(&info);
@@ -939,6 +1018,129 @@ void Avx2RowsBitExact() {
     }
 }
 
+void CellHeightAndFastMathTests() {
+    constexpr int level_height = 104;
+    constexpr int positions[][2] = {{0, 0}, {128, 128}, {255, 0}, {0, 255}, {255, 255}, {37, 201}};
+    for (auto const &[x, y] : positions) {
+        // Rises in 256ths of a level are clamped before adding the base and truncating the total toward zero.
+        int const rises[] = {
+            x, y, 256 - x, 256 - y,
+            x + y - 256, y - x, 256 - x - y, x - y,
+            x + y, y - x, 512 - x - y, 256 + x - y,
+            x + y, 256 + y - x, 512 - x - y, 256 + x - y,
+            128, 128, 128, 128
+        };
+        static_assert(std::size(rises) == 20);
+        for (int cell_height : {-3, 0, 5}) {
+            int const base = cell_height * level_height;
+            Require(EvalCellHeight(cell_height, 0, x, y, level_height) == base, "flat cell height differs");
+            Require(EvalCellHeight(cell_height, 21, x, y, level_height) == base
+                    && EvalCellHeight(cell_height, UINT32_MAX, x, y, level_height) == base,
+                    "unknown ramp changed the cell base");
+            for (unsigned ramp = 1; ramp <= 20; ++ramp) {
+                int const limit = ramp <= 12 ? 256 : (ramp <= 16 ? 512 : 128);
+                int const rise = std::clamp(rises[ramp - 1], 0, limit);
+                int const expected = (base * 256 + rise * level_height) / 256;
+                int const actual = EvalCellHeight(cell_height, ramp, x, y, level_height);
+                Require(actual >= base && actual <= base + limit * level_height / 256, "cell ramp exceeded its bounds");
+                if (actual != expected) {
+                    char message[128];
+                    std::snprintf(message, sizeof(message), "cell=%d ramp=%u x=%d y=%d got=%d expected=%d",
+                                  cell_height, ramp, x, y, actual, expected);
+                    throw std::runtime_error(message);
+                }
+                Require(EvalCellHeight(cell_height, ramp, x + 256, y - 256, level_height) == expected,
+                        "cell ramp used coordinates outside the low byte");
+            }
+        }
+    }
+
+    // The synthetic mantissa represents 1 + index / 16384; odd exponents select the upper half.
+    std::vector<std::uint32_t> sqrt_table(16384);
+    for (std::uint32_t i = 0; i < sqrt_table.size(); ++i) sqrt_table[i] = i << 9;
+    auto root = [&](double value) { return FastMathSqrtRetail(value, sqrt_table.data()); };
+    Require(std::bit_cast<std::uint64_t>(root(0.0)) == 0 && std::bit_cast<std::uint64_t>(root(-0.0)) == 0,
+            "retail square root did not return positive zero for both zeros");
+    Require(root(4.0) == 2.0 && root(-4.0) == root(4.0), "retail square root did not use the magnitude");
+    for (int n = -63; n <= 63; ++n) {
+        double const scale = std::ldexp(1.0, n);
+        double const square = scale * scale;
+        Require(root(square) == scale && root(2.0 * square) == 1.5 * scale,
+                "retail square root mishandled an even or odd power of two");
+    }
+    for (int i = 0; i < 8192; ++i) {
+        double const value = 1.0 + (i + 0.5) / 8192.0;
+        double const expected = 1.0 + i / 16384.0;
+        Require(root(value) == expected && root(-2.0 * value) == expected + 0.5,
+                "retail square root selected the wrong mantissa bucket");
+    }
+
+    constexpr double pi = 3.141592653589793;
+    constexpr float half_pi = static_cast<float>(pi / 2);
+    std::vector<float> atan_table(4097);
+    for (std::size_t i = 0; i < atan_table.size(); ++i) atan_table[i] = static_cast<float>(i) / 4096.0f;
+    auto angle = [&](double y, double x) {
+        return FastMathAtan2Retail(y, x, 1.0f / 1024.0f, atan_table.data(), half_pi, -half_pi, pi);
+    };
+    Require(angle(0, 0) == 0.0 && angle(1, 0) == half_pi && angle(-1, 0) == -half_pi,
+            "retail atan2 vertical axis differs");
+    double const acute = atan_table[682];
+    Require(angle(2, 3) == acute && angle(2, -3) == pi - acute
+            && angle(-2, -3) == -(pi - acute) && angle(-2, 3) == -acute,
+            "retail atan2 quadrant or truncated ratio differs");
+    Require(angle(4096.75, 1024) == atan_table.back() && angle(4097, 1024) == half_pi
+            && angle(-8, 1) == -half_pi, "retail atan2 last entry or overflow clamp differs");
+    Require(angle(1.0, 1e-12) == half_pi && angle(-1.0, -1e-12) == -(pi - half_pi),
+            "retail atan2 failed to clamp a ratio beyond the int32 index range");
+
+    std::vector<float> sin_table(0x2800);
+    for (std::size_t i = 0; i < sin_table.size(); ++i) sin_table[i] = static_cast<float>(i) + 0.25f;
+    auto check_trig = [&](int raw, int sine, int cosine) {
+        double const rad = raw / 8.0;
+        Require(FastMathSinCosRetail(rad, 8.0f, sin_table.data(), false) == sin_table[sine],
+                "retail sine index differs");
+        Require(FastMathSinCosRetail(rad, 8.0f, sin_table.data(), true) == sin_table[cosine],
+                "retail cosine index differs");
+    };
+    check_trig(0, 0, 0x800);
+    check_trig(6, 3, 0x803);
+    check_trig(7, 4, 0x804);
+    check_trig(-1, 1, 0x801);
+    check_trig(-6, 0x1FFD, 0x27FD);
+    check_trig(-7, 0x1FFE, 0x27FE);
+    check_trig(0x3FFD, 0x1FFF, 0x27FF);
+    check_trig(0x3FFE, 0x1FFF, 0x27FF);
+    check_trig(0x3FFF, 0x1FFF, 0x27FF);
+    check_trig(-3, 0x1FFF, 0x27FF);
+    check_trig(0x4000, 0, 0x800);
+    check_trig(100000 * 0x4000 + 7, 4, 0x804);
+    check_trig(-100000 * 0x4000 - 7, 0x1FFE, 0x27FE);
+
+    // The shortest turns between FF00 and 0100 cross zero in opposite directions.
+    auto check_facing = [](int start_frame, int frames, std::int16_t rot, int now, bool rotating,
+                           std::uint16_t positive, std::uint16_t negative) {
+        Require(FacingIsRotatingAt(start_frame, frames, rot, now) == rotating, "facing timer state differs");
+        Require(FacingCurrentRawAt(0x0100, 0xFF00, start_frame, frames, rot, now) == positive,
+                "positive facing wrap differs");
+        Require(FacingCurrentRawAt(0xFF00, 0x0100, start_frame, frames, rot, now) == negative,
+                "negative facing wrap differs");
+    };
+    check_facing(100, 4, 0, 101, false, 0x0100, 0xFF00);
+    check_facing(100, 4, -128, 101, false, 0x0100, 0xFF00);
+    check_facing(-1, 3, 128, 0, true, 0xFF80, 0x0080);
+    check_facing(-1, 3, 128, 1000, true, 0xFF80, 0x0080);
+    check_facing(-1, 0, 128, 1000, false, 0x0100, 0xFF00);
+    check_facing(100, 4, 128, 100, true, 0xFF00, 0x0100);
+    check_facing(100, 4, 128, 101, true, 0xFF80, 0x0080);
+    check_facing(100, 4, 128, 102, true, 0, 0);
+    check_facing(100, 4, 128, 103, true, 0x0080, 0xFF80);
+    check_facing(100, 4, 128, 104, false, 0x0100, 0xFF00);
+    check_facing(100, 4, 128, 105, false, 0x0100, 0xFF00);
+    check_facing(100, 4, 513, 101, true, 0x0100, 0xFF00);
+    Require(FacingCurrentRawAt(11, 0, 100, 3, 3, 101) == 5 && FacingCurrentRawAt(0, 11, 100, 3, 3, 101) == 6,
+            "facing did not truncate the signed step before applying the remaining time");
+}
+
 #ifdef _M_IX86
 struct Dist2DProbe {
     static inline int ecx, arg1;
@@ -946,6 +1148,16 @@ struct Dist2DProbe {
         ecx = dx;
         arg1 = dy;
         return ClampDist2DSq(dx, dy);
+    }
+};
+
+struct SpotLightProbe {
+    static inline std::uint32_t ecx, edx;
+    static inline int calls;
+    static void __fastcall Target(std::uint32_t frame, std::uint32_t stack) {
+        ecx = frame;
+        edx = stack;
+        ++calls;
     }
 };
 
@@ -1060,6 +1272,75 @@ void TierBGuardTests() {
     check_distance(3, 4);
     check_distance(12, -35);
     check_distance(-30000, 40000);
+
+    // _ftol consumes ST(0) and returns the truncated integer in EDX:EAX without changing ECX.
+    if (CpuHasSse3()) {
+        constexpr std::uint32_t sentinel_ecx = 0x5A5AA5A5u;
+        volatile std::uint32_t ftol_ecx = 0;
+        auto *const ftol_stub = code + 64;
+        Require(EmitFtolSse3(ftol_stub) == 17, "unexpected SSE3 _ftol size");
+        cursor = code;
+        emit({0xB9});
+        emit32(sentinel_ecx);
+        emit({0xDD, 0x44, 0x24, 0x04, 0xE8});
+        emit32(va(ftol_stub) - va(cursor + 4));
+        emit({0x89, 0x0D});
+        emit32(va(&ftol_ecx));
+        emit({0xC3});
+        flush();
+
+        using Ftol = std::int64_t (__cdecl *)(double);
+        auto const convert = reinterpret_cast<Ftol>(code);
+        struct Conversion { double input; std::int64_t expected; };
+        constexpr Conversion cases[] = {
+            {0.0, 0}, {-0.0, 0}, {1.9, 1}, {-1.9, -1}, {12345.999, 12345}, {-12345.999, -12345},
+            {2147483647.9, 2147483647LL}, {-2147483648.9, -2147483648LL},
+            {5000000000.75, 5000000000LL}, {-5000000000.75, -5000000000LL}
+        };
+        for (auto const &[input, expected] : cases) {
+            ftol_ecx = 0;
+            Require(convert(input) == expected, "SSE3 _ftol returned the wrong signed 64-bit truncation");
+            Require(ftol_ecx == sentinel_ecx, "SSE3 _ftol changed ECX");
+        }
+    }
+
+    // The spotlight dispatcher receives EBP and the pre-call ESP, and drawing resumes with both intact.
+    constexpr std::uint32_t spot_ebp = 0x12345678u, spot_marker = 0xC0DEF00Du;
+    volatile std::uint32_t expected_esp = 0, resumed_esp = 0, resumed_ebp = 0;
+    volatile std::uint32_t entry_ebp = 0, restored_ebp = 0;
+    cursor = code;
+    emit({0x89, 0x2D});
+    emit32(va(&entry_ebp));
+    emit({0x55, 0xBD});
+    emit32(spot_ebp);
+    emit({0x89, 0x25});
+    emit32(va(&expected_esp));
+    auto const trampoline_size = EmitSpotLightTrampoline(cursor, va(cursor), va(&SpotLightProbe::Target), va(resume));
+    Require(trampoline_size == 14, "unexpected spotlight trampoline size");
+    cursor += trampoline_size;
+    emit({0x33, 0xC0, 0x5D, 0xC3});
+    cursor = resume;
+    emit({0x89, 0x25});
+    emit32(va(&resumed_esp));
+    emit({0x89, 0x2D});
+    emit32(va(&resumed_ebp));
+    emit({0x5D, 0x89, 0x2D});
+    emit32(va(&restored_ebp));
+    emit({0xB8});
+    emit32(spot_marker);
+    emit({0xC3});
+    flush();
+
+    using SpotCaller = std::uint32_t (__cdecl *)();
+    auto const draw = reinterpret_cast<SpotCaller>(code);
+    SpotLightProbe::calls = 0;
+    SpotLightProbe::ecx = SpotLightProbe::edx = 0;
+    auto const marker = draw();
+    Require(SpotLightProbe::calls == 1 && SpotLightProbe::ecx == spot_ebp
+            && expected_esp != 0 && SpotLightProbe::edx == expected_esp,
+            "spotlight dispatcher did not receive the original EBP and ESP exactly once");
+    Require(marker == spot_marker && resumed_esp == expected_esp && resumed_ebp == spot_ebp
+            && restored_ebp == entry_ebp, "spotlight trampoline missed the resume target or changed ESP or EBP");
 }
 #endif
 
@@ -1106,6 +1387,8 @@ void Avx2AndFastPathTests() {
     }
 
     AlphaLightRectBitExact();
+    SpotLightBitExact();
+    CellHeightAndFastMathTests();
     if (CpuHasAvx2()) {
         Avx2RemapBitExact();
         Avx2AlphaZReadBitExact();

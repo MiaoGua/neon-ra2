@@ -343,6 +343,15 @@ void PatchRel32Jump(Address site, Address target) {
     FlushInstructionCache(GetCurrentProcess(), code, 5);
 }
 
+void PatchInlineCode(Address site, const std::uint8_t *bytes, std::size_t len) {
+    auto *code = reinterpret_cast<void *>(site);
+    DWORD old{}, ignored{};
+    if (!VirtualProtect(code, len, PAGE_EXECUTE_READWRITE, &old)) return;
+    std::memcpy(code, bytes, len);
+    VirtualProtect(code, len, old, &ignored);
+    FlushInstructionCache(GetCurrentProcess(), code, len);
+}
+
 void PatchVtableSlot(Address slot_va, Address expected, Address replacement) {
     auto *slot = reinterpret_cast<LONG *>(slot_va);
     MEMORY_BASIC_INFORMATION region{};
@@ -644,6 +653,97 @@ unsigned char __fastcall FastBSurfaceFillRect(Address self, void *, const BoxRec
     return 1;
 }
 
+Address __fastcall FastMapCellByCoord(Address map, void *, const std::int32_t *coord) {
+    int const cx = coord[0] / 256, cy = coord[1] / 256;
+    int const idx = (cy << 9) + cx;
+    if (idx >= 0 && idx < Read<int>(map, 0x140)) {
+        auto const *arr = Read<const Address *>(map, 0x13C);
+        if (arr && arr[idx]) return arr[idx];
+    }
+    Write<CellWord>(0x00ABDC74u, CellWord{static_cast<short>(cx), static_cast<short>(cy)});
+    return 0x00ABDC50u;
+}
+
+Address __fastcall FastMapCellByCell(Address map, void *, const CellWord *cell) {
+    int const idx = (static_cast<int>(cell->y) << 9) + static_cast<int>(cell->x);
+    if (static_cast<unsigned>(idx) < 0x40000u) {
+        auto const *arr = Read<const Address *>(map, 0x13C);
+        if (arr && arr[idx]) return arr[idx];
+    }
+    Write<CellWord>(0x00ABDC74u, *cell);
+    return 0x00ABDC50u;
+}
+
+int __fastcall FastCellGetHeight(Address cell, void *, const std::int32_t *pt) {
+    int const lh = Read<int>(0x0089E7C0u);
+    int const ch = static_cast<int>(Read<signed char>(cell, 0x11B));
+    unsigned const ramp = Read<unsigned char>(cell, 0x11C);
+    return ramp == 0u ? ch * lh : EvalCellHeight(ch, ramp, pt[0], pt[1], lh);
+}
+
+__forceinline int MapGetHeightGLInline(int x, int y) {
+    int const cx = x / 256, cy = y / 256;
+    int const idx = (cy << 9) + cx;
+    Address cell = 0;
+    if (idx >= 0 && idx < Read<int>(0x0087F928u)) {
+        auto const *arr = Read<const Address *>(0x0087F924u);
+        if (arr) cell = arr[idx];
+    }
+    if (!cell) {
+        Write<CellWord>(0x00ABDC74u, CellWord{static_cast<short>(cx), static_cast<short>(cy)});
+        cell = 0x00ABDC50u;
+    }
+    int const lh = Read<int>(0x0089E7C0u), ch = static_cast<int>(Read<signed char>(cell, 0x11B));
+    unsigned const ramp = Read<unsigned char>(cell, 0x11C);
+    return ramp == 0u ? ch * lh : EvalCellHeight(ch, ramp, x, y, lh);
+}
+
+int __fastcall FastMapGetHeightGL(Address, void *, const std::int32_t *coord) {
+    return MapGetHeightGLInline(coord[0], coord[1]);
+}
+
+int __fastcall FastObjectGetHeight(Address self) {
+    int const x = Read<int>(self, 0x9C), y = Read<int>(self, 0xA0), z = Read<int>(self, 0xA4);
+    int agl = z - MapGetHeightGLInline(x, y);
+    if (Read<unsigned char>(self, 0x8C) != 0) agl -= Read<int>(0x00AC13BCu);
+    return agl;
+}
+
+// On x86, sqrt, sin and cos can return retail float results in ST(0) without widening them.
+float __cdecl FastSqrtHook(double v) {
+    return FastMathSqrtRetailF(v, reinterpret_cast<const std::uint32_t *>(0x008650BCu));
+}
+
+double __cdecl FastAtan2Hook(double y, double x) {
+    return FastMathAtan2Retail(y, x, Read<float>(0x008650B8u), reinterpret_cast<const float *>(0x008610B4u),
+                               Read<float>(0x007E897Cu), Read<float>(0x007E8980u), Read<double>(0x007E44D0u));
+}
+
+float __cdecl FastSinHook(double rad) {
+    return FastMathSinCosRetailF(rad, Read<float>(0x008223B0u), reinterpret_cast<const float *>(0x0084F084u), false);
+}
+
+float __cdecl FastCosHook(double rad) {
+    return FastMathSinCosRetailF(rad, Read<float>(0x008223B4u), reinterpret_cast<const float *>(0x0084F084u), true);
+}
+
+void __fastcall FastSpotLightDispatch(Address spot_self, const std::uint8_t *sp) {
+    auto const *alpha_src = *reinterpret_cast<const std::uint8_t *const *>(sp + 0x1Cu);
+    auto *const dst = *reinterpret_cast<std::uint16_t *const *>(sp + 0x18u);
+    int const dst_pitch = *reinterpret_cast<const std::int32_t *>(sp + 0x24u);
+    int const width = *reinterpret_cast<const std::int32_t *>(sp + 0x5Cu);
+    int const height = *reinterpret_cast<const std::int32_t *>(sp + 0x60u);
+    std::uint32_t const spot_flags = Read<std::uint32_t>(spot_self, 0x14);
+    constexpr int alpha_pitch = 256;
+    auto const *channel_shifts = reinterpret_cast<const std::uint32_t *>(0x008A0DD0u);
+    FlushIfPointer(reinterpret_cast<const unsigned char *>(dst));
+    if (CpuHasAvx2()) {
+        Avx2SpotLightBlendRect(alpha_src, dst, alpha_pitch, dst_pitch, width, height, spot_flags, channel_shifts);
+    } else {
+        Sse2SpotLightBlendRect(alpha_src, dst, alpha_pitch, dst_pitch, width, height, spot_flags, channel_shifts);
+    }
+}
+
 void InstallDirectFastPaths(const RetailPaths &paths) {
     static constexpr std::uint8_t get_weapon[] = {
         0x56, 0x57, 0x8B, 0x7C, 0x24, 0x0C, 0x8B, 0xF1, 0x83, 0xFF, 0xFF, 0x75, 0x07, 0x5F, 0x33, 0xC0
@@ -654,13 +754,84 @@ void InstallDirectFastPaths(const RetailPaths &paths) {
     static constexpr std::uint8_t alpha_light[] = {
         0x55, 0x8B, 0xEC, 0x83, 0xC4, 0xDC, 0x53, 0x51, 0x52, 0x56, 0x57, 0x33, 0xC0, 0x89, 0x45, 0xEC
     };
-    if (paths.fast_syringe_hooks && MatchesCode(0x0070E140u, get_weapon))
-        PatchRel32Jump(0x0070E140u, reinterpret_cast<Address>(&FastTechnoGetWeapon));
+    if (paths.fast_syringe_hooks) {
+        if (MatchesCode(0x0070E140u, get_weapon))
+            PatchRel32Jump(0x0070E140u, reinterpret_cast<Address>(&FastTechnoGetWeapon));
+
+        static constexpr std::uint8_t ftol[] = {
+            0x83, 0xEC, 0x0C, 0xD9, 0x3C, 0x24, 0x8D, 0x44, 0x24, 0x04, 0x8B, 0x14, 0x24, 0x81, 0xE2, 0xFF
+        };
+        if (MatchesCode(0x007C5F00u, ftol) && CpuHasSse3()
+            && (Read<std::uint32_t>(0x00822D80u) & 0x0C00u) == 0x0C00u) {
+            std::uint8_t buf[17];
+            EmitFtolSse3(buf);
+            PatchInlineCode(0x007C5F00u, buf, sizeof(buf));
+        }
+
+        static constexpr std::uint8_t cell_height[] = {
+            0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x0C, 0xA0, 0x70, 0xE7, 0x89, 0x00, 0x56, 0xA8
+        };
+        static constexpr std::uint8_t map_height_gl[] = {
+            0x83, 0xEC, 0x08, 0x8B, 0x4C, 0x24, 0x0C, 0x56, 0x8B, 0x01, 0x8B, 0x51, 0x04, 0x89, 0x44, 0x24
+        };
+        static constexpr std::uint8_t object_height[] = {
+            0x83, 0xEC, 0x0C, 0x56, 0x8B, 0xF1, 0x8D, 0x86, 0x9C, 0x00, 0x00, 0x00, 0x8B, 0x8E, 0x9C, 0x00
+        };
+        if (MatchesCode(0x0047B3A0u, cell_height))
+            PatchRel32Jump(0x0047B3A0u, reinterpret_cast<Address>(&FastCellGetHeight));
+        if (MatchesCode(0x00578080u, map_height_gl))
+            PatchRel32Jump(0x00578080u, reinterpret_cast<Address>(&FastMapGetHeightGL));
+        if (MatchesCode(0x005F5F40u, object_height))
+            PatchRel32Jump(0x005F5F40u, reinterpret_cast<Address>(&FastObjectGetHeight));
+
+        static constexpr std::uint8_t math_sqrt[] = {
+            0xDD, 0x44, 0x24, 0x04, 0xD8, 0x15, 0x48, 0x17, 0x7E, 0x00, 0xDF, 0xE0, 0xF6, 0xC4, 0x40, 0x74
+        };
+        static constexpr std::uint8_t math_atan2[] = {
+            0x51, 0xDD, 0x44, 0x24, 0x10, 0xD9, 0x5C, 0x24, 0x00, 0xDD, 0x44, 0x24, 0x08, 0xD9, 0x5C, 0x24
+        };
+        static constexpr std::uint8_t math_sin[] = {
+            0xDD, 0x44, 0x24, 0x04, 0xD8, 0x0D, 0xB0, 0x23, 0x82, 0x00, 0xE8, 0x41, 0xB2, 0x2F, 0x00, 0x8A
+        };
+        static constexpr std::uint8_t math_cos[] = {
+            0xDD, 0x44, 0x24, 0x04, 0xD8, 0x0D, 0xB4, 0x23, 0x82, 0x00, 0xE8, 0xF1, 0xB1, 0x2F, 0x00, 0x8A
+        };
+        if (MatchesCode(0x004CAC40u, math_sqrt))
+            PatchRel32Jump(0x004CAC40u, reinterpret_cast<Address>(&FastSqrtHook));
+        if (MatchesCode(0x004CAE30u, math_atan2))
+            PatchRel32Jump(0x004CAE30u, reinterpret_cast<Address>(&FastAtan2Hook));
+        if (MatchesCode(0x004CACB0u, math_sin))
+            PatchRel32Jump(0x004CACB0u, reinterpret_cast<Address>(&FastSinHook));
+        if (MatchesCode(0x004CAD00u, math_cos))
+            PatchRel32Jump(0x004CAD00u, reinterpret_cast<Address>(&FastCosHook));
+
+        static constexpr std::uint8_t map_by_coord[] = {
+            0x56, 0x57, 0x8B, 0x7C, 0x24, 0x0C, 0x8B, 0x07, 0x99, 0x81, 0xE2, 0xFF, 0x00, 0x00, 0x00, 0x03
+        };
+        static constexpr std::uint8_t map_by_cell[] = {
+            0x8B, 0x54, 0x24, 0x04, 0x56, 0x0F, 0xBF, 0x42, 0x02, 0x0F, 0xBF, 0x32, 0xC1, 0xE0, 0x09, 0x03
+        };
+        if (MatchesCode(0x00565730u, map_by_coord))
+            PatchRel32Jump(0x00565730u, reinterpret_cast<Address>(&FastMapCellByCoord));
+        if (MatchesCode(0x005657A0u, map_by_cell))
+            PatchRel32Jump(0x005657A0u, reinterpret_cast<Address>(&FastMapCellByCell));
+    }
     if ((paths.fast_blitters || paths.reveal_area1) && MatchesCode(0x006D8700u, cell_shadow))
         PatchRel32Jump(0x006D8700u, reinterpret_cast<Address>(&FastCellShadow));
     if (paths.xsurface_fill)
         PatchVtableSlot(0x007E2080u, 0x007BB050u, reinterpret_cast<Address>(&FastBSurfaceFillRect));
     if (paths.fast_blitters) {
+        static constexpr std::uint8_t spot_light[] = {
+            0x8B, 0x45, 0x14, 0xA8, 0x01, 0x0F, 0x84, 0x49, 0x01, 0x00, 0x00, 0x8B, 0x44, 0x24, 0x60, 0x89
+        };
+        static constexpr std::uint8_t spot_resume[] = {
+            0x8B, 0x4C, 0x24, 0x30, 0x8B, 0x11, 0xFF, 0x52, 0x60, 0x8B, 0x4C, 0x24, 0x34, 0x8B, 0x01, 0xFF
+        };
+        if (MatchesCode(0x005FFB1Cu, spot_light) && MatchesCode(0x005FFF65u, spot_resume)) {
+            std::uint8_t buf[14];
+            EmitSpotLightTrampoline(buf, 0x005FFB1Cu, reinterpret_cast<Address>(&FastSpotLightDispatch), 0x005FFF65u);
+            PatchInlineCode(0x005FFB1Cu, buf, sizeof(buf));
+        }
         bool const avx2 = CpuHasAvx2();
         if (MatchesCode(0x007DF280u, alpha_light)) {
             PatchRel32Jump(0x007DF280u, avx2 ? reinterpret_cast<Address>(&Avx2AlphaLightRect)
@@ -2037,6 +2208,89 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastHierPath(SyringeRegister
     return finish(true);
 }
 
+namespace {
+
+__forceinline bool ReadFacingIsRotating(Address f, int cur_frame) {
+    return FacingIsRotatingAt(Read<int>(f, 8), Read<int>(f, 0x10), Read<std::int16_t>(f, 0x14), cur_frame);
+}
+
+__forceinline std::uint16_t ReadFacingRaw(Address f, int cur_frame) {
+    return FacingCurrentRawAt(Read<std::uint16_t>(f, 0), Read<std::uint16_t>(f, 4), Read<int>(f, 8),
+                              Read<int>(f, 0x10), Read<std::int16_t>(f, 0x14), cur_frame);
+}
+
+__forceinline int Dir8FromRaw(std::uint16_t raw) {
+    return static_cast<int>((((static_cast<unsigned>(raw) >> 12) + 1u) >> 1) & 7u);
+}
+
+__forceinline bool InMap512(CellWord w) {
+    return static_cast<unsigned>(w.x) < 512u && static_cast<unsigned>(w.y) < 512u;
+}
+
+// Return -1 when the retail CanEnterCell must decide.
+__declspec(noinline) int TryFastAlliedUnitEnter(Address foot, Address occ_obj, Address self_vtbl,
+                                               std::uint32_t self_allies, int self_dir8, int cur_frame,
+                                               int land, std::uint16_t passable_land_mask) {
+    if (occ_obj == foot || Read<Address>(occ_obj, 0x30) != 0 || Read<Address>(occ_obj) != self_vtbl
+        || static_cast<unsigned>(land) >= 16u) return -1;
+    int const owner = FootHouseId(occ_obj);
+    if (static_cast<unsigned>(owner) >= 32u || ((self_allies >> owner) & 1u) == 0u) return -1;
+    if (((passable_land_mask >> land) & 1u) == 0) return 7;
+
+    if (!Read<Address>(occ_obj, 0x5A4) && !ReadFacingIsRotating(occ_obj + 0x388u, cur_frame)) {
+        Address const loco = Read<Address>(occ_obj, 0x674);
+        if (!loco) return -1;
+        if (!Method<bool (__stdcall *)(Address)>(loco, 0x10)(loco)) return 6;
+    }
+    int const other_rev = Dir8FromRaw(static_cast<std::uint16_t>(
+        ReadFacingRaw(occ_obj + 0x388u, cur_frame) + 0x7FFFu));
+    return other_rev != self_dir8 && Read<unsigned char>(occ_obj, 0x6B6) != 0 ? 2 : -1;
+}
+
+__declspec(noinline) bool EvalMovingChainClear(Address ncell, Address self_vtbl, int cur_frame,
+                                              const Address *map_array) {
+    auto const chain_cell = [map_array](int x, int y) -> Address {
+        if (static_cast<unsigned>(x) < 512u && static_cast<unsigned>(y) < 512u) {
+            Address const cell = map_array[(y << 9) | x];
+            if (cell) return cell;
+        }
+        return 0x00ABDC50u;
+    };
+
+    Address occ = Read<Address>(ncell, 0xE4);
+    for (int depth = 0; depth < 10; ++depth) {
+        if (!occ) return true;
+        if (!(Read<unsigned char>(occ, 0x14) & 4u)) return false;
+        int fdir;
+        if (Read<double>(occ, 0x578) == 0.0) {
+            fdir = Read<int>(occ, 0x5E0);
+            if (fdir == -1) return true;
+        } else {
+            fdir = Dir8FromRaw(ReadFacingRaw(occ + 0x388u, cur_frame));
+        }
+        CellWord oc{};
+        if (Read<Address>(occ) == self_vtbl) {
+            oc = {static_cast<short>(Read<int>(occ, 0x9C) / 256),
+                  static_cast<short>(Read<int>(occ, 0xA0) / 256)};
+        } else {
+            Method<void (__thiscall *)(Address, CellWord *)>(occ, 0x1B8)(occ, &oc);
+        }
+        Address const next_c = chain_cell(oc.x + AdjacentCellDx[fdir & 7], oc.y + AdjacentCellDy[fdir & 7]);
+        bool next_br = false;
+        if ((Read<std::uint32_t>(next_c, 0x140) & 0x100u) != 0) {
+            next_br = Read<unsigned char>(occ, 0x8C) != 0;
+            if (!next_br) {
+                Address const occ_c = chain_cell(oc.x, oc.y);
+                next_br = int(Read<signed char>(occ_c, 0x11B)) - int(Read<signed char>(next_c, 0x11B)) > 2;
+            }
+        }
+        occ = Read<Address>(next_c, next_br ? 0xE8u : 0xE4u);
+    }
+    return false;
+}
+
+}
+
 extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeRegisters *r) {
     if (!r || r->origin != find_path_regular_hook || !Features().fast_regular_path || !r->ECX || !r->ESP) return 0;
     Address const astar = r->ECX;
@@ -2058,12 +2312,9 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
         || !cell_subzones || cell_zone_count <= 0 || unsigned(cell_zone_count) > (UINTPTR_MAX - cell_subzones) / 10u
         || play_w <= 0 || play_w > 512 || play_h <= 0 || play_h > 512) return 0;
 
-    auto const in_map = [](CellWord w) {
-        return static_cast<unsigned>(w.x) < 512u && static_cast<unsigned>(w.y) < 512u;
-    };
     auto const from_w = Read<CellWord>(from_ptr);
     auto const to_w = Read<CellWord>(to_ptr);
-    if (!in_map(from_w) || !in_map(to_w)) return 0;
+    if (!InMap512(from_w) || !InMap512(to_w)) return 0;
     auto const *from_slot = &map_array[(from_w.y << 9) + from_w.x];
     auto const *to_slot = &map_array[(to_w.y << 9) + to_w.x];
     Address const from_cell = *from_slot, to_cell = *to_slot;
@@ -2074,7 +2325,8 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
     if (!from_cell || !to_cell) return no_path();
     if (from_w.x >= stride || from_w.y >= stride || to_w.x >= stride || to_w.y >= stride) return 0;
 
-    if (!Read<Address>(foot)) return 0;
+    Address const self_vtbl = Read<Address>(foot);
+    if (!self_vtbl) return 0;
     auto const query_rtti = Method<QueryInt>(foot, 0x2C);
     auto const query_type = Method<QueryType>(foot, 0x84);
     if (!query_rtti || !query_type) return 0;
@@ -2158,6 +2410,17 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
         }
     }
 
+    int const cur_frame = Read<int>(0x00A8ED84u);
+    Address const self_house = Read<Address>(foot, 0x21C);
+    int const self_house_id = self_house ? Read<int>(self_house, 0x30) : -1;
+    std::uint32_t const self_allies = (self_house && static_cast<unsigned>(self_house_id) < 32u)
+        ? (Read<std::uint32_t>(self_house, 0x5788) | (1u << self_house_id)) : 0u;
+    int const self_mission = Read<int>(foot, 0xAC);
+    bool const self_simple_occ = fast_unit_enter && self_allies != 0u && self_mission != 7 && self_mission != 11
+        && Read<Address>(foot, 0x69C) == 0 && Read<unsigned char>(unit_type, 0xE18) == 0
+        && Method<Address>(foot, 0x3C) == 0x006F9DC0u;
+    int const self_dir8 = self_simple_occ ? Dir8FromRaw(ReadFacingRaw(foot + 0x388u, cur_frame)) : -1;
+
     int tries = 0;
     int working_idx = 0;
     while (working_idx >= 0 && tries < max_loops) {
@@ -2184,13 +2447,13 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
                 Address const tube_obj = tubes[from_tube];
                 if (!tube_obj) continue;
                 auto const exit_w = Read<CellWord>(tube_obj, 0x28);
-                if (!in_map(exit_w)) continue;
+                if (!InMap512(exit_w)) continue;
                 neighbor_slot = &map_array[(exit_w.y << 9) + exit_w.x];
             }
             Address const ncell = *neighbor_slot;
             if (!ncell) continue;
             auto const nw = Read<CellWord>(ncell, 0x24);
-            if (!in_map(nw)) continue;
+            if (!InMap512(nw)) continue;
             int const node_idx = face < 8 ? from_idx + facing_offsets[face] : nw.x + stride * nw.y;
             if (static_cast<unsigned>(node_idx) >= static_cast<unsigned>(grid_cells)) continue;
             std::uint32_t const nflags = Read<std::uint32_t>(ncell, 0x140);
@@ -2215,17 +2478,22 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
             if (flat_ground && g_RegularScratch.IsFlatBlocked(node_idx, cur_height)) continue;
             int move = -1;
             if (fast_unit_enter && flat_ground && cur_height != -1 && Read<unsigned char>(ncell, 0x11C) == 0
-                && Read<int>(ncell, 0x44) == -1 && Read<Address>(ncell, 0xE4) == 0
-                && InLocalRadarFlat(radar_bounds, nw.x, nw.y, nheight)) {
+                && Read<int>(ncell, 0x44) == -1 && InLocalRadarFlat(radar_bounds, nw.x, nw.y, nheight)) {
                 int const land = Read<int>(ncell, 0xEC);
-                if (static_cast<unsigned>(land) < 16u) {
-                    if (((passable_land_mask >> land) & 1u) == 0) {
-                        move = 7;
-                    } else {
-                        unsigned char const occ = Read<unsigned char>(ncell, 0x124) & 0x3Fu;
-                        if (occ == 0) move = 0;
-                        else if (occ & 0x20u) move = 2;
+                Address const occ_obj = Read<Address>(ncell, 0xE4);
+                if (occ_obj == 0) {
+                    if (static_cast<unsigned>(land) < 16u) {
+                        if (((passable_land_mask >> land) & 1u) == 0) {
+                            move = 7;
+                        } else {
+                            unsigned char const occ = Read<unsigned char>(ncell, 0x124) & 0x3Fu;
+                            if (occ == 0) move = 0;
+                            else if (occ & 0x20u) move = 2;
+                        }
                     }
+                } else if (self_simple_occ) {
+                    move = TryFastAlliedUnitEnter(foot, occ_obj, self_vtbl, self_allies, self_dir8, cur_frame,
+                                                  land, passable_land_mask);
                 }
             }
             if (move < 0) move = can_enter_fn(foot, ncell, face, cur_height, cur_cell, use_loco);
@@ -2239,8 +2507,18 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
             float step_cost;
             if (face == 8) {
                 step_cost = float(std::max(std::abs(cur_w.x - nw.x), std::abs(cur_w.y - nw.y)));
-            } else if (move == 0 && base_level && !(nflags & 0x40000u)) {
-                step_cost = move_mul + facing_costs[face];
+            } else if (base_level && static_cast<unsigned>(move) < 8u) {
+                static constexpr float move_costs[8] = {1.0f, 1000.0f, 1.0f, 1.0f, 60.0f, 20.0f, 8.0f, 10000.0f};
+                float raw_cost = move_costs[move];
+                if (move == 2) {
+                    if (avoidance == 2) {
+                        raw_cost = 1000.0f;
+                    } else if (avoidance != 0 || !EvalMovingChainClear(ncell, self_vtbl, cur_frame, map_array)) {
+                        raw_cost = 4.0f;
+                    }
+                }
+                if ((nflags & 0x40000u) != 0) raw_cost *= 4.0f;
+                step_cost = raw_cost * move_mul + facing_costs[face];
             } else {
                 step_cost = float(get_cost_fn(astar, working.cell_slot, reinterpret_cast<Address>(neighbor_slot),
                                               !base_level, move, foot)) * move_mul + facing_costs[face];
@@ -2790,7 +3068,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTBeginObjectPass(SyringeRegis
     g_BlitQueue.EndPass();
     g_FxDedup.BeginFrame();
     if (!Features().parallel_blit_queue) return 0;
-    Address const comp = Read<Address>(0x0088730C);
+    Address const comp = Read<Address>(0x0088731C);
     Address const logical = Read<Address>(0x00887314);
     CpuSurfaceView view;
     if (comp && logical == comp && LockedDSurface16(comp, view)) {
