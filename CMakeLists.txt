@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright 2026 ra2-decomp contributors
 cmake_minimum_required(VERSION 3.24)
 
 # Use static MSVC runtime (/MT, /MTd) matching original engine expectations.
@@ -152,7 +153,7 @@ target_compile_options(ra2_common_opts INTERFACE
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release,RelWithDebInfo>>:/Oi>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:/Gw>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>,$<BOOL:${RA2_ENABLE_LTCG}>>:/GL>
-    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>,$<EQUAL:${CMAKE_SIZEOF_VOID_P},8>,$<BOOL:${RA2_ENABLE_AVX2}>>:/arch:AVX2>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>,$<EQUAL:${CMAKE_SIZEOF_VOID_P},8>,$<BOOL:${RA2_ENABLE_AVX2}>,$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,syringe_plugin_test>>>:/arch:AVX2>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>,$<EQUAL:${CMAKE_SIZEOF_VOID_P},8>,$<BOOL:${RA2_ENABLE_AVX2}>>:/fp:precise>
 )
 target_link_options(ra2_common_opts INTERFACE
@@ -271,8 +272,15 @@ function(ra2_add_console_test target_name source_file)
     add_test(NAME ${target_name} COMMAND ${target_name} ${ARGN})
 endfunction()
 
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/plugins/syringe/mt_blit_avx2.cpp"
+    PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/GL-")
+
 if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "X86" AND RA2_BUILD_SYRINGE_PLUGIN)
-    add_library(RA2ModernMT SHARED plugins/syringe/ra2_modern_mt_dll.cpp src/mt_runtime.cpp)
+    add_library(RA2ModernMT SHARED
+        plugins/syringe/ra2_modern_mt_dll.cpp
+        plugins/syringe/mt_blit_avx2.cpp
+        src/mt_runtime.cpp
+    )
     target_compile_features(RA2ModernMT PRIVATE cxx_std_20)
     target_link_libraries(RA2ModernMT PRIVATE ra2_common_opts)
     target_link_options(RA2ModernMT PRIVATE /INCREMENTAL:NO)
@@ -308,6 +316,7 @@ if(RA2_BUILD_MT_TESTS)
     else()
         ra2_add_console_test(syringe_plugin_test tests/syringe_plugin_test.cpp)
     endif()
+    target_sources(syringe_plugin_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/plugins/syringe/mt_blit_avx2.cpp")
     ra2_add_console_test(mt_determinism_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/mt_determinism_test.cpp")
     ra2_add_console_test(win_runtime_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/win_runtime_test.cpp")
     ra2_add_console_test(mt_render_ext_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/mt_render_ext_test.cpp")

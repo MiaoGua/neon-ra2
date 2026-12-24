@@ -2,6 +2,8 @@
 // Copyright 2026 ra2-decomp contributors
 #pragma once
 
+#include "mt_blit_avx2.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -187,6 +189,25 @@ inline bool MatchSyringeBlock(const std::uint8_t *blk, std::uint32_t blk_va, std
     return true;
 }
 
+namespace syringe_detail {
+
+inline void Store32(std::uint8_t *dst, std::uint32_t value) {
+    for (unsigned shift = 0; shift < 32; shift += 8) *dst++ = static_cast<std::uint8_t>(value >> shift);
+}
+
+template<std::size_t N>
+inline std::size_t EmitWithJump(std::uint8_t *dst, std::uint32_t dst_va, const std::uint8_t (&body)[N],
+                                std::uint32_t target_va) {
+    if (!dst) return 0;
+    constexpr std::uint32_t size = static_cast<std::uint32_t>(N) + 5u;
+    std::memcpy(dst, body, N);
+    dst[N] = 0xE9;
+    Store32(dst + N + 1, target_va - (dst_va + size));
+    return size;
+}
+
+}
+
 inline std::size_t EmitFastSyringeChain(std::uint8_t *dst, std::uint32_t dst_va, std::uint32_t origin,
                                        const std::uint32_t *hook_fns, int hook_count, std::uint32_t stolen_va) {
     if (!dst || !hook_fns || hook_count <= 0) return 0;
@@ -218,7 +239,8 @@ inline std::size_t EmitFastSyringeChain(std::uint8_t *dst, std::uint32_t dst_va,
         size += N;
     };
     auto emit32 = [&](std::uint32_t value) {
-        for (unsigned shift = 0; shift < 32; shift += 8) dst[size++] = static_cast<std::uint8_t>(value >> shift);
+        syringe_detail::Store32(dst + size, value);
+        size += sizeof(value);
     };
     auto emit_rel32 = [&](std::uint32_t target) {
         emit32(target - (dst_va + static_cast<std::uint32_t>(size) + 4u));
@@ -244,6 +266,55 @@ inline std::size_t EmitFastSyringeChain(std::uint8_t *dst, std::uint32_t dst_va,
         emit(jump_target);
     }
     return size;
+}
+
+// Indices below 18 return the weapon slot directly; other indices enter the hook chain.
+inline std::size_t EmitWeaponGuard(std::uint8_t *dst, std::uint32_t dst_va, std::int32_t struct_disp32) {
+    (void)dst_va;
+    if (!dst) return 0;
+    static constexpr std::uint8_t code[] = {
+        0x83, 0x7C, 0x24, 0x04, 0x12, 0x7D, 0x17,
+        0x8B, 0x44, 0x24, 0x04,
+        0x8D, 0x14, 0xC5, 0x00, 0x00, 0x00, 0x00, 0x2B, 0xD0,
+        0x8D, 0x84, 0x91, 0x00, 0x00, 0x00, 0x00,
+        0xC2, 0x04, 0x00
+    };
+    static_assert(sizeof(code) == 30);
+    std::memcpy(dst, code, sizeof(code));
+    syringe_detail::Store32(dst + 23, static_cast<std::uint32_t>(struct_disp32));
+    return sizeof(code);
+}
+
+// Only a match with EBP enters the hook chain; otherwise resume with ECX restored.
+inline std::size_t EmitResetMindControlGuard(std::uint8_t *dst, std::uint32_t dst_va, std::uint32_t resume_va) {
+    static constexpr std::uint8_t body[] = {
+        0x39, 0xAE, 0xC0, 0x02, 0x00, 0x00, 0x74, 0x0B,
+        0x8B, 0x8E, 0xBC, 0x02, 0x00, 0x00
+    };
+    static_assert(sizeof(body) + 5 == 19);
+    return syringe_detail::EmitWithJump(dst, dst_va, body, resume_va);
+}
+
+// A null field skips the hook chain.
+inline std::size_t EmitPointerNullSkipGuard(std::uint8_t *dst, std::uint32_t dst_va, std::int32_t esi_disp32,
+                                            std::uint32_t skip_va) {
+    std::uint8_t body[] = {0x83, 0xBE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x75, 0x05};
+    static_assert(sizeof(body) + 5 == 14);
+    syringe_detail::Store32(body + 2, static_cast<std::uint32_t>(esi_disp32));
+    return syringe_detail::EmitWithJump(dst, dst_va, body, skip_va);
+}
+
+// Restore EBX and discard 12 bytes of locals before the tail jump.
+inline std::size_t EmitDist2DObjUnwind(std::uint8_t *dst, std::uint32_t dst_va, std::uint32_t fn_va) {
+    static constexpr std::uint8_t body[] = {0x5B, 0x83, 0xC4, 0x0C};
+    static_assert(sizeof(body) + 5 == 9);
+    return syringe_detail::EmitWithJump(dst, dst_va, body, fn_va);
+}
+
+inline std::int32_t ClampDist2DSq(std::int32_t dx, std::int32_t dy) noexcept {
+    std::uint64_t const u = static_cast<std::uint64_t>(std::int64_t(dx) * dx)
+        + static_cast<std::uint64_t>(std::int64_t(dy) * dy);
+    return u > 0x7FFFFFFFULL ? INT32_MAX : static_cast<std::int32_t>(u);
 }
 
 inline bool RetailFileIdentity(std::uint32_t stamp, std::uint64_t size) {
@@ -1947,8 +2018,8 @@ public:
     void Clear() { slots_.fill({}); }
 
 private:
-    std::array<Slot, 256> slots_{};
-    std::array<std::array<int, 4>, 256> indices_{};
+    std::array<Slot, 2048> slots_{};
+    std::array<std::array<int, 4>, 2048> indices_{};
 
     static unsigned Index(const Key &key) {
         auto hash = static_cast<std::uint32_t>(key.tclass);
@@ -1961,7 +2032,7 @@ private:
         mix(key.tx);
         mix(key.ty);
         mix(static_cast<int>(key.enemy_only) | (static_cast<int>(key.spiral) << 1));
-        return (hash ^ (hash >> 16)) & 255u;
+        return (hash ^ (hash >> 16)) & 2047u;
     }
 };
 
@@ -2184,6 +2255,16 @@ inline BoxRect IntersectRect(const BoxRect &bound, const BoxRect &draw) {
     return r;
 }
 
+// Fill coordinates are relative to the original clip origin, even when it lies outside the surface.
+inline bool BSurfaceFillClip(int surf_w, int surf_h, const BoxRect &cliprect, const BoxRect &fillrect,
+                             BoxRect &out_rect) {
+    if (!fillrect.Valid() || surf_w <= 0 || surf_h <= 0) return false;
+    BoxRect const clip = IntersectRect({0, 0, surf_w, surf_h}, cliprect);
+    BoxRect const translated{cliprect.x + fillrect.x, cliprect.y + fillrect.y, fillrect.width, fillrect.height};
+    out_rect = IntersectRect(clip, translated);
+    return out_rect.Valid();
+}
+
 // Preserves the retail +1 right/bottom expansion when merging dirty bounds.
 inline BoxRect WestwoodRectUnion(const BoxRect &rect1, const BoxRect &rect2) {
     if (rect1.Valid()) {
@@ -2307,9 +2388,9 @@ inline bool BlitClip(BoxRect &drect, const BoxRect &dwindow, BoxRect &srect, con
     return drect.Valid() && srect.Valid();
 }
 
-template<class Parallel>
-bool ParallelBlitRows(unsigned char *dst, int dpitch, const unsigned char *src, int spitch,
-                      int width, int height, int bpp, Parallel parallel) {
+template<class Parallel, class CopyBlock>
+bool ParallelBlitRowsWith(unsigned char *dst, int dpitch, const unsigned char *src, int spitch,
+                          int width, int height, int bpp, Parallel parallel, CopyBlock copy_block) {
     if (!dst || !src || width <= 0 || width > 65536 || height < 32 || height > 65536
         || (bpp != 1 && bpp != 2)) return false;
     std::size_t const row_bytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(bpp);
@@ -2326,12 +2407,21 @@ bool ParallelBlitRows(unsigned char *dst, int dpitch, const unsigned char *src, 
     if (d_lo < s_hi && s_lo < d_hi) return false;
 
     parallel(height, [&](int y0, int y1) {
-        for (int y = y0; y < y1; ++y) {
-            std::memcpy(dst + static_cast<std::size_t>(y) * static_cast<std::size_t>(dpitch),
-                        src + static_cast<std::size_t>(y) * static_cast<std::size_t>(spitch), row_bytes);
-        }
+        copy_block(dst + std::size_t(y0) * dpitch, dpitch, src + std::size_t(y0) * spitch, spitch,
+                   row_bytes, y1 - y0);
     });
     return true;
+}
+
+template<class Parallel>
+bool ParallelBlitRows(unsigned char *dst, int dpitch, const unsigned char *src, int spitch,
+                      int width, int height, int bpp, Parallel parallel) {
+    auto copy_block = [](unsigned char *d, int dp, const unsigned char *s, int sp, std::size_t row_bytes, int rows) {
+        for (int y = 0; y < rows; ++y) {
+            std::memcpy(d + std::size_t(y) * dp, s + std::size_t(y) * sp, row_bytes);
+        }
+    };
+    return ParallelBlitRowsWith<Parallel &>(dst, dpitch, src, spitch, width, height, bpp, parallel, copy_block);
 }
 
 inline void FillRow16(unsigned char *dst, int count, std::uint16_t value) {
@@ -2488,6 +2578,42 @@ inline int FastCtz32(unsigned mask) {
 #endif
 }
 
+// Both pitches are in bytes. The LUT expands RGB565 pixels to 0x00RRGGBB.
+inline void __cdecl Sse2AlphaLightRect(const std::uint8_t *alpha, std::uint16_t *dst, int alpha_pitch,
+                                       int dst_pitch, int width, int height, const std::uint32_t *lut) noexcept {
+    if (!alpha || !dst || !lut || width <= 0 || height <= 0) return;
+    __m128i const zero = _mm_setzero_si128();
+    for (int y = 0; y < height; ++y) {
+        auto const *arow = alpha + std::ptrdiff_t(y) * alpha_pitch;
+        auto *drow = reinterpret_cast<std::uint8_t *>(dst) + std::ptrdiff_t(y) * dst_pitch;
+        auto brighten = [&](int x) {
+            unsigned const a = arow[x];
+            auto *pixel = drow + std::size_t(x) * sizeof(*dst);
+            std::uint16_t color;
+            std::memcpy(&color, pixel, sizeof(color));
+            auto const entry = lut[color];
+            auto light = [a](unsigned c) { return std::min(255u, c + ((c * a) >> 8)); };
+            unsigned const b = light(entry & 0xFFu);
+            unsigned const g = light((entry >> 8) & 0xFFu);
+            unsigned const r = light((entry >> 16) & 0xFFu);
+            color = static_cast<std::uint16_t>(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+            std::memcpy(pixel, &color, sizeof(color));
+        };
+        int x = 0;
+        for (; width - x >= 16; x += 16) {
+            __m128i const chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(arow + x));
+            int const zeros = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, zero));
+            if (zeros == 0xFFFF) continue;
+            for (unsigned lanes = 0xFFFFu ^ static_cast<unsigned>(zeros); lanes; lanes &= lanes - 1) {
+                brighten(x + FastCtz32(lanes));
+            }
+        }
+        for (; x < width; ++x) {
+            if (arow[x]) brighten(x);
+        }
+    }
+}
+
 inline int FastFindPtr32(const std::uint32_t *vec, int count, std::uint32_t target) {
     __m128i const needle = _mm_set1_epi32(static_cast<int>(target));
     int i = 0;
@@ -2609,6 +2735,11 @@ inline bool RleOpaque8(const unsigned char *src) {
     return _mm_movemask_epi8(_mm_cmpeq_epi8(s8, _mm_setzero_si128())) == 0xFF00;
 }
 
+inline bool ConstantAlpha8(const std::uint16_t *ab) {
+    __m128i const a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(ab));
+    return _mm_movemask_epi8(_mm_cmpeq_epi16(a, _mm_set1_epi16(static_cast<short>(ab[0])))) == 0xFFFF;
+}
+
 inline __m128i ShapeDepth8(const signed char *zs, __m128i zmin_v) {
     __m128i const zs8 = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(zs));
     __m128i const zs16 = _mm_srai_epi16(_mm_unpacklo_epi8(_mm_setzero_si128(), zs8), 8);
@@ -2632,18 +2763,13 @@ void Paint8(std::uint16_t *dst, const unsigned char *src, __m128i pass,
         _mm_storeu_si128(out, Select8(pass, dark, d));
     } else {
         auto const *ab = alpha.buffer.ptr;
-        bool zero_alpha = false;
-        unsigned base = 0;
-        if constexpr (Mode != Color::Translate) {
-            __m128i const a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(ab));
-            zero_alpha = _mm_movemask_epi8(_mm_cmpeq_epi16(a, _mm_setzero_si128())) == 0xFFFF;
-            if (zero_alpha) base = alpha.lut[0];
-        }
+        bool const const_alpha = Mode != Color::Translate && ConstantAlpha8(ab) && (alpha.lut[ab[0]] & 0xFFu) == 0;
+        const std::uint16_t *const pal = const_alpha ? xlat + alpha.lut[ab[0]] : nullptr;
         auto fetch = [&](int k) -> std::uint16_t {
             if constexpr (Mode == Color::Translate) {
                 return xlat[src[k]];
             } else {
-                auto color = xlat[src[k] | (zero_alpha ? base : alpha.lut[ab[k]])];
+                auto color = const_alpha ? pal[src[k]] : xlat[src[k] | alpha.lut[ab[k]]];
                 if constexpr (Mode == Color::TintedAlpha) color |= alpha.tint;
                 return color;
             }
@@ -3202,6 +3328,12 @@ public:
                 FastBlitTransDarkenZRead16(d, s, n, c.current_z, c.zb, c.z_end, c.z_size, c.mask);
             });
         case BlitOp::BitTransXlatAlphaZRead:
+            if (c.tint == 0 && CpuHasAvx2()) {
+                return rows([&](auto *d, auto *s) {
+                    Avx2BitTransXlatAlphaZRead16(d, s, n, c.current_z, c.zb, c.ab, c.z_end, c.z_size,
+                                                  c.a_end, c.a_size, xlat, c.aLUT);
+                });
+            }
             return rows([&](auto *d, auto *s) {
                 FastBlitTransXlatAlphaZRead16(d, s, n, c.current_z, c.zb, c.ab, c.z_end, c.z_size,
                                               c.a_end, c.a_size, xlat, c.aLUT, c.tint);
@@ -3240,6 +3372,12 @@ public:
         case BlitOp::RleTransLucent50Alpha: return rle_lucent.operator()<50, false, true>();
         case BlitOp::RleTransLucent25Alpha: return rle_lucent.operator()<25, false, true>();
         case BlitOp::RleTransXlatAlphaZRead:
+            if (c.tint == 0 && CpuHasAvx2()) {
+                return rows([&](auto *d, auto *s) {
+                    Avx2RleTransXlatAlphaZRead16(d, s, n, skip, c.current_z, c.zb, c.ab, c.z_end, c.z_size,
+                                                  c.a_end, c.a_size, c.zs, xlat, c.aLUT);
+                });
+            }
             return rows([&](auto *d, auto *s) {
                 FastRLEBlitTransXlatAlphaZRead16(d, s, n, skip, c.current_z, c.zb, c.ab, c.z_end, c.z_size,
                                                  c.a_end, c.a_size, c.zs, xlat, c.aLUT, c.tint);
@@ -3321,6 +3459,44 @@ public:
         return false;
     }
 };
+
+inline constexpr signed char cell_shadow_lut[256] = {
+    -1, 33,  2,  2, 34, 37,  2,  2,  4, 26,  6,  6,  4, 26,  6,  6,
+    35, 45, 17, 17, 38, 41, 17, 17,  4, 26,  6,  6,  4, 26,  6,  6,
+     8, 21, 10, 10, 27, 31, 10, 10, 12, 23, 14, 14, 12, 23, 14, 14,
+     8, 21, 10, 10, 27, 31, 10, 10, 12, 23, 14, 14, 12, 23, 14, 14,
+    32, 36, 25, 25, 44, 40, 25, 25, 19, 30, 20, 20, 19, 30, 20, 20,
+    39, 43, 29, 29, 42, 46, 29, 29, 19, 30, 20, 20, 19, 30, 20, 20,
+     8, 21, 10, 10, 27, 31, 10, 10, 12, 23, 14, 14, 12, 23, 14, 14,
+     8, 21, 10, 10, 27, 31, 10, 10, 12, 23, 14, 14, 12, 23, 14, 14,
+     1,  1,  3,  3, 16, 16,  3,  3,  5,  5,  7,  7,  5,  5,  7,  7,
+    24, 24, 18, 18, 28, 28, 18, 18,  5,  5,  7,  7,  5,  5,  7,  7,
+     9,  9, 11, 11, 22, 22, 11, 11, 13, 13, -2, -2, 13, 13, -2, -2,
+     9,  9, 11, 11, 22, 22, 11, 11, 13, 13, -2, -2, 13, 13, -2, -2,
+     1,  1,  3,  3, 16, 16,  3,  3,  5,  5,  7,  7,  5,  5,  7,  7,
+    24, 24, 18, 18, 28, 28, 18, 18,  5,  5,  7,  7,  5,  5,  7,  7,
+     9,  9, 11, 11, 22, 22, 11, 11, 13, 13, -2, -2, 13, 13, -2, -2,
+     9,  9, 11, 11, 22, 22, 11, 11, 13, 13, -2, -2, 13, 13, -2, -2
+};
+
+inline int EvalCellShadowFromMask(bool visible, bool mapped, unsigned unmapped_neighbor_mask) {
+    if (!mapped) return visible ? -1 : -2;
+    return static_cast<int>(cell_shadow_lut[unmapped_neighbor_mask & 0xFFu]);
+}
+
+struct LocalRadarBounds {
+    int min_s_base, max_s_base, min_d, max_d;
+};
+
+inline LocalRadarBounds MakeLocalRadarBounds(int play_w, int local_x, int local_y, int local_w, int local_h) {
+    return {play_w + 2 * local_y, play_w + 2 * (local_y + local_h) + 2,
+            2 * local_x - play_w, 2 * (local_x + local_w) - play_w};
+}
+
+inline bool InLocalRadarFlat(const LocalRadarBounds &b, int x, int y, int height) {
+    int const s = x + y, d = x - y;
+    return s > b.min_s_base + height && s <= b.max_s_base + height && d < b.max_d && d > b.min_d;
+}
 
 class RadarDirtyDeduper {
     std::vector<std::uint16_t> stamps_;
@@ -3816,6 +3992,7 @@ class VoxelPoseCache {
         int width = 0, height = 0;
         std::uint64_t epoch = 0;
         std::vector<unsigned char> decoded;
+        std::vector<std::uint16_t> row_x0, row_x1;
     };
     static constexpr unsigned Slots = 2048;
     std::array<Pose, Slots> poses_{};
@@ -3857,58 +4034,67 @@ public:
         last_cur_ = cur;
     }
 
-    const unsigned char *Decode(const unsigned char *packed, const unsigned char *arena_end, int width, int height) {
+private:
+    const Pose *DecodePose(const unsigned char *packed, const unsigned char *arena_end, int width, int height) {
         if (!packed || width <= 0 || height <= 0 || std::uint64_t(width) * height > 65536u) return nullptr;
         if (arena_end && packed >= arena_end) return nullptr;
         auto const key = reinterpret_cast<std::uintptr_t>(packed);
         Pose &pose = poses_[((key >> 4) ^ (key >> 14)) % poses_.size()];
-        if (pose.epoch != generation_ || pose.packed != packed || pose.width != width || pose.height != height) {
-            pose.packed = packed;
-            pose.width = width;
-            pose.height = height;
-            pose.epoch = generation_;
+        if (pose.epoch == generation_ && pose.packed == packed && pose.width == width && pose.height == height
+            && !pose.decoded.empty()) return &pose;
+
+        auto fail = [&pose]() -> const Pose * {
+            pose.packed = nullptr;
             pose.decoded.clear();
+            pose.row_x0.clear();
+            pose.row_x1.clear();
+            return nullptr;
+        };
+        try {
+            pose.decoded.assign(std::size_t(width) * height, 0);
+            pose.row_x0.resize(height);
+            pose.row_x1.resize(height);
+        } catch (...) {
+            return fail();
         }
-        if (pose.decoded.empty()) {
-            pose.decoded.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
-            unsigned char *out = pose.decoded.data();
-            const unsigned char *row = packed;
-            for (int y = 0; y < height; ++y) {
-                if (arena_end && static_cast<std::size_t>(arena_end - row) < sizeof(std::uint16_t)) {
-                    pose.decoded.clear();
-                    return nullptr;
+        unsigned char *out = pose.decoded.data();
+        const unsigned char *row = packed;
+        for (int y = 0; y < height; ++y) {
+            if (arena_end && static_cast<std::size_t>(arena_end - row) < sizeof(std::uint16_t)) return fail();
+            int const bytes = RowBytes(row);
+            if (bytes < static_cast<int>(sizeof(std::uint16_t)) || (arena_end && arena_end - row < bytes))
+                return fail();
+            const unsigned char *in = row + sizeof(std::uint16_t);
+            const unsigned char *end = row + bytes;
+            int x0 = width, x1 = 0;
+            for (int x = 0; x < width;) {
+                if (in == end) return fail();
+                unsigned char const val = *in++;
+                if (val) {
+                    if (x1 == 0) x0 = x;
+                    out[x++] = val;
+                    x1 = x;
+                } else {
+                    if (in == end || *in == 0) return fail();
+                    x += std::min<int>(*in++, width - x);
                 }
-                int const bytes = RowBytes(row);
-                if (bytes < static_cast<int>(sizeof(std::uint16_t))
-                    || (arena_end && static_cast<std::size_t>(arena_end - row) < static_cast<std::size_t>(bytes))) {
-                    pose.decoded.clear();
-                    return nullptr;
-                }
-                const unsigned char *in = row + sizeof(std::uint16_t);
-                const unsigned char *end = row + bytes;
-                for (int x = 0; x < width;) {
-                    if (in == end) {
-                        pose.decoded.clear();
-                        return nullptr;
-                    }
-                    unsigned char const val = *in++;
-                    if (val) {
-                        out[x++] = val;
-                    } else {
-                        if (in == end || *in == 0) {
-                            pose.decoded.clear();
-                            return nullptr;
-                        }
-                        int const run = std::min<int>(*in++, width - x);
-                        std::memset(out + x, 0, static_cast<std::size_t>(run));
-                        x += run;
-                    }
-                }
-                out += width;
-                row = end;
             }
+            pose.row_x0[y] = static_cast<std::uint16_t>(x0);
+            pose.row_x1[y] = static_cast<std::uint16_t>(x1);
+            out += width;
+            row = end;
         }
-        return pose.decoded.data();
+        pose.packed = packed;
+        pose.width = width;
+        pose.height = height;
+        pose.epoch = generation_;
+        return &pose;
+    }
+
+public:
+    const unsigned char *Decode(const unsigned char *packed, const unsigned char *arena_end, int width, int height) {
+        auto const *pose = DecodePose(packed, arena_end, width, height);
+        return pose ? pose->decoded.data() : nullptr;
     }
 
     bool TryBlit(unsigned char *dest_base, int dest_w, int dest_h, int dest_stride,
@@ -3927,33 +4113,51 @@ public:
         BoxRect source = bounds;
         if (!BlitClip(draw, clip, source, bounds)) return true;
 
-        const unsigned char *pixels = nullptr;
-        try {
-            pixels = Decode(packed, arena_end, bounds.width, bounds.height);
-        } catch (...) {
-            return false;
-        }
-        if (!pixels) return false;
-        pixels += static_cast<std::size_t>(source.y) * static_cast<std::size_t>(bounds.width) + source.x;
-        unsigned char *out = dest_base
+        auto const *pose = DecodePose(packed, arena_end, bounds.width, bounds.height);
+        if (!pose) return false;
+        bool const avx2 = CpuHasAvx2();
+        // Only a 65536x1 pose can wrap a nonempty exclusive end to zero.
+        int const end_high = bounds.width == 65536 && pose->decoded.back() ? 65536 : 0;
+        auto *const first_row = dest_base
             + static_cast<std::size_t>(clip.y + draw.y) * static_cast<std::size_t>(dest_stride)
             + static_cast<std::size_t>(clip.x + draw.x);
         for (int y = 0; y < source.height; ++y) {
-            int x = 0;
-            for (; x + 16 <= source.width; x += 16) {
-                __m128i const chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(pixels + x));
-                int const zeros = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, _mm_setzero_si128()));
+            int const sy = source.y + y;
+            int const x0 = std::max<int>(source.x, pose->row_x0[sy]);
+            int const x1 = std::min<int>(source.x + source.width, pose->row_x1[sy] + end_high);
+            if (x0 >= x1) continue;
+
+            int const span_len = x1 - x0;
+            auto *out = first_row + std::size_t(y) * dest_stride;
+            auto *__restrict dst_row = out + (x0 - source.x);
+            auto const *__restrict src_row = pose->decoded.data() + std::size_t(sy) * bounds.width + x0;
+            if (avx2) {
+                Avx2PlainKey0_8_RemapSpan(dst_row, src_row, span_len, translator);
+                continue;
+            }
+
+            int remaining = span_len;
+            for (; remaining >= 16; remaining -= 16, src_row += 16, dst_row += 16) {
+                __m128i const chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src_row));
+                unsigned const zeros = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, _mm_setzero_si128()));
                 if (zeros == 0xFFFF) continue;
-                for (unsigned lanes = 0xFFFFu ^ static_cast<unsigned>(zeros); lanes; lanes &= lanes - 1) {
-                    int const i = x + FastCtz32(lanes);
-                    out[i] = translator[pixels[i]];
+                if (zeros == 0) {
+                    for (int k = 0; k < 16; k += 4) {
+                        dst_row[k] = translator[src_row[k]];
+                        dst_row[k + 1] = translator[src_row[k + 1]];
+                        dst_row[k + 2] = translator[src_row[k + 2]];
+                        dst_row[k + 3] = translator[src_row[k + 3]];
+                    }
+                } else {
+                    for (unsigned lanes = ~zeros & 0xFFFFu; lanes; lanes &= lanes - 1) {
+                        int const k = FastCtz32(lanes);
+                        dst_row[k] = translator[src_row[k]];
+                    }
                 }
             }
-            for (; x < source.width; ++x) {
-                if (pixels[x]) out[x] = translator[pixels[x]];
+            for (int k = 0; k < remaining; ++k) {
+                if (src_row[k]) dst_row[k] = translator[src_row[k]];
             }
-            out += dest_stride;
-            pixels += bounds.width;
         }
         return true;
     }

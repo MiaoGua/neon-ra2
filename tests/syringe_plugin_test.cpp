@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "syringe_plugin.h"
+#include "mt_blit_avx2.h"
 #include "mt_runtime.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -13,9 +14,11 @@
 #include <fstream>
 #include <initializer_list>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 
 #ifdef _M_IX86
 #include <bitset>
@@ -604,6 +607,512 @@ void FastSyringeTrampolineTest() {
             }
         }
     }
+#endif
+}
+
+auto AllocateTestPages(std::size_t bytes, DWORD protection) {
+    auto release = [](std::uint8_t *p) { VirtualFree(p, 0, MEM_RELEASE); };
+    std::unique_ptr<std::uint8_t, decltype(release)> pages(static_cast<std::uint8_t *>(
+        VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, protection)), release);
+    Require(pages != nullptr, "could not allocate accelerator test pages");
+    return pages;
+}
+
+void AlphaLightRectBitExact() {
+    std::vector<std::uint32_t> lut(65536);
+    for (unsigned px = 0; px < lut.size(); ++px) {
+        unsigned const r = (px >> 11) << 3, g = ((px >> 5) & 0x3F) << 2, b = (px & 0x1F) << 3;
+        lut[px] = (r << 16) | (g << 8) | b;
+    }
+
+    // Retail 0x007DF280 truncates each channel's gain and saturates before packing RGB565.
+    auto reference = [](std::uint16_t px, unsigned a) {
+        auto light = [a](unsigned c) { return std::min(255u, c * (256u + a) / 256u); };
+        unsigned const r = light((px >> 11) * 8u);
+        unsigned const g = light(((px >> 5) & 63) * 4u);
+        unsigned const b = light((px & 31) * 8u);
+        return static_cast<std::uint16_t>(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+    };
+    auto check = [&](int width, int height, auto sample) {
+        constexpr int guard = 17;
+        int const alpha_pitch = width + 11, stride = width + 5;
+        std::vector<std::uint8_t> alpha(alpha_pitch * height + 2 * guard, 0xD3);
+        std::vector<std::uint16_t> initial(stride * height + 2 * guard, 0xA55A);
+        auto expected = initial;
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                auto const [px, a] = sample(x, y);
+                alpha[guard + y * alpha_pitch + x] = a;
+                int const i = guard + y * stride + x;
+                initial[i] = px;
+                expected[i] = reference(px, a);
+            }
+        }
+        auto compare = [&](auto draw, const char *name) {
+            auto actual = initial;
+            draw(alpha.data() + guard, actual.data() + guard, alpha_pitch, stride * 2, width, height, lut.data());
+            if (actual != expected) {
+                auto const diff = std::mismatch(actual.begin(), actual.end(), expected.begin());
+                auto const i = diff.first - actual.begin();
+                char message[160];
+                std::snprintf(message, sizeof(message), "%s width=%d row=%td column=%td pixel=%04X got=%04X expected=%04X",
+                              name, width, (i - guard) / stride, (i - guard) % stride, unsigned(initial[i]),
+                              unsigned(*diff.first), unsigned(*diff.second));
+                throw std::runtime_error(message);
+            }
+        };
+        compare(Sse2AlphaLightRect, "Sse2AlphaLightRect");
+        if (CpuHasAvx2()) compare(Avx2AlphaLightRect, "Avx2AlphaLightRect");
+    };
+
+    constexpr std::uint8_t levels[] = {0, 1, 2, 17, 64, 127, 128, 191, 254, 255};
+    check(65536, static_cast<int>(std::size(levels)), [&](int x, int y) {
+        return std::pair{static_cast<std::uint16_t>(x), levels[y]};
+    });
+    for (int width : {1, 7, 9, 31, 33, 65}) {
+        check(width, 5, [&](int x, int y) {
+            auto const px = static_cast<std::uint16_t>(7919 * x + 3511 * y + 0x1357);
+            bool const zero = y == 1 || (y == 2 && x < 32) || (y == 3 && x >= 8 && x < 16);
+            auto const a = zero ? std::uint8_t{0} : levels[(x + 3 * y + 1) % std::size(levels)];
+            return std::pair{px, a};
+        });
+    }
+}
+
+auto MakeGuardedRleEncoder() {
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    std::size_t const page_size = info.dwPageSize;
+    auto pages = AllocateTestPages(2 * page_size, PAGE_READWRITE);
+    DWORD old_protection = 0;
+    Require(VirtualProtect(pages.get() + page_size, page_size, PAGE_NOACCESS, &old_protection) != FALSE,
+            "could not protect the RLE guard page");
+
+    return [pages = std::move(pages), page_size](const std::vector<std::uint8_t> &pixels) {
+        int const count = static_cast<int>(pixels.size());
+        std::vector<std::uint8_t> encoded;
+        for (int x = 0; x < count;) {
+            if (pixels[x]) {
+                encoded.push_back(pixels[x++]);
+            } else {
+                int const start = x;
+                while (x < count && !pixels[x] && x - start < 255) ++x;
+                encoded.push_back(0);
+                encoded.push_back(static_cast<std::uint8_t>(x - start));
+            }
+        }
+        // No byte beyond the last literal or zero-run count may be read.
+        Require(encoded.size() <= page_size, "RLE test row exceeds a page");
+        auto *const guarded = pages.get() + page_size - encoded.size();
+        std::memcpy(guarded, encoded.data(), encoded.size());
+        return std::pair{std::move(encoded), guarded};
+    };
+}
+
+void Avx2RemapBitExact() {
+    std::array<std::uint8_t, 256> remap{};
+    for (unsigned i = 0; i < remap.size(); ++i) remap[i] = static_cast<std::uint8_t>(197 * i + 13);
+    alignas(8) unsigned char fake_blitter[16]{};
+    const std::uint8_t *remap_ptr = remap.data();
+    std::memcpy(fake_blitter + 4, &remap_ptr, sizeof(remap_ptr));
+
+    constexpr int guard = 35, max_width = 255;
+    std::array<std::uint8_t, max_width + 2 * guard> initial{};
+    initial.fill(0xA5);
+    auto reference = [&](const std::uint8_t *pixels, int width) {
+        auto expected = initial;
+        for (int x = 0; x < width; ++x)
+            if (pixels[x]) expected[guard + x] = remap[pixels[x]];
+        return expected;
+    };
+    std::array<std::uint8_t, 131> plain{};
+    auto check_plain = [&](int width) {
+        auto const expected = reference(plain.data(), width);
+        auto actual = initial;
+        Avx2PlainKey0_8_RemapSpan(actual.data() + guard, plain.data(), width, remap.data());
+        Require(actual == expected, "Avx2PlainKey0_8_RemapSpan changed transparency, translation or row guards");
+        actual = initial;
+        Avx2PlainKey0_8_Remap(fake_blitter, nullptr, actual.data() + guard, plain.data(), width,
+                              0, nullptr, nullptr, 0, 0);
+        Require(actual == expected, "Avx2PlainKey0_8_Remap changed transparency, translation or row guards");
+    };
+    std::mt19937 span_rng(0xA208u);
+    for (int width = 0; width <= 131; ++width) {
+        plain.fill(0xFF);
+        check_plain(width);
+        for (int density : {0, 1, 15, 16}) {
+            for (int x = 0; x < width; ++x) {
+                bool const opaque = ((7 * x + width) & 15) < density;
+                plain[x] = opaque ? static_cast<std::uint8_t>(1 + (37 * x + 11 * width) % 255) : 0;
+            }
+            check_plain(width);
+        }
+        for (auto &v : plain) v = span_rng() & 1u ? static_cast<std::uint8_t>(1 + span_rng() % 255) : 0;
+        check_plain(width);
+    }
+
+    auto encode = MakeGuardedRleEncoder();
+    auto check_rle = [&](const std::vector<std::uint8_t> &pixels) {
+        int const count = static_cast<int>(pixels.size());
+        auto [encoded, guarded] = encode(pixels);
+        for (int leadskip = 0; leadskip <= 32; ++leadskip) {
+            int const width = count - leadskip;
+            auto const expected = reference(pixels.data() + leadskip, width);
+            for (auto *src : {encoded.data(), guarded}) {
+                auto actual = initial;
+                Avx2RleKey0_8_Remap(fake_blitter, nullptr, actual.data() + guard, src, width, leadskip,
+                                    0, nullptr, nullptr, 0, 0, nullptr);
+                Require(actual == expected, "Avx2RleKey0_8_Remap changed clipped pixels, transparency or row guards");
+            }
+        }
+    };
+    for (int literals = 0; literals <= 4; ++literals) {
+        std::vector<std::uint8_t> pixels(33, 0);
+        std::fill_n(pixels.begin() + 16, literals, 0xFF);
+        check_rle(pixels);
+    }
+    std::mt19937 rng(0x190u);
+    for (int row = 0; row < 512; ++row) {
+        int const count = 33 + static_cast<int>(rng() % (max_width - 32));
+        std::vector<std::uint8_t> pixels(count, 0);
+        for (int x = 0; x < count;) {
+            if (rng() % 6 == 0) x += 1 + static_cast<int>(rng() % 31);
+            else pixels[x++] = static_cast<std::uint8_t>(1 + rng() % 255);
+        }
+        check_rle(pixels);
+    }
+}
+
+void Avx2AlphaZReadBitExact() {
+    constexpr int max_width = 127, guard = 17, z_count = 137, a_count = 149;
+    std::mt19937 rng(0xA2B117u);
+    auto literal = [&] { return static_cast<std::uint8_t>(1 + rng() % 255); };
+    std::vector<std::uint16_t> xlat(65536);
+    for (std::size_t i = 0; i < xlat.size(); ++i) xlat[i] = static_cast<std::uint16_t>(40503u * i + 0x1357u);
+    std::array<std::uint16_t, 256> aLUT{};
+    std::array<std::uint16_t, max_width + 2 * guard> initial{};
+    for (auto &pixel : initial) pixel = static_cast<std::uint16_t>(rng());
+    std::array<std::uint16_t, z_count> zbuf{};
+    std::array<std::uint16_t, a_count> abuf{};
+    std::array<signed char, max_width> zs{};
+    auto const z_end = reinterpret_cast<std::uintptr_t>(zbuf.data() + z_count);
+    auto const a_end = reinterpret_cast<std::uintptr_t>(abuf.data() + a_count);
+    constexpr auto z_size = z_count * sizeof(std::uint16_t), a_size = a_count * sizeof(std::uint16_t);
+
+    constexpr int alpha_modes[] = {0, 173, -1};
+    auto set_inputs = [&](bool aligned, int alpha) {
+        // The pixel index is ORed with the LUT entry even when the low byte is nonzero.
+        for (int a = 0; a < 256; ++a) {
+            int const lvl = (13 * a) & 255;
+            aLUT[a] = static_cast<std::uint16_t>((lvl << 8) | (aligned ? 0 : (a | 0x41)));
+        }
+        for (auto &a : abuf) a = static_cast<std::uint16_t>(alpha < 0 ? int(rng() & 255u) : alpha);
+        for (auto &z : zbuf) z = static_cast<std::uint16_t>(rng());
+        constexpr std::uint16_t depths[] = {65535, 0, 1, 126, 127, 128, 129, 30000,
+                                            32000, 32001, 32767, 32768, 65406, 65407, 65408, 65534};
+        std::copy(std::begin(depths), std::end(depths), zbuf.begin() + 1);
+        std::fill_n(zbuf.begin() + 17, 16, 65535);
+        std::fill_n(zbuf.begin() + 33, 16, 0);
+    };
+    auto check = [&](int sample, const std::uint8_t *src, int width, int z_min,
+                     int leadskip = 0, const std::uint8_t *guarded = nullptr) {
+        auto const initial_z = zbuf;
+        auto const initial_a = abuf;
+        for (int z_start : {1, z_count - std::max(1, width / 2)}) {
+            for (int a_start : {3, a_count - std::max(1, width / 3)}) {
+                auto expected = initial, actual = initial;
+                auto *ref = expected.data() + guard, *dst = actual.data() + guard;
+                auto *zb = zbuf.data() + z_start, *ab = abuf.data() + a_start;
+                if (guarded) {
+                    FastRLEBlitTransXlatAlphaZRead16(ref, src, width, leadskip, z_min, zb, ab, z_end, z_size,
+                                                     a_end, a_size, zs.data(), xlat.data(), aLUT.data(), 0);
+                    Avx2RleTransXlatAlphaZRead16(dst, guarded, width, leadskip, z_min, zb, ab, z_end, z_size,
+                                                  a_end, a_size, zs.data(), xlat.data(), aLUT.data());
+                } else {
+                    FastBlitTransXlatAlphaZRead16(ref, src, width, z_min, zb, ab, z_end, z_size,
+                                                  a_end, a_size, xlat.data(), aLUT.data(), 0);
+                    Avx2BitTransXlatAlphaZRead16(dst, src, width, z_min, zb, ab, z_end, z_size,
+                                                  a_end, a_size, xlat.data(), aLUT.data());
+                }
+                Require(zbuf == initial_z && abuf == initial_a, "alpha Z-read blit modified depth or alpha");
+                if (actual != expected) {
+                    auto const diff = std::mismatch(actual.begin(), actual.end(), expected.begin());
+                    char message[224];
+                    std::snprintf(message, sizeof(message),
+                        "%s sample=%d width=%d skip=%d z_min=%d z=%d a=%d ab0=%u lut0=%04X pixel=%td got=%04X expected=%04X",
+                        guarded ? "Avx2RleTransXlatAlphaZRead16" : "Avx2BitTransXlatAlphaZRead16",
+                        sample, width, leadskip, z_min, z_start, a_start, unsigned(ab[0]), unsigned(aLUT[0]),
+                        diff.first - actual.begin() - guard, unsigned(*diff.first), unsigned(*diff.second));
+                    throw std::runtime_error(message);
+                }
+            }
+        }
+    };
+
+    std::array<std::uint8_t, 97> bit{};
+    for (bool aligned : {true, false}) {
+        for (int alpha : alpha_modes) {
+            set_inputs(aligned, alpha);
+            for (int width = 0; width <= 97; ++width) {
+                for (int density : {0, 3, 4}) {
+                    for (auto &v : bit) v = int(rng() % 4) < density ? literal() : 0;
+                    for (int z_min : {-50, 0, 127, 128, 32000, 65407, 65534, 65535})
+                        check(density, bit.data(), width, z_min);
+                }
+            }
+        }
+    }
+
+    auto encode = MakeGuardedRleEncoder();
+    auto check_rle = [&](int row, const std::vector<std::uint8_t> &pixels) {
+        auto [encoded, guarded] = encode(pixels);
+        set_inputs(row % 2 == 0, alpha_modes[row % std::size(alpha_modes)]);
+        for (auto &offset : zs) offset = static_cast<signed char>(int(rng() & 255u) - 128);
+        zs[0] = -128;
+        zs[1] = 127;
+        for (int leadskip = 0; leadskip <= 16; ++leadskip) {
+            int const width = static_cast<int>(pixels.size()) - leadskip;
+            for (int z_min : {-20, 127, 128, 30000, 65407, 65408})
+                check(row, encoded.data(), width, z_min, leadskip, guarded);
+        }
+    };
+    constexpr int random_rows = 256;
+    for (int row = 0; row < random_rows; ++row) {
+        int const count = 64 + static_cast<int>(rng() % (max_width - 63));
+        std::vector<std::uint8_t> pixels(count, 0);
+        for (int x = 0; x < count;) {
+            if (rng() % 9 == 0) x += 1 + static_cast<int>(rng() % 23);
+            else pixels[x++] = literal();
+        }
+        if (row % 5 == 0) std::fill_n(pixels.begin(), 16, 0);
+        std::generate_n(pixels.begin() + 16, 32, literal);
+        check_rle(row, pixels);
+    }
+    // The final 16 pixels may end in a two-byte skip after any number of literals.
+    for (int literals = 0; literals <= 16; ++literals) {
+        std::vector<std::uint8_t> pixels(32, 0);
+        std::fill_n(pixels.begin() + 16, literals, 0xFF);
+        check_rle(random_rows + literals, pixels);
+    }
+}
+
+void Avx2RowsBitExact() {
+    constexpr int height = 5, max_width = 300;
+    using Bytes = std::array<std::uint8_t, (2 * max_width + 17) * height + 64>;
+    alignas(32) Bytes source{}, actual{};
+    Bytes expected{};
+    for (std::size_t i = 0; i < source.size(); ++i)
+        source[i] = static_cast<std::uint8_t>(37 * i + i / 256 + 11);
+    auto reset = [&] {
+        actual.fill(0xA5);
+        expected = actual;
+    };
+    for (int offset : {1, 3, 17, 31}) {
+        auto const *src = source.data() + offset;
+        auto *dst = actual.data() + offset;
+        auto *ref = expected.data() + offset;
+        for (int width = 1; width <= max_width; ++width) {
+            int const spitch = width + 7, dpitch = width + 13, pitch16 = 2 * width + 17;
+            reset();
+            for (int y = 0; y < height; ++y)
+                std::memcpy(ref + y * dpitch, src + y * spitch, width);
+            Avx2StreamCopyRows(dst, dpitch, src, spitch, width, height);
+            Require(actual == expected, "Avx2StreamCopyRows changed row bytes, pitch padding or guards");
+
+            reset();
+            for (int y = 0; y < height; ++y) {
+                auto const value = static_cast<std::uint8_t>(0xD1 + y);
+                std::memset(ref + y * dpitch, value, width);
+                Avx2FillBytes(dst + y * dpitch, width, value);
+            }
+            Require(actual == expected, "Avx2FillBytes changed fill bytes, pitch padding or guards");
+
+            reset();
+            for (int y = 0; y < height; ++y) {
+                auto const value = static_cast<std::uint16_t>(0xB435 + 0x103 * y);
+                for (int x = 0; x < width; ++x)
+                    std::memcpy(ref + y * pitch16 + 2 * x, &value, sizeof(value));
+                Avx2FillRow16(dst + y * pitch16, width, value);
+            }
+            Require(actual == expected, "Avx2FillRow16 changed fill words, pitch padding or guards");
+        }
+    }
+}
+
+#ifdef _M_IX86
+struct Dist2DProbe {
+    static inline int ecx, arg1;
+    static int __fastcall Target(int dx, int, int dy) {
+        ecx = dx;
+        arg1 = dy;
+        return ClampDist2DSq(dx, dy);
+    }
+};
+
+void TierBGuardTests() {
+    auto page = AllocateTestPages(4096, PAGE_EXECUTE_READWRITE);
+    auto *const code = page.get();
+    auto *cursor = code;
+    auto va = [](auto *p) { return reinterpret_cast<std::uint32_t>(p); };
+    auto emit = [&](std::initializer_list<std::uint8_t> bytes) {
+        cursor = std::copy(bytes.begin(), bytes.end(), cursor);
+    };
+    auto emit32 = [&](std::uint32_t value) {
+        std::memcpy(cursor, &value, sizeof(value));
+        cursor += sizeof(value);
+    };
+    auto flush = [&] {
+        Require(FlushInstructionCache(GetCurrentProcess(), code, 4096) != FALSE,
+                "could not flush the Tier B guard page");
+    };
+
+    std::array<std::uint32_t, 0xD00 / 4> object{};
+    using Weapon = std::uint32_t (__thiscall *)(const void *, int);
+    auto const weapon = reinterpret_cast<Weapon>(code);
+    for (int disp : {0x898, 0xA94}) {
+        auto const size = EmitWeaponGuard(code, va(code), disp);
+        Require(size == 30, "unexpected weapon guard size");
+        cursor = code + size;
+        emit({0x8B, 0x44, 0x24, 0x04, 0x0D});
+        emit32(0xDEAD0000u);
+        emit({0xC2, 0x04, 0x00});
+        flush();
+        for (int slot = -2; slot <= 25; ++slot) {
+            auto const expected = slot < 18 ? va(object.data()) + static_cast<unsigned>(slot * 28 + disp)
+                                            : (0xDEAD0000u | static_cast<unsigned>(slot));
+            Require(weapon(object.data(), slot) == expected, "weapon guard returned the wrong slot or slow path");
+        }
+    }
+
+    // A matching owner reaches the chain with the original ECX; a mismatch resumes with CaptureManager.
+    constexpr std::uint32_t incoming_ecx = 0x1234ABCDu, slow = 1, resumed = 2;
+    std::uint32_t observed_ecx = 0;
+    using FieldGuard = std::uint32_t (__fastcall *)(const void *, std::uint32_t);
+    auto const call = reinterpret_cast<FieldGuard>(code);
+    cursor = code;
+    emit({0x56, 0x55, 0x8B, 0xF1, 0x8B, 0xEA, 0xB9});
+    emit32(incoming_ecx);
+    auto *const guard = cursor;
+    auto *const resume = code + 64;
+    auto field_exit = [&](std::uint32_t marker) {
+        emit({0x89, 0x0D});
+        emit32(va(&observed_ecx));
+        emit({0xB8});
+        emit32(marker);
+        emit({0x5D, 0x5E, 0xC3});
+    };
+    cursor = resume;
+    field_exit(resumed);
+    auto finish_guard = [&](std::size_t size, std::size_t expected) {
+        Require(size == expected, "unexpected field guard size");
+        cursor = guard + size;
+        field_exit(slow);
+        flush();
+    };
+    finish_guard(EmitResetMindControlGuard(guard, va(guard), va(resume)), 19);
+    object[0x2BC / 4] = 0x89ABCDEFu;
+    object[0x2C0 / 4] = 0x11223344u;
+    Require(call(object.data(), 0x11223344u) == slow && observed_ecx == incoming_ecx,
+            "mind control match skipped the chain or changed ECX");
+    Require(call(object.data(), 0x91223344u) == resumed && observed_ecx == object[0x2BC / 4],
+            "mind control mismatch did not resume with CaptureManager in ECX");
+
+    for (int disp : {0x2DC, 0x500}) {
+        finish_guard(EmitPointerNullSkipGuard(guard, va(guard), disp, va(resume)), 14);
+        for (auto value : {0u, 1u, 0x80000000u}) {
+            object[disp / 4] = value;
+            Require(call(object.data(), 0) == (value ? slow : resumed), "pointer guard took the wrong exit");
+        }
+    }
+
+    // The 0x5F6500 frame must preserve the caller's EBX, stack argument and return address.
+    constexpr std::uint32_t saved_ebx = 0x76543210u;
+    std::uint32_t before = 0, after = 0, restored_ebx = 0;
+    auto *const prologue = code + 64;
+    cursor = code;
+    emit({0x53, 0xBB});
+    emit32(saved_ebx);
+    emit({0x89, 0x25});
+    emit32(va(&before));
+    emit({0x52, 0x33, 0xD2, 0xE8});
+    emit32(va(prologue) - va(cursor + 4));
+    emit({0x89, 0x25});
+    emit32(va(&after));
+    emit({0x89, 0x1D});
+    emit32(va(&restored_ebx));
+    emit({0x5B, 0xC3});
+    cursor = prologue;
+    emit({0x83, 0xEC, 0x0C, 0x53, 0x33, 0xDB});
+    Require(EmitDist2DObjUnwind(cursor, va(cursor), va(&Dist2DProbe::Target)) == 9,
+            "unexpected distance unwind size");
+    flush();
+    using Distance = int (__fastcall *)(int, int);
+    auto const distance = reinterpret_cast<Distance>(code);
+    auto check_distance = [&](int dx, int dy) {
+        before = after = restored_ebx = 0;
+        Dist2DProbe::ecx = Dist2DProbe::arg1 = 0;
+        int const result = distance(dx, dy);
+        Require(before != 0 && before == after && restored_ebx == saved_ebx,
+                "distance unwind failed to restore ESP or EBX");
+        Require(Dist2DProbe::ecx == dx && Dist2DProbe::arg1 == dy && result == ClampDist2DSq(dx, dy),
+                "distance tail jump changed ECX, the stack argument or the result");
+    };
+    check_distance(3, 4);
+    check_distance(12, -35);
+    check_distance(-30000, 40000);
+}
+#endif
+
+void Avx2AndFastPathTests() {
+    Require(ClampDist2DSq(0, 0) == 0 && ClampDist2DSq(3, 4) == 25, "incorrect squared distance");
+    Require(ClampDist2DSq(-30000, 40000) == INT32_MAX && ClampDist2DSq(46340, 0) == 2147395600
+            && ClampDist2DSq(46341, 0) == INT32_MAX, "squared distance saturation boundary differs");
+    Require(ClampDist2DSq(INT32_MIN, 0) == INT32_MAX && ClampDist2DSq(INT32_MAX, INT32_MAX) == INT32_MAX,
+            "extreme squared distance wrapped");
+
+    constexpr BoxRect full{0, 0, 32, 24}, clip{-4, -3, 24, 16};
+    BoxRect out{};
+    Require(BSurfaceFillClip(32, 24, full, full, out) && out.x == 0 && out.y == 0
+            && out.width == 32 && out.height == 24, "full BSurface fill was clipped");
+    Require(BSurfaceFillClip(32, 24, clip, {6, 7, 21, 13}, out) && out.x == 2 && out.y == 4
+            && out.width == 18 && out.height == 9, "BSurface fill lost the original negative clip origin");
+    Require(BSurfaceFillClip(32, 24, clip, {2, 1, 10, 7}, out) && out.x == 0 && out.y == 0
+            && out.width == 8 && out.height == 5, "BSurface fill crossed the top or left surface edge");
+    Require(!BSurfaceFillClip(32, 24, full, {0, 0, 0, 5}, out)
+            && !BSurfaceFillClip(32, 24, full, {0, 0, 5, 0}, out), "empty BSurface fill accepted");
+    Require(!BSurfaceFillClip(32, 24, full, {32, 1, 4, 4}, out)
+            && !BSurfaceFillClip(32, 24, clip, {24, 4, 2, 2}, out), "out-of-bounds BSurface fill accepted");
+
+    Require(EvalCellShadowFromMask(false, false, 0) == -2 && EvalCellShadowFromMask(true, false, 0xFF) == -1,
+            "unmapped cell shadow ignored visibility");
+    for (bool visible : {false, true}) {
+        Require(EvalCellShadowFromMask(visible, true, 0) == -1 && EvalCellShadowFromMask(visible, true, 0xFF) == -2
+                && EvalCellShadowFromMask(visible, true, 0x80) == 1 && EvalCellShadowFromMask(visible, true, 0x01) == 33
+                && EvalCellShadowFromMask(visible, true, 0xAA) == -2, "mapped cell shadow frame differs");
+    }
+
+    auto const b = MakeLocalRadarBounds(64, 26, 8, 10, 19);
+    Require(b.min_s_base == 80 && b.max_s_base == 120 && b.min_d == -12 && b.max_d == 8,
+            "local radar diamond bounds differ");
+    for (int h : {0, 1, 5}) {
+        auto by_sum = [&](int s) { return InLocalRadarFlat(b, s / 2, s - s / 2, h); };
+        auto by_diff = [&](int d) { return InLocalRadarFlat(b, 50 + d, 50, h); };
+        int const min_s = b.min_s_base + h, max_s = b.max_s_base + h;
+        Require(InLocalRadarFlat(b, 50, 50, h) && InLocalRadarFlat(b, 48, 53, h), "radar rejected interior cells");
+        Require(by_sum(min_s + 1) && !by_sum(min_s), "radar minimum sum edge differs");
+        Require(by_sum(max_s) && !by_sum(max_s + 1), "radar maximum sum edge differs");
+        Require(by_diff(b.min_d + 1) && !by_diff(b.min_d), "radar minimum difference edge differs");
+        Require(by_diff(b.max_d - 1) && !by_diff(b.max_d), "radar maximum difference edge differs");
+    }
+
+    AlphaLightRectBitExact();
+    if (CpuHasAvx2()) {
+        Avx2RemapBitExact();
+        Avx2AlphaZReadBitExact();
+        Avx2RowsBitExact();
+    }
+#ifdef _M_IX86
+    TierBGuardTests();
 #endif
 }
 
@@ -3569,6 +4078,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
 int __cdecl wmain(int argc, wchar_t **argv) {
     try {
         FastSyringeTrampolineTest();
+        Avx2AndFastPathTests();
         Targeting();
         FastVectorFind();
         FastBuildingAnimFind();

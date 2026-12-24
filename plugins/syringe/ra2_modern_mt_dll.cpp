@@ -2,6 +2,7 @@
 // Copyright 2026 ra2-decomp contributors
 
 #include "syringe_plugin.h"
+#include "mt_blit_avx2.h"
 #include "mt_runtime.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -332,6 +333,161 @@ void PatchOriginRel32(Address origin, Address target) {
     FlushInstructionCache(GetCurrentProcess(), code, 5);
 }
 
+void PatchRel32Jump(Address site, Address target) {
+    auto *code = reinterpret_cast<std::uint8_t *>(site);
+    DWORD old{}, ignored{};
+    if (!VirtualProtect(code, 5, PAGE_EXECUTE_READWRITE, &old)) return;
+    code[0] = 0xE9;
+    Write<std::int32_t>(site + 1u, static_cast<std::int32_t>(target - (site + 5u)));
+    VirtualProtect(code, 5, old, &ignored);
+    FlushInstructionCache(GetCurrentProcess(), code, 5);
+}
+
+void PatchVtableSlot(Address slot_va, Address expected, Address replacement) {
+    auto *slot = reinterpret_cast<LONG *>(slot_va);
+    MEMORY_BASIC_INFORMATION region{};
+    if (!VirtualQuery(slot, &region, sizeof(region)) || region.State != MEM_COMMIT
+        || (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || Read<Address>(slot_va) != expected) return;
+    DWORD old{}, ignored{};
+    if (!VirtualProtect(slot, sizeof(Address), PAGE_EXECUTE_READWRITE, &old)) return;
+    InterlockedCompareExchange(slot, static_cast<LONG>(replacement), static_cast<LONG>(expected));
+    VirtualProtect(slot, sizeof(Address), old, &ignored);
+}
+
+template<std::size_t N>
+bool MatchesCode(Address va, const std::uint8_t (&bytes)[N]) {
+    return IsExecCode(va, N) && std::memcmp(reinterpret_cast<const void *>(va), bytes, N) == 0;
+}
+
+template<std::size_t N, std::size_t M>
+bool MatchesSplitCode(Address va, const std::uint8_t (&head)[N], unsigned tail_offset,
+                      const std::uint8_t (&tail)[M]) {
+    if (tail_offset < N || !IsExecCode(va, tail_offset + M)) return false;
+    auto const *code = reinterpret_cast<const std::uint8_t *>(va);
+    return std::memcmp(code, head, N) == 0 && std::memcmp(code + tail_offset, tail, M) == 0;
+}
+
+using GetCoordsFn = void (__thiscall *)(Address, std::int32_t *);
+
+std::int32_t SquaredCoordDelta(const std::int32_t *a, const std::int32_t *b) {
+    return ClampDist2DSq(static_cast<std::int32_t>(std::uint32_t(a[0]) - std::uint32_t(b[0])),
+                         static_cast<std::int32_t>(std::uint32_t(a[1]) - std::uint32_t(b[1])));
+}
+
+std::int32_t __fastcall FastDistance2DSquaredCoord(Address self, void *, const std::int32_t *coord) {
+    std::int32_t tmp[3];
+    Method<GetCoordsFn>(self, 0x48)(self, tmp);
+    return SquaredCoordDelta(tmp, coord);
+}
+
+std::int32_t __fastcall FastDistance2DSquaredObj(Address self, void *, Address other) {
+    std::int32_t c1[3], c2[3];
+    Method<GetCoordsFn>(self, 0x48)(self, c1);
+    Method<GetCoordsFn>(other, 0x48)(other, c2);
+    return SquaredCoordDelta(c1, c2);
+}
+
+bool MatchesAresDistanceCoord(Address hook, const std::uint8_t *stolen) {
+    static constexpr std::uint8_t head[] = {
+        0x83, 0xEC, 0x0C, 0x8B, 0x44, 0x24, 0x10, 0x8D, 0x14, 0x24, 0x53, 0x55, 0x56, 0x8B, 0x48, 0x20,
+        0x8B, 0x40, 0x14, 0x57, 0x52, 0x8B, 0x70, 0x04, 0x8B, 0x01, 0xFF, 0x50, 0x48, 0x8B, 0x44, 0x24,
+        0x10, 0x2B, 0x06, 0x99, 0x8B, 0xD8, 0x8B, 0xFA, 0x8B, 0x44, 0x24, 0x14, 0x2B, 0x46, 0x04, 0x99,
+        0x52, 0x50, 0x52, 0x50
+    };
+    static constexpr std::uint8_t tail[] = {
+        0x8B, 0x44, 0x24, 0x20, 0x5F, 0x5E, 0x89, 0x68, 0x24, 0xB8, 0x9B, 0x65, 0x5F, 0x00, 0x5D, 0x5B,
+        0x83, 0xC4, 0x0C, 0xC3, 0x8B, 0x44, 0x24, 0x20, 0x5F, 0x5E, 0x5D, 0xC7, 0x40, 0x24, 0xFF, 0xFF,
+        0xFF, 0x7F, 0xB8, 0x9B, 0x65, 0x5F, 0x00, 0x5B, 0x83, 0xC4, 0x0C, 0xC3
+    };
+    static constexpr std::uint8_t retail[] = {0x83, 0xEC, 0x0C, 0x8B, 0x01};
+    static_assert(sizeof(head) == 52 && 0x58u + sizeof(tail) == 0x84u);
+    return MatchesSplitCode(hook, head, 0x58u, tail) && std::memcmp(stolen, retail, sizeof(retail)) == 0;
+}
+
+bool MatchesAresDistanceObj(Address hook) {
+    static constexpr std::uint8_t head[] = {
+        0x83, 0xEC, 0x18, 0x8B, 0x44, 0x24, 0x1C, 0x8D, 0x54, 0x24, 0x0C, 0x53, 0x55, 0x56, 0x8B, 0x48,
+        0x18, 0x8B, 0x70, 0x20, 0x57, 0x52, 0x8B, 0x01, 0xFF, 0x50, 0x48, 0x8B, 0x06, 0x8D, 0x4C, 0x24,
+        0x10, 0x51, 0x8B, 0xCE, 0xFF, 0x50, 0x48, 0x8B, 0x44, 0x24, 0x10, 0x2B, 0x44, 0x24, 0x1C, 0x99,
+        0x8B, 0xD8, 0x8B, 0xFA, 0x8B, 0x44, 0x24, 0x14, 0x2B, 0x44, 0x24, 0x20, 0x99, 0x52, 0x50, 0x52,
+        0x50
+    };
+    static constexpr std::uint8_t tail[] = {
+        0x8B, 0x44, 0x24, 0x2C, 0x5F, 0x5E, 0x89, 0x68, 0x24, 0xB8, 0x59, 0x65, 0x5F, 0x00, 0x5D, 0x5B,
+        0x83, 0xC4, 0x18, 0xC3, 0x8B, 0x44, 0x24, 0x2C, 0x5F, 0x5E, 0x5D, 0xC7, 0x40, 0x24, 0xFF, 0xFF,
+        0xFF, 0x7F, 0xB8, 0x59
+    };
+    static constexpr std::uint8_t prologue[] = {
+        0x83, 0xEC, 0x0C, 0x53, 0x8B, 0x5C, 0x24, 0x14, 0x85, 0xDB, 0x75, 0x09, 0x33, 0xC0, 0x5B, 0x83,
+        0xC4, 0x0C, 0xC2, 0x04, 0x00
+    };
+    static_assert(sizeof(head) == 65 && 0x65u + sizeof(tail) == 0x89u);
+    return MatchesSplitCode(hook, head, 0x65u, tail) && MatchesCode(0x005F6500u, prologue);
+}
+
+// Unrecognized hooks enter the full chain without a guard.
+std::size_t EmitAresGuard(std::uint8_t *stub, Address stub_va, Address origin, Address hook,
+                          const std::uint8_t *stolen) {
+    switch (origin) {
+    case 0x007177C0u:
+    case 0x007177E0u: {
+        static constexpr std::uint8_t head[] = {
+            0x56, 0x8B, 0x74, 0x24, 0x08, 0x8B, 0x46, 0x14, 0x8B, 0x48, 0x04, 0x83, 0xF9, 0x12, 0x7C, 0x1B
+        };
+        static constexpr std::uint8_t zero_ret[] = {0x33, 0xC0, 0x5E, 0xC3};
+        static constexpr std::uint8_t retail[] = {
+            0x8B, 0x44, 0x24, 0x04, 0x8D, 0x14, 0xC5, 0x00, 0x00, 0x00, 0x00
+        };
+        static constexpr std::uint8_t lea[] = {0x2B, 0xD0, 0x8D, 0x84, 0x91};
+        static constexpr std::uint8_t ret[] = {0xC2, 0x04, 0x00};
+        std::int32_t const expect_disp = origin == 0x007177C0u ? 0x898 : 0xA94;
+        if (MatchesSplitCode(hook, head, 0x2Bu, zero_ret) && std::memcmp(stolen, retail, sizeof(retail)) == 0
+            && MatchesSplitCode(origin + 0x0Bu, lea, 9u, ret) && Read<std::int32_t>(origin, 0x10) == expect_disp)
+            return EmitWeaponGuard(stub, stub_va, expect_disp);
+        break;
+    }
+    case 0x00707B09u: {
+        static constexpr std::uint8_t body[] = {
+            0x8B, 0x4C, 0x24, 0x04, 0x8B, 0x51, 0x0C, 0x8B, 0x82, 0xC0, 0x02, 0x00, 0x00, 0x3B, 0x41, 0x10,
+            0x75, 0x0A, 0xC7, 0x82, 0xC0, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x33, 0xC0, 0xC3
+        };
+        static constexpr std::uint8_t retail[] = {0x8B, 0x8E, 0xBC, 0x02, 0x00, 0x00};
+        static constexpr std::uint8_t compare[] = {0x3B, 0xCB};
+        if (MatchesCode(hook, body) && std::memcmp(stolen, retail, sizeof(retail)) == 0
+            && MatchesCode(0x00707B0Fu, compare))
+            return EmitResetMindControlGuard(stub, stub_va, 0x00707B0Fu);
+        break;
+    }
+    case 0x004D99AAu: {
+        static constexpr std::uint8_t head[] = {
+            0x8B, 0x44, 0x24, 0x04, 0x53, 0x56, 0x57, 0x8B, 0x70, 0x0C, 0x8A, 0x58, 0x18, 0x8B, 0x78, 0x08,
+            0x88, 0x5C, 0x24, 0x10, 0x8B, 0x8E, 0x94, 0x06, 0x00, 0x00, 0x85, 0xC9, 0x74, 0x16
+        };
+        static constexpr std::uint8_t tail[] = {
+            0xB8, 0xD3, 0x99, 0x4D, 0x00, 0x84, 0xDB, 0x74, 0x0E, 0x3B, 0xF7, 0x75, 0x0A, 0xC7, 0x86, 0x94,
+            0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5F, 0x5E, 0x5B, 0xC3
+        };
+        static constexpr std::uint8_t load[] = {0x8B, 0x86}, compare[] = {0x3B, 0xC7};
+        if (MatchesSplitCode(hook, head, 0x34u, tail) && MatchesSplitCode(0x004D99D3u, load, 6u, compare))
+            return EmitPointerNullSkipGuard(stub, stub_va, 0x694, 0x004D99D3u);
+        break;
+    }
+    case 0x00707B19u: {
+        static constexpr std::uint8_t body[] = {
+            0x8B, 0x4C, 0x24, 0x04, 0x8B, 0x41, 0x0C, 0x8B, 0x90, 0xD0, 0x02, 0x00, 0x00, 0x85, 0xD2, 0x74,
+            0x1A, 0x8B, 0x41, 0x14, 0x80, 0x78, 0x28, 0x00, 0x75, 0x08, 0x8B, 0x42, 0x24, 0x3B, 0x41, 0x10,
+            0x74, 0x09, 0x89, 0x51, 0x20, 0xB8, 0x23, 0x7B, 0x70, 0x00, 0xC3, 0xB8, 0x29, 0x7B, 0x70, 0x00,
+            0xC3
+        };
+        static constexpr std::uint8_t load[] = {0x8B, 0x8E}, compare[] = {0x3B, 0xCB};
+        if (MatchesCode(hook, body) && MatchesSplitCode(0x00707B29u, load, 6u, compare))
+            return EmitPointerNullSkipGuard(stub, stub_va, 0x2D0, 0x00707B29u);
+        break;
+    }
+    }
+    return 0;
+}
+
 void InstallFastSyringeTrampolines() {
     Address cursor = 0x00010000u;
     while (cursor < 0x7FFF0000u) {
@@ -374,15 +530,146 @@ void InstallFastSyringeTrampolines() {
             }
         }
 
+        auto const *stolen = page + stolen_offset;
+        if (hook_count == 1 && origin == 0x005F6560u && MatchesAresDistanceCoord(hook_fns[0], stolen)) {
+            PatchOriginRel32(origin, reinterpret_cast<Address>(&FastDistance2DSquaredCoord));
+            continue;
+        }
+
         auto *stub = page + fast_syringe_stub_offset;
         if (std::any_of(stub, page + 0x700u, [](std::uint8_t byte) { return byte != 0; })) continue;
         DWORD old_prot{}, ignored{};
         bool const change_prot = region.Protect != PAGE_EXECUTE_READWRITE;
         if (change_prot && !VirtualProtect(stub, 0x600u, PAGE_EXECUTE_READWRITE, &old_prot)) continue;
         Address const stub_va = page_va + fast_syringe_stub_offset;
-        auto const written = EmitFastSyringeChain(stub, stub_va, origin, hook_fns, hook_count, page_va + stolen_offset);
+        std::size_t written = 0;
+        if (hook_count == 1 && origin == 0x005F6515u && MatchesAresDistanceObj(hook_fns[0])) {
+            written = EmitDist2DObjUnwind(stub, stub_va, reinterpret_cast<Address>(&FastDistance2DSquaredObj));
+        } else {
+            auto const guard_len = hook_count == 1 ? EmitAresGuard(stub, stub_va, origin, hook_fns[0], stolen) : 0u;
+            auto const chain_len = EmitFastSyringeChain(stub + guard_len, stub_va + guard_len, origin,
+                                                        hook_fns, hook_count, page_va + stolen_offset);
+            if (chain_len) written = guard_len + chain_len;
+        }
         if (change_prot) VirtualProtect(stub, 0x600u, old_prot, &ignored);
         if (written && FlushInstructionCache(GetCurrentProcess(), stub, written)) PatchOriginRel32(origin, stub_va);
+    }
+}
+
+using QueryType = Address (__thiscall *)(Address);
+
+Address __fastcall FastTechnoGetWeapon(Address self, void *, int slot) {
+    if (slot == -1) return 0;
+    bool const is_elite = Read<float>(self, 0x150) >= Read<float>(0x007E37B4u);
+    Address const ttype = Method<QueryType>(self, 0x84)(self);
+    if (static_cast<unsigned>(slot) < 18u) {
+        unsigned const offset = static_cast<unsigned>(slot) * 28u;
+        if (is_elite) {
+            Address const elite = ttype + 0xA94u + offset;
+            if (Read<Address>(elite)) return elite;
+        }
+        return ttype + 0x898u + offset;
+    }
+    using TypeWeaponFn = Address (__thiscall *)(Address, int);
+    if (is_elite) {
+        Address const elite = reinterpret_cast<TypeWeaponFn>(0x007177E0u)(ttype, slot);
+        if (elite && Read<Address>(elite)) return elite;
+    }
+    return reinterpret_cast<TypeWeaponFn>(0x007177C0u)(ttype, slot);
+}
+
+struct CellWord {
+    short x, y;
+};
+
+int __fastcall FastCellShadow(Address, void *, const CellWord *cell, unsigned char fog) {
+    auto const *map_array = Read<const Address *>(0x0087F924u);
+    int const count = Read<int>(0x0087F928u);
+    auto cell_at = [map_array, count](int x, int y) -> Address {
+        if (static_cast<unsigned>(x) < 512u && static_cast<unsigned>(y) < 512u) {
+            int const idx = (y << 9) | x;
+            if (idx < count && map_array && map_array[idx]) return map_array[idx];
+        }
+        return 0x00ABDC50u;
+    };
+    unsigned const off = fog ? 0x140u : 0x12Cu;
+    unsigned const visible_bit = fog ? 0x01u : 0x10u;
+    unsigned const mapped_bit = fog ? 0x02u : 0x08u;
+    std::uint32_t const bits = Read<std::uint32_t>(cell_at(cell->x, cell->y), off);
+    if (!(bits & mapped_bit)) return (bits & visible_bit) ? -1 : -2;
+
+    static constexpr unsigned neighbor_bits[8] = {0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40};
+    unsigned unmapped_mask = 0;
+    for (int face = 0; face < 8; ++face) {
+        Address const neighbor = cell_at(cell->x + AdjacentCellDx[face], cell->y + AdjacentCellDy[face]);
+        if (!(Read<std::uint32_t>(neighbor, off) & mapped_bit)) unmapped_mask |= neighbor_bits[face];
+    }
+    return EvalCellShadowFromMask(true, true, unmapped_mask);
+}
+
+unsigned char __fastcall FastBSurfaceFillRect(Address self, void *, const BoxRect *cliprect,
+                                              const BoxRect *fillrect, int color) {
+    using FillRectFn = unsigned char (__thiscall *)(Address, const BoxRect *, const BoxRect *, int);
+    auto const retail = reinterpret_cast<FillRectFn>(0x007BB050u);
+    FlushIfTarget(self);
+    if (!self || !cliprect || !fillrect || Read<Address>(self) != 0x007E2070u)
+        return retail(self, cliprect, fillrect, color);
+
+    int const w = Read<int>(self, 4), h = Read<int>(self, 8), bpp = Read<int>(self, 0x10);
+    auto *buf = Read<unsigned char *>(self, 0x14);
+    FlushIfPointer(buf);
+    if (bpp != 1 && bpp != 2) return retail(self, cliprect, fillrect, color);
+    BoxRect rect{};
+    if (!BSurfaceFillClip(w, h, *cliprect, *fillrect, rect)) return 0;
+    if (!buf || w > INT32_MAX / bpp || std::uint64_t(w) * h * bpp > UINTPTR_MAX - reinterpret_cast<Address>(buf))
+        return 0;
+
+    int const pitch = w * bpp;
+    auto *start = buf + std::size_t(rect.y) * pitch + std::size_t(rect.x) * bpp;
+    bool const full_width = rect.width == w;
+    int const rows = full_width ? 1 : rect.height;
+    std::size_t const pixels = full_width ? std::size_t(w) * rect.height : std::size_t(rect.width);
+    bool const avx2 = CpuHasAvx2();
+    for (int y = 0; y < rows; ++y) {
+        auto *row = start + std::size_t(y) * pitch;
+        if (bpp == 1) {
+            if (avx2) Avx2FillBytes(row, pixels, static_cast<std::uint8_t>(color));
+            else std::memset(row, color, pixels);
+        } else {
+            auto const value = static_cast<std::uint16_t>(color);
+            if (avx2) Avx2FillRow16(row, static_cast<int>(pixels), value);
+            else FillRow16(row, static_cast<int>(pixels), value);
+        }
+    }
+    return 1;
+}
+
+void InstallDirectFastPaths(const RetailPaths &paths) {
+    static constexpr std::uint8_t get_weapon[] = {
+        0x56, 0x57, 0x8B, 0x7C, 0x24, 0x0C, 0x8B, 0xF1, 0x83, 0xFF, 0xFF, 0x75, 0x07, 0x5F, 0x33, 0xC0
+    };
+    static constexpr std::uint8_t cell_shadow[] = {
+        0x53, 0x55, 0x56, 0x8B, 0x74, 0x24, 0x10, 0x57, 0x56, 0xB9, 0xE8, 0xF7, 0x87, 0x00, 0x33, 0xED
+    };
+    static constexpr std::uint8_t alpha_light[] = {
+        0x55, 0x8B, 0xEC, 0x83, 0xC4, 0xDC, 0x53, 0x51, 0x52, 0x56, 0x57, 0x33, 0xC0, 0x89, 0x45, 0xEC
+    };
+    if (paths.fast_syringe_hooks && MatchesCode(0x0070E140u, get_weapon))
+        PatchRel32Jump(0x0070E140u, reinterpret_cast<Address>(&FastTechnoGetWeapon));
+    if ((paths.fast_blitters || paths.reveal_area1) && MatchesCode(0x006D8700u, cell_shadow))
+        PatchRel32Jump(0x006D8700u, reinterpret_cast<Address>(&FastCellShadow));
+    if (paths.xsurface_fill)
+        PatchVtableSlot(0x007E2080u, 0x007BB050u, reinterpret_cast<Address>(&FastBSurfaceFillRect));
+    if (paths.fast_blitters) {
+        bool const avx2 = CpuHasAvx2();
+        if (MatchesCode(0x007DF280u, alpha_light)) {
+            PatchRel32Jump(0x007DF280u, avx2 ? reinterpret_cast<Address>(&Avx2AlphaLightRect)
+                                              : reinterpret_cast<Address>(&Sse2AlphaLightRect));
+        }
+        if (avx2) {
+            PatchVtableSlot(0x007E5B04u, 0x00491820u, reinterpret_cast<Address>(&Avx2RleKey0_8_Remap));
+            PatchVtableSlot(0x007E5B5Cu, 0x004914C0u, reinterpret_cast<Address>(&Avx2PlainKey0_8_Remap));
+        }
     }
 }
 
@@ -417,6 +704,7 @@ const RetailPaths &Features() {
                 return RetailPaths{};
             }
             if (paths.fast_syringe_hooks) InstallFastSyringeTrampolines();
+            InstallDirectFastPaths(paths);
             if (paths.smooth_path_budget) {
                 LARGE_INTEGER frequency{};
                 if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
@@ -578,6 +866,18 @@ struct ScopedCpuSurface {
     }
 };
 
+bool ParallelSurfaceCopy(unsigned char *dst, int dpitch, const unsigned char *src, int spitch,
+                         const BoxRect &drect, int bpp) {
+    auto parallel = [](int h, auto work) {
+        MTRuntime::Parallel_For(h, 32, [&](int y0, int y1, int) { work(y0, y1); });
+    };
+    if (std::uint64_t(drect.width) * drect.height * bpp >= 524288ull && CpuHasAvx2()) {
+        return ParallelBlitRowsWith(dst, dpitch, src, spitch, drect.width, drect.height, bpp,
+                                    parallel, Avx2StreamCopyRows);
+    }
+    return ParallelBlitRows(dst, dpitch, src, spitch, drect.width, drect.height, bpp, parallel);
+}
+
 constexpr Address technos = 0xA8EC78;
 
 bool RetailTechnoTable(Address object) {
@@ -664,10 +964,29 @@ Address EnsureGroundFrameCache(int frame, int count, int workers) {
 }
 
 using QueryInt = int (__thiscall *)(Address);
-using QueryType = Address (__thiscall *)(Address);
 using CombatDamage = int (__thiscall *)(Address, int);
 using HumanPlayer = bool (__thiscall *)(Address);
 using CanTarget = bool (__thiscall *)(Address, int, int, int, Address, int &, int, Address);
+
+struct GroundZoneView {
+    int zone_stride, zone_count;
+    const std::uint16_t *cell_zones, *mzone_table;
+
+    bool Load(int mzone) {
+        constexpr Address map = 0x0087F7E8u;
+        zone_stride = Read<int>(map, 0xF4) + Read<int>(map, 0xF8) + 1;
+        zone_count = Read<int>(map, 0x6C);
+        cell_zones = Read<const std::uint16_t *>(map, 0x68);
+        mzone_table = Read<const std::uint16_t *>(map, 0x18u + static_cast<unsigned>(mzone) * 4u);
+        return zone_stride > 0 && zone_count > 0 && cell_zones && mzone_table;
+    }
+
+    __forceinline int Lookup(int x, int y) const {
+        int const idx = std::clamp((y >> 8) * zone_stride + (x >> 8), 0, zone_count - 1);
+        // The second word of each cell selects the zone for the attacker's movement type.
+        return static_cast<int>(mzone_table[cell_zones[static_cast<std::size_t>(idx) * 2u + 1u]]);
+    }
+};
 
 struct GroundScan {
     Address attacker, stack, attacker_tclass;
@@ -699,6 +1018,12 @@ struct GroundScan {
     static Address ObjectAt(int i) { return Read<const Address *>(technos, 4)[i]; }
 
     int QueryZone(int x, int y) const {
+        GroundZoneView zones{};
+        if (check_zone && zones.Load(attacker_mzone)) return zones.Lookup(x, y);
+        return QueryRetailZone(x, y);
+    }
+
+    int QueryRetailZone(int x, int y) const {
         short cell[2] = {static_cast<short>(x >> 8), static_cast<short>(y >> 8)};
         using QueryZoneFn = int (__thiscall *)(Address, const short *, int, bool);
         return reinterpret_cast<QueryZoneFn>(0x0056D230)(0x0087F7E8, cell, attacker_mzone, false);
@@ -794,15 +1119,30 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
     }
     if (spiral && !g_GroundCache.HasAnyInCellBox(owners, cx, cy, pad_radius)) return 0x006F9DA1u;
 
+    bool const check_range = spiral && scan.range > 0;
+    int const ax = check_range ? Read<int>(scan.attacker, 0x9C) : 0;
+    int const ay = check_range ? Read<int>(scan.attacker, 0xA0) : 0;
+    int const attacker_rtti = check_range ? GroundRTTI(scan.attacker) : 0;
+    std::int64_t const range_lim = check_range
+        ? std::int64_t(scan.range) + ((attacker_rtti == 1 || attacker_rtti == 15) ? 256 : 1024) : 0;
+    std::int64_t const range_lim_sq = range_lim * range_lim;
+    GroundZoneView zones{};
+    bool const direct_zone = scan.check_zone && zones.Load(scan.attacker_mzone);
+
     auto eligible = [&](const GroundFrameEntry &e) {
         if (e.object == scan.attacker) return false;
         if (spiral && (std::abs((e.x >> 8) - cx) > pad_radius || std::abs((e.y >> 8) - cy) > pad_radius)) return false;
+        if (check_range && (e.rtti == 1 || e.rtti == 15)) {
+            std::int64_t const dx = std::int64_t(e.x) - ax, dy = std::int64_t(e.y) - ay;
+            if (dx * dx + dy * dy > range_lim_sq) return false;
+        }
         if (scan.check_rtti && e.rtti && ((1u << e.rtti) & static_cast<unsigned>(scan.mask)) == 0) return false;
         if (scan.require_discovered && e.rtti != 2 && (e.flags & 2u) == 0) return false;
         if (!spiral && (scan.method & 0x9000) != 0 && e.rtti != 6) return false;
         if (scan.check_zone && (e.rtti == 1 || e.rtti == 15) && (e.flags & 1u) == 0) {
+            if (direct_zone) return zones.Lookup(e.x, e.y) == scan.zone;
             return g_GroundCache.CachedZone(scan.attacker_mzone, e.index, e.x, e.y,
-                [&](int x, int y) { return scan.QueryZone(x, y); }) == scan.zone;
+                [&](int x, int y) { return scan.QueryRetailZone(x, y); }) == scan.zone;
         }
         return true;
     };
@@ -959,10 +1299,6 @@ bool TryInlineSortY(Address obj, int &out_key) {
     }
     return false;
 }
-
-struct CellWord {
-    short x, y;
-};
 
 Address LongRouteCell(short x, short y) {
     using LookupCell = Address (__thiscall *)(Address, const CellWord *);
@@ -1803,6 +2139,25 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
     static constexpr int offsets[8] = {-512, -511, 1, 513, 512, 511, -1, -513};
     static constexpr float facing_costs[8] = {0.001f, 0.005f, 0.002f, 0.006f, 0.003f, 0.007f, 0.004f, 0.008f};
 
+    bool fast_unit_enter = rtti == 1 && unit_type && !use_loco
+        && reinterpret_cast<Address>(can_enter_fn) == 0x0073F0A0u
+        && Read<int>(unit_type, 0xDFC) == -1 && Read<int>(0x00A8E7ACu) == 0;
+    std::uint16_t passable_land_mask = 0;
+    LocalRadarBounds radar_bounds{};
+    if (fast_unit_enter) {
+        int const speed = Read<int>(unit_type, 0x67C);
+        if (static_cast<unsigned>(speed) < 9u) {
+            for (int land = 0; land < 16; ++land) {
+                if (Read<float>(0x0089EA40u + static_cast<unsigned>(land * 9 + speed) * 4u) != 0.0f)
+                    passable_land_mask |= static_cast<std::uint16_t>(1u << land);
+            }
+            radar_bounds = MakeLocalRadarBounds(play_w, Read<int>(0x0087F7E8u, 0xFC), Read<int>(0x0087F7E8u, 0x100),
+                                                Read<int>(0x0087F7E8u, 0x104), Read<int>(0x0087F7E8u, 0x108));
+        } else {
+            fast_unit_enter = false;
+        }
+    }
+
     int tries = 0;
     int working_idx = 0;
     while (working_idx >= 0 && tries < max_loops) {
@@ -1858,7 +2213,22 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
                 && Read<short>(ncell, 0x116) < 0 && cur_height == from_height && cur_height == nheight
                 && !is_dest_slot && face < 8;
             if (flat_ground && g_RegularScratch.IsFlatBlocked(node_idx, cur_height)) continue;
-            int const move = can_enter_fn(foot, ncell, face, cur_height, cur_cell, use_loco);
+            int move = -1;
+            if (fast_unit_enter && flat_ground && cur_height != -1 && Read<unsigned char>(ncell, 0x11C) == 0
+                && Read<int>(ncell, 0x44) == -1 && Read<Address>(ncell, 0xE4) == 0
+                && InLocalRadarFlat(radar_bounds, nw.x, nw.y, nheight)) {
+                int const land = Read<int>(ncell, 0xEC);
+                if (static_cast<unsigned>(land) < 16u) {
+                    if (((passable_land_mask >> land) & 1u) == 0) {
+                        move = 7;
+                    } else {
+                        unsigned char const occ = Read<unsigned char>(ncell, 0x124) & 0x3Fu;
+                        if (occ == 0) move = 0;
+                        else if (occ & 0x20u) move = 2;
+                    }
+                }
+            }
+            if (move < 0) move = can_enter_fn(foot, ncell, face, cur_height, cur_cell, use_loco);
             if (move >= 7) {
                 if (flat_ground) g_RegularScratch.MarkFlatBlocked(node_idx, cur_height);
                 else if (is_dest_slot && !is_passive && std::abs(cur_height - dest_height) <= 1) goto breakout;
@@ -2564,11 +2934,8 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTDSurfaceBlit(SyringeRegister
         + static_cast<std::size_t>(dy) * static_cast<std::size_t>(dst.lPitch) + static_cast<std::size_t>(dx) * 2u;
     const auto *src_ptr = static_cast<const unsigned char *>(src.lpSurface)
         + static_cast<std::size_t>(sy) * static_cast<std::size_t>(src.lPitch) + static_cast<std::size_t>(sx) * 2u;
-    bool const copied = ParallelBlitRows(dst_ptr, static_cast<int>(dst.lPitch), src_ptr, static_cast<int>(src.lPitch),
-        drect.width, drect.height, 2, [](int h, auto work) {
-            MTRuntime::Parallel_For(h, 32, [&](int y0, int y1, int) { work(y0, y1); });
-        });
-    if (!copied) return 0;
+    if (!ParallelSurfaceCopy(dst_ptr, static_cast<int>(dst.lPitch), src_ptr, static_cast<int>(src.lPitch),
+                             drect, 2)) return 0;
     r->EAX = 0;
     return 0x004BB5C6;
 }
@@ -2614,11 +2981,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTXSurfaceBlit(SyringeRegister
         + static_cast<std::size_t>(drect.x) * static_cast<std::size_t>(dst_view.bpp);
     const auto *src_ptr = src_view.base + static_cast<std::size_t>(srect.y) * static_cast<std::size_t>(src_view.pitch)
         + static_cast<std::size_t>(srect.x) * static_cast<std::size_t>(src_view.bpp);
-    bool const copied = ParallelBlitRows(dst_ptr, dst_view.pitch, src_ptr, src_view.pitch,
-        drect.width, drect.height, dst_view.bpp, [](int h, auto work) {
-            MTRuntime::Parallel_For(h, 32, [&](int y0, int y1, int) { work(y0, y1); });
-        });
-    if (!copied) return 0;
+    if (!ParallelSurfaceCopy(dst_ptr, dst_view.pitch, src_ptr, src_view.pitch, drect, dst_view.bpp)) return 0;
     r->EAX = 1;
     return 0x007BBE06;
 }
