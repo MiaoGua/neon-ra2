@@ -147,11 +147,17 @@ Function Method(Address object, unsigned slot) {
 PluginSettings ReadSettings() {
     constexpr auto section = L"MultiThreading";
     constexpr auto md = L".\\RA2MD.INI", mo = L".\\RA2MO.INI", mt = L".\\RA2ModernMT.ini";
-    auto flag = [&](const wchar_t *name, bool fallback) {
+    auto flag = [&](const wchar_t *name, bool fallback, const wchar_t *override_section = nullptr) {
         wchar_t mo_value[32]{}, md_value[32]{}, value[32]{};
         GetPrivateProfileStringW(section, name, L"", mo_value, 32, mo);
         GetPrivateProfileStringW(section, name, mo_value, md_value, 32, md);
-        GetPrivateProfileStringW(section, name, md_value, value, 32, mt);
+        if (override_section) {
+            wchar_t legacy[32]{};
+            GetPrivateProfileStringW(section, name, md_value, legacy, 32, mt);
+            GetPrivateProfileStringW(override_section, name, legacy, value, 32, mt);
+        } else {
+            GetPrivateProfileStringW(section, name, md_value, value, 32, mt);
+        }
         if (!_wcsicmp(value, L"true") || !_wcsicmp(value, L"yes") || !wcscmp(value, L"1")) return true;
         if (!_wcsicmp(value, L"false") || !_wcsicmp(value, L"no") || !wcscmp(value, L"0")) return false;
         return fallback;
@@ -202,7 +208,8 @@ PluginSettings ReadSettings() {
     s.enable_fast_syringe_hooks = flag(L"EnableFastSyringeHooks", true);
     s.enable_fast_regular_path = flag(L"EnableFastRegularPath", true);
     s.enable_ai_unstuck_fix = flag(L"EnableAIUnstuckFix", false);
-    s.enable_hunt_retention_fix = flag(L"EnableHuntRetentionFix", true);
+    s.enable_hunt_retention_fix = flag(L"EnableHuntRetentionFix", true, L"RA2ModernMT");
+    s.smart_hunt_targeting = flag(L"EnableSmartHuntTargeting", true, L"RA2ModernMT");
     for (auto file : {mo, md, mt}) {
         s.workers = static_cast<int>(GetPrivateProfileIntW(section, L"WorkerThreads", s.workers, file));
         s.path_budget_us = static_cast<int>(GetPrivateProfileIntW(section, L"SmoothPathBudgetUs", s.path_budget_us, file));
@@ -239,8 +246,10 @@ bool ValidMappedPe(Address mapped_base, std::uint64_t disk_size, bool allow_unkn
         nt.FileHeader.TimeDateStamp, disk_size, allow_unknown);
 }
 
+constexpr RetailPaths kNoRetailPaths{.smart_hunt_targeting = false};
+
 RetailPaths InspectMappedModule(Address mapped_base, std::uint64_t disk_size, const PluginSettings &settings) {
-    if (!ValidMappedPe(mapped_base, disk_size, settings.allow_unknown)) return RetailPaths{};
+    if (!ValidMappedPe(mapped_base, disk_size, settings.allow_unknown)) return kNoRetailPaths;
     return InspectRetail(settings,
         [mapped_base](Address begin, Address end, std::uint32_t hash) -> std::uint32_t {
             if (begin < retail_image_base || end < begin) return 0u;
@@ -272,6 +281,7 @@ static thread_local LongRouteCache g_RouteCache;
 static thread_local AIUnstuckTracker g_AIUnstuck;
 static thread_local FootUnstuckTracker g_FootUnstuck;
 static thread_local GroundFrameCache g_GroundCache;
+static thread_local TargetLockTable g_TargetLocks;
 static thread_local GroundTileCache g_TileCache;
 static thread_local int g_TileCacheLastFrame = -1;
 static thread_local bool g_GroundBusy = false;
@@ -1320,12 +1330,12 @@ const RetailPaths &Features() {
         auto settings = ReadSettings();
         g_AutoMultiCore.store(settings.auto_multicore, std::memory_order_relaxed);
         Address const image = reinterpret_cast<Address>(GetModuleHandleW(nullptr));
-        if (image != retail_image_base) return RetailPaths{};
+        if (image != retail_image_base) return kNoRetailPaths;
         wchar_t path[MAX_PATH];
         DWORD const length = GetModuleFileNameW(nullptr, path, MAX_PATH);
         WIN32_FILE_ATTRIBUTE_DATA file{};
         if (!length || length >= MAX_PATH || !GetFileAttributesExW(path, GetFileExInfoStandard, &file)) {
-            return RetailPaths{};
+            return kNoRetailPaths;
         }
         std::uint64_t const disk_size = (static_cast<std::uint64_t>(file.nFileSizeHigh) << 32) | file.nFileSizeLow;
         auto paths = InspectMappedModule(image, disk_size, settings);
@@ -1339,11 +1349,11 @@ const RetailPaths &Features() {
             || paths.fast_lasers || paths.fast_radar || paths.fx_overdraw_dedup || paths.fast_alpha_shapes
             || paths.fast_vector_find || paths.fast_hier_path || paths.long_route_cache || paths.threat_bounds_fix
             || paths.fast_syringe_hooks || paths.fast_regular_path || paths.ai_unstuck_fix
-            || paths.hunt_retention_fix) {
+            || paths.hunt_retention_fix || paths.smart_hunt_targeting) {
             HMODULE pinned{};
             if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                     reinterpret_cast<LPCWSTR>(&MTSyringeHooks), &pinned)) {
-                return RetailPaths{};
+                return kNoRetailPaths;
             }
             if (paths.fast_syringe_hooks) InstallFastSyringeTrampolines();
             InstallDirectFastPaths(paths);
@@ -1596,7 +1606,27 @@ Address EnsureGroundFrameCache(int frame, int count, int workers) {
             if (n >= 256) ParallelGround(n, workers, work);
             else work(0, n);
         });
-    return ready ? vec : 0;
+    if (!ready) return 0;
+    if (Features().smart_hunt_targeting && OfflineAIGame()) {
+        g_TargetLocks.BeginFrame();
+        for (int i = 0; i < count; ++i) {
+            auto const *entry = g_GroundCache.EntryAt(i);
+            if (!entry) continue;
+            Address const tar = Read<Address>(entry->object, 0x2B4u);
+            if (tar) g_TargetLocks.Inc(entry->owner, tar);
+        }
+    }
+    return vec;
+}
+
+int AttackerWeaponRangeLeptons(Address attacker, Address ttype) {
+    Address const vtbl = Read<Address>(attacker);
+    bool const direct = g_GetWeaponDirect && (vtbl == kInfantryVtable || vtbl == kUnitVtable || vtbl == kAircraftVtable);
+    Address const ws = direct ? FastTechnoGetWeapon(attacker, nullptr, 0)
+                              : Method<Address (__thiscall *)(Address, int)>(attacker, 0x3F8u)(attacker, 0);
+    Address const weapon = ws ? Read<Address>(ws) : 0;
+    if (weapon) return Read<int>(weapon, 0xB4u);
+    return ttype ? Read<int>(ttype, 0x5B8u) : 0;
 }
 
 struct GroundZoneView {
@@ -1700,7 +1730,14 @@ struct GroundScan {
                                    (method & 0x4000) != 0, enemy_only, Read<int>(house, 0x5600));
     }
 
-    void Score(Address object);
+    bool Evaluate(Address object, int &val) const {
+        return reinterpret_cast<CanTarget>(0x6F7CA0)(attacker, method, mask, range, object, val, zone, coord);
+    }
+
+    void Score(Address object) {
+        int val = 0;
+        if (Evaluate(object, val) && val > best.score) best = {object, val};
+    }
 
     unsigned Finish() const {
         Write(stack, best.object, 0x20);
@@ -1717,18 +1754,6 @@ struct GroundScan {
     }
 };
 
-void ScoreWithTop(GroundScan &scan, Address object, GroundTileCache::TopCollector *top, int index = -1) {
-    int val = 0;
-    if (!reinterpret_cast<CanTarget>(0x6F7CA0)(scan.attacker, scan.method, scan.mask, scan.range,
-                                               object, val, scan.zone, scan.coord)) return;
-    if (val > scan.best.score) scan.best = {object, val};
-    if (top) top->Add(object, val, index);
-}
-
-void GroundScan::Score(Address object) {
-    ScoreWithTop(*this, object, nullptr);
-}
-
 unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int frame, int count,
                          int pad_radius = -1) {
     auto const relations = scan.Relations();
@@ -1744,10 +1769,49 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         g_GroundCache.Invalidate();
         return 0;
     }
-    if (spiral && !g_GroundCache.HasAnyInCellBox(owners, cx, cy, pad_radius)) return 0x006F9DA1u;
+    int const attacker_rtti = GroundRTTI(scan.attacker);
+    bool const check_range = scan.range > 0 && (attacker_rtti == 1 || attacker_rtti == 15);
+    int const self_house_id = FootHouseId(scan.attacker);
+    bool const offline = OfflineAIGame();
+    // Allowed_Threats includes THREAT_BOATS for every anti-ground weapon, not just naval attacks.
+    bool const smart_hunt = Features().smart_hunt_targeting && offline
+        && !allows_friendly && (scan.method & 0x1FE40u) == 0
+        && (attacker_rtti == 1 || attacker_rtti == 15)
+        && static_cast<unsigned>(self_house_id) < 32u;
+    Address const old_tar = smart_hunt ? Read<Address>(scan.attacker, 0x2B4u) : 0;
+    auto finish = [&] {
+        if (smart_hunt && scan.best.object && scan.best.object != old_tar) {
+            if (old_tar) g_TargetLocks.Dec(self_house_id, old_tar);
+            g_TargetLocks.Inc(self_house_id, scan.best.object);
+        }
+        return spiral ? scan.Finish() : scan.Resume(r, count);
+    };
+    if (spiral && !g_GroundCache.HasAnyInCellBox(owners, cx, cy, pad_radius)) return finish();
 
-    int const attacker_rtti = scan.range > 0 ? GroundRTTI(scan.attacker) : 0;
-    bool const check_range = attacker_rtti == 1 || attacker_rtti == 15;
+    int const wpn_range = smart_hunt ? AttackerWeaponRangeLeptons(scan.attacker, scan.attacker_tclass) : 0;
+    bool best_in_range = false;
+    int best_locks = 0;
+    auto score_candidate = [&](const GroundFrameEntry &e, GroundTileCache::TopCollector *top) {
+        int val = 0;
+        if (!scan.Evaluate(e.object, val)) return;
+        int locks = 0;
+        bool in_range = false;
+        if (smart_hunt) {
+            locks = g_TargetLocks.Count(self_house_id, e.object);
+            if (e.object == old_tar && locks > 0) --locks;
+            double const dx = double(e.x) - ax, dy = double(e.y) - ay;
+            int const dist_lep = static_cast<int>(std::min(std::sqrt(dx * dx + dy * dy), double(INT32_MAX)));
+            val = AdjustThreatScoreForCrowding(val, dist_lep, wpn_range, locks, spiral);
+            in_range = HuntTargetInRange(dist_lep, wpn_range);
+        }
+        if (val > scan.best.score) {
+            scan.best = {e.object, val};
+            best_in_range = in_range;
+            best_locks = locks;
+        }
+        if (top) top->Add(e.object, val, e.index);
+    };
+
     GroundZoneView zones{};
     bool const direct_zone = scan.check_zone && zones.Load(scan.attacker_mzone);
 
@@ -1774,13 +1838,11 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
             && Read<std::uint8_t>(object, 0x3D5u) != 0;
     };
 
-    int const st = Read<int>(0x00A8B238);
-    bool const use_tile = Features().ground_tile_cache && (st == 0 || st == 5) && scan.attacker_tclass
+    bool const use_tile = Features().ground_tile_cache && offline && scan.attacker_tclass
         && !Read<unsigned char>(scan.attacker_tclass, 0x6B0) && (spiral || !scan.best.object);
     GroundTileCache::Key key{};
     GroundTileCache::TopCollector top;
     if (use_tile) {
-        int const self_house_id = FootHouseId(scan.attacker);
         if (static_cast<unsigned>(self_house_id) >= 32u) return 0;
         int const tile_shift = spiral ? 2 : 3;
         key = {self_house_id, scan.attacker_tclass, scan.method, scan.mask, scan.zone,
@@ -1798,7 +1860,7 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
                     return 0;
                 }
                 if (!live(e->object)) continue;
-                ScoreWithTop(scan, e->object, nullptr);
+                score_candidate(*e, nullptr);
                 if (!current(*e)) {
                     g_GroundCache.Invalidate();
                     return 0;
@@ -1808,10 +1870,13 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
             int const vhp_scan = Read<int>(tclass, 0x394);
             Address const best_obj = scan.best.object;
             if (best_obj && scan.best.score > previous.score
-                && (vhp_scan == 0 || Read<int>(best_obj, 0x70) > 0)) {
-                return spiral ? scan.Finish() : scan.Resume(r, count);
+                && (vhp_scan == 0 || Read<int>(best_obj, 0x70) > 0)
+                && (!smart_hunt || best_in_range || best_locks <= 4)) {
+                return finish();
             }
             scan.best = previous;
+            best_in_range = false;
+            best_locks = 0;
         }
     }
 
@@ -1823,7 +1888,7 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
             return false;
         }
         if (!live(e.object)) return true;
-        ScoreWithTop(scan, e.object, use_tile ? &top : nullptr, e.index);
+        score_candidate(e, use_tile ? &top : nullptr);
         if (!unchanged()) {
             mutated = true;
             return false;
@@ -1837,7 +1902,7 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         return scan.Resume(r, next - static_cast<int>(resume_current));
     }
     if (use_tile && top.count) g_TileCache.Store(key, frame, top);
-    return spiral ? scan.Finish() : scan.Resume(r, count);
+    return finish();
 }
 
 // Resume before the native friendship branch so modified friendly-fire and layer rules still run.

@@ -192,6 +192,12 @@ static_assert(sizeof(DifficultyClass) == 0x50
 static_assert(offsetof(FootClass, PathDelay) == 0x640);
 static_assert(offsetof(UnitClass, TerrainPalette) == 0x6D3);
 static_assert(offsetof(AnimClass, OwnerObject) == 0xCC && offsetof(AnimClass, YSortAdjust) == 0x104);
+constexpr unsigned anti_ground_threats = unsigned(THREAT_INFANTRY) | THREAT_VEHICLES | THREAT_BOATS | THREAT_BUILDINGS;
+constexpr unsigned smart_hunt_objectives = 0x1FE40u;
+static_assert(anti_ground_threats == 0x00B8u);
+static_assert((smart_hunt_objectives & (anti_ground_threats | THREAT_CIVILIANS)) == 0);
+static_assert(smart_hunt_objectives == (unsigned(THREAT_TIBERIUM) | THREAT_CAPTURE | THREAT_FAKES | THREAT_POWER
+              | THREAT_FACTORIES | THREAT_BASE_DEFENSE | THREAT_ALLIES | 0x8000u | 0x10000u));
 static_assert(RTTI_BULLET == 8);
 static_assert(RTTI_PARTICLESYSTEM == 24);
 static_assert(RTTI_OVERLAY == 20 && RTTI_PARTICLE == 22 && RTTI_SMUDGE == 29 && RTTI_VOXELANIM == 41);
@@ -1737,6 +1743,8 @@ void AntiStutterBudgetAndCache() {
             "smooth path budget or fast hook defaults changed");
     Require(!defaults.enable_ai_unstuck_fix, "AI unstuck fix enabled by default");
     Require(defaults.enable_hunt_retention_fix, "Hunt retention fix disabled by default");
+    Require(defaults.smart_hunt_targeting && RetailPaths{}.smart_hunt_targeting && RetailPaths{}.Mask() == 0,
+            "Smart Hunt must default on but require the ground frame cache");
     Require(defaults.path_budget_us == 4000 && defaults.path_min_quota == 12, "path budget defaults changed");
     RetailPaths clears{};
     clears.fast_buffer_clear = defaults.EffectiveFastBufferClear();
@@ -1966,13 +1974,21 @@ void AntiStutterBudgetAndCache() {
     top.Add(55, 20, 4);
     top.Add(66, 40, 5);
     top.Add(66, 70, 5);
-    Require(top.count == 4 && top.targets == std::array<std::uintptr_t, 4>{66, 22, 44, 11}
-            && top.scores == std::array<int, 4>{70, 60, 50, 30}
-            && top.indices == std::array<int, 4>{5, 1, 3, 0},
-            "ground collector lost the four highest distinct targets or their order");
+    static_assert(GroundTileCache::TopK == 12 && sizeof(GroundTileCache) == sizeof(void *));
+    for (int i = 6; i < 14; ++i) top.Add(11u * (i + 1), 10 * (i + 2), i);
+    top.Add(165, 30, 14);
+    top.Add(66, 60, 15);
+    Require(top.count == 12
+            && top.targets == std::array<std::uintptr_t, 12>{154, 143, 132, 121, 110, 99, 88, 77, 66, 22, 44, 11}
+            && top.scores == std::array<int, 12>{150, 140, 130, 120, 110, 100, 90, 80, 70, 60, 50, 30}
+            && top.indices == std::array<int, 12>{13, 12, 11, 10, 9, 8, 7, 6, 5, 1, 3, 0},
+            "ground collector lost the twelve highest distinct targets or their order");
 
     GroundTileCache tiles;
     GroundTileCache::Key const key{1, 0x2000, 1, 32, 2, 8, 2, 2, true, false};
+    tiles.Clear();
+    Require(!tiles.Find(key, frame) && tiles.TargetIndices(key) == std::array<int, 12>{},
+            "cold ground tile cache returned targets or indices");
     constexpr int max_age = 2;
     tiles.Store(key, frame, top);
     for (int age = 0; age <= max_age; ++age) {
@@ -1985,6 +2001,102 @@ void AntiStutterBudgetAndCache() {
     Require(tiles.Find(key, frame + 3, max_age), "ground tile cache missed a refreshed entry");
     tiles.Clear();
     Require(!tiles.Find(key, frame + 3, max_age), "ground tile cache retained targets after clear");
+}
+
+void TargetLockTableTest() {
+    static_assert(TargetLockTable::NumSlots == 8192 && sizeof(TargetLockTable) == sizeof(void *));
+    TargetLockTable locks;
+    constexpr std::uintptr_t target = 0x1000u;
+    locks.BeginFrame();
+    locks.Dec(0, target);
+    locks.Inc(-1, target);
+    locks.Inc(32, target);
+    locks.Inc(0, 0);
+    Require(!locks.Count(-1, target) && !locks.Count(32, target) && !locks.Count(0, 0) && !locks.Count(0, target),
+            "invalid locks changed the cold table");
+    locks.Inc(0, target);
+    locks.Inc(0, target);
+    locks.Inc(31, target);
+    Require(locks.Count(0, target) == 2 && locks.Count(31, target) == 1 && !locks.Count(1, target),
+            "target locks leaked across houses");
+    locks.Dec(0, target);
+    Require(locks.Count(0, target) == 1 && locks.Count(31, target) == 1, "lock decrement changed the wrong house");
+    locks.BeginFrame();
+    Require(!locks.Count(0, target) && !locks.Count(31, target), "locks survived a new frame");
+
+    // Paired bits ten positions apart cancel in the hash, so all 33 keys probe from slot 8191.
+    auto collision = [](unsigned i) { return 0x1FF80u ^ (i << 7) ^ (i << 17); };
+    for (unsigned i = 0; i < 33; ++i)
+        for (unsigned n = 0; n <= i; ++n) locks.Inc(0, collision(i));
+    Require(!locks.Count(0, collision(32)), "lock insertion exceeded the 32-probe limit");
+    locks.Inc(0, 0xFFC0u);
+    Require(locks.Count(0, 0xFFC0u) == 1, "lock table aliased slots 4095 and 8191");
+    for (unsigned i = 0; i < 32; ++i)
+        Require(locks.Count(0, collision(i)) == int(i + 1), "colliding target inherited another count");
+    locks.Dec(0, collision(0));
+    locks.Dec(0, collision(0));
+    locks.Dec(0, collision(31));
+    Require(!locks.Count(0, collision(0)) && locks.Count(0, collision(31)) == 31,
+            "empty lock underflowed or hid a later collision");
+    locks.BeginFrame();
+    for (unsigned i = 0; i <= UINT16_MAX; ++i) locks.Inc(0, collision(32));
+    Require(locks.Count(0, collision(32)) == UINT16_MAX && !locks.Count(0, collision(31)),
+            "lock count wrapped or stale probe slots survived a frame change");
+}
+
+void SmartHuntScoringTest() {
+    constexpr int range = 4 * 256;
+    auto const score = AdjustThreatScoreForCrowding;
+    int const firing = score(1, range + 128, range, 5, false);
+    int const vhp = score(200000, range + 129, range, 0, false);
+    Require(firing == 251000 && vhp == 200000 && firing > vhp, "out-of-range VHPScan target beat an immediate shot");
+    Require(score(INT32_MAX, range, range, 0, false) == 500000 && score(1, 0, 0, 0, false) == 1000,
+            "retail clamp or zero weapon range changed");
+    Require(score(50000, range + 256, range, 0, false) > score(200000, range + 20 * 256, range, 0, false),
+            "distant high threat beat a nearby pursuit");
+    auto pursue = [&](int n) { return score(110000, range + 256, range, n, false); };
+    Require(pursue(0) == 80000 && pursue(2) == pursue(0) && pursue(3) == 32000 && pursue(4) == 20000,
+            "pursuit locks did not taper after two");
+    Require(score(150000, range, range, 5, false) == 400000 && score(150000, range, range, 6, false) == 250000,
+            "in-range locks did not taper after five");
+    Require(score(200000, range + 20 * 256, range, 5, true) == 200000
+            && score(200000, range + 20 * 256, range, 6, true) == 125000,
+            "spiral applied distance decay or the wrong lock cap");
+    for (bool spiral : {false, true}) {
+        Require(score(1, INT32_MAX, 0, UINT16_MAX, spiral) == 1 && score(1, range, range, INT32_MAX, spiral) == 1,
+                "saturation discarded a positive target");
+        for (int v : {0, -1, INT32_MIN})
+            Require(score(v, 0, range, 0, spiral) == v, "nonpositive retail score changed");
+    }
+}
+
+void HuntLockConcentrationTest() {
+    constexpr int attackers = 48;
+    GroundTileCache::TopCollector top;
+    for (int i = 0; i < 12; ++i) top.Add(0x1000u + 16u * i, 200000 - 1000 * i, i);
+    auto peak = [&](bool smart) {
+        TargetLockTable locks;
+        std::array<int, 12> assigned{};
+        int const candidates = smart ? top.count : 4;
+        for (int i = 0; i < attackers; ++i) {
+            BestTarget<int> best{-1, 0};
+            for (int j = 0; j < candidates; ++j) {
+                best.Consider(j, [&](int k, int &val) {
+                    val = top.scores[k];
+                    if (smart) val = AdjustThreatScoreForCrowding(val, 8 * 256, 4 * 256, locks.Count(0, top.targets[k]), false);
+                    return true;
+                });
+            }
+            Require(best.object >= 0, "pursuer lost all viable targets");
+            ++assigned[best.object];
+            if (smart) locks.Inc(0, top.targets[best.object]);
+        }
+        return std::ranges::max(assigned);
+    };
+    int const baseline = peak(false), balanced = peak(true);
+    Require(baseline == attackers && balanced == 4, "Smart Hunt did not disperse equal-distance pursuers");
+    std::printf("Synthetic tile peak locks: v2.1.0 top-4 %d/%d, Smart Hunt top-12 %d/%d\n",
+                baseline, attackers, balanced, attackers);
 }
 
 void AIUnstuckTrackerTest() {
@@ -4583,7 +4695,7 @@ void CheckPatchedRetail(const void *mapped, const IMAGE_SECTION_HEADER &section,
             && paths.bullet_create_fast && paths.infantry_draw_fast && paths.unlimited_control
             && paths.unlimited_select && paths.arcing_fix && paths.fast_walk_fix
             && paths.ground_frame_cache && !paths.smooth_path_budget && paths.fast_syringe_hooks
-            && paths.ground_spiral_fast && paths.ground_tile_cache
+            && paths.ground_spiral_fast && paths.ground_tile_cache && paths.smart_hunt_targeting
             && paths.fast_blitters && paths.detach_anim_fast && paths.fast_buffer_clear
             && paths.detach_object_fast && paths.fast_dirty_area
             && paths.parallel_blit_queue && paths.fast_lasers && paths.fast_radar && paths.fx_overdraw_dedup
@@ -4653,7 +4765,7 @@ void RetailBenchmark(const fs::path &path) {
             && original_paths.bullet_create_fast && original_paths.infantry_draw_fast && original_paths.zone_filter
             && original_paths.unlimited_control && original_paths.unlimited_select && original_paths.arcing_fix
             && original_paths.fast_walk_fix && original_paths.ground_frame_cache && !original_paths.smooth_path_budget
-            && original_paths.ground_spiral_fast && original_paths.ground_tile_cache
+            && original_paths.ground_spiral_fast && original_paths.ground_tile_cache && original_paths.smart_hunt_targeting
             && original_paths.fast_blitters && original_paths.detach_anim_fast && original_paths.fast_buffer_clear
             && original_paths.detach_object_fast && original_paths.fast_dirty_area
             && original_paths.parallel_blit_queue && original_paths.fast_lasers
@@ -4671,7 +4783,7 @@ void RetailBenchmark(const fs::path &path) {
             && hooked_paths.bullet_create_fast && hooked_paths.infantry_draw_fast && hooked_paths.zone_filter
             && hooked_paths.unlimited_control && hooked_paths.unlimited_select && hooked_paths.arcing_fix
             && hooked_paths.fast_walk_fix && hooked_paths.ground_frame_cache && !hooked_paths.smooth_path_budget
-            && hooked_paths.ground_spiral_fast && hooked_paths.ground_tile_cache
+            && hooked_paths.ground_spiral_fast && hooked_paths.ground_tile_cache && hooked_paths.smart_hunt_targeting
             && hooked_paths.fast_blitters && hooked_paths.detach_anim_fast && hooked_paths.fast_buffer_clear
             && hooked_paths.detach_object_fast && hooked_paths.fast_dirty_area
             && hooked_paths.parallel_blit_queue && hooked_paths.fast_lasers
@@ -4680,17 +4792,22 @@ void RetailBenchmark(const fs::path &path) {
             && hooked_paths.threat_bounds_fix && hooked_paths.fast_syringe_hooks && hooked_paths.fast_regular_path
             && !hooked_paths.ai_unstuck_fix && hooked_paths.hunt_retention_fix,
             "installed Syringe hook bytes invalidated InspectRetail split hashes");
-    Require(original_paths.Mask() == 0x2FFFFDFFFFFDull && original_paths.Mask() == hooked_paths.Mask(),
+    Require(original_paths.Mask() == 0x6FFFFDFFFFFDull && original_paths.Mask() == hooked_paths.Mask(),
             "default retail feature mask changed after installing hooks");
+    auto classic = defaults;
+    classic.smart_hunt_targeting = false;
+    auto const classic_paths = inspect_cfg(classic, 0);
+    Require(!classic_paths.smart_hunt_targeting && classic_paths.Mask() == 0x2FFFFDFFFFFDull,
+            "disabling Smart Hunt did not restore the previous feature mask");
     auto budgeted = defaults;
     budgeted.smooth_path_budget = true;
-    Require(inspect_cfg(budgeted, 0).Mask() == 0x2FFFFFFFFFFDull
-            && inspect_cfg(budgeted, 0, true).Mask() == 0x2FFFFFFFFFFDull,
+    Require(inspect_cfg(budgeted, 0).Mask() == 0x6FFFFFFFFFFDull
+            && inspect_cfg(budgeted, 0, true).Mask() == 0x6FFFFFFFFFFDull,
             "enabled smooth path budget changed the wrong retail features");
     auto unstuck_cfg = defaults;
     unstuck_cfg.enable_ai_unstuck_fix = true;
     auto const unstuck_paths = inspect_cfg(unstuck_cfg, 0);
-    Require(unstuck_paths.ai_unstuck_fix && unstuck_paths.Mask() == 0x3FFFFDFFFFFDull
+    Require(unstuck_paths.ai_unstuck_fix && unstuck_paths.Mask() == 0x7FFFFDFFFFFDull
             && inspect_cfg(unstuck_cfg, 0, true).Mask() == unstuck_paths.Mask(),
             "enabled AI unstuck fix changed the wrong retail features");
     for (unsigned va : {0x5190DFu, infantry_draw_hook + 6u, 0x519291u})
@@ -4864,7 +4981,7 @@ void RetailBenchmark(const fs::path &path) {
             && gated.arcing_fix && gated.fast_walk_fix && !gated.ground_frame_cache && !gated.smooth_path_budget
             && gated.fast_hier_path && gated.long_route_cache && gated.threat_bounds_fix
             && gated.fast_syringe_hooks && gated.fast_regular_path
-            && !gated.ground_spiral_fast && !gated.ground_tile_cache
+            && !gated.ground_spiral_fast && !gated.ground_tile_cache && !gated.smart_hunt_targeting
             && !gated.fast_blitters && !gated.detach_anim_fast && !gated.fast_buffer_clear
             && !gated.detach_object_fast && !gated.fast_vector_find && !gated.fast_dirty_area && !gated.parallel_blit_queue
             && !gated.fast_lasers && !gated.fast_radar && !gated.fx_overdraw_dedup && !gated.fast_alpha_shapes,
@@ -5090,8 +5207,8 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         expected.fast_hier_path = expected.long_route_cache = expected.threat_bounds_fix = true;
         expected.fast_syringe_hooks = expected.fast_regular_path = true;
         expected.ai_unstuck_fix = false;
-        expected.hunt_retention_fix = true;
-        Require(expected.Mask() == 0x2FFFFDFFFFFDull && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
+        expected.hunt_retention_fix = expected.smart_hunt_targeting = true;
+        Require(expected.Mask() == 0x6FFFFDFFFFFDull && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
                 "DLL MTSyringeInspectModule disabled retail gamemd.exe features");
         for (const auto &ext : external_dlls) {
             Require(fs::exists(ext), "external Syringe plugin DLL not found");
@@ -5134,9 +5251,9 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         check_gate(L"EnableUnlimitedSelect", 21);
         check_gate(L"EnableArcingFix", 22);
         check_gate(L"EnableFastWalkFix", 23);
-        check_gate(L"EnableGroundFrameCache", 24, (1ull << 26) | (1ull << 27));
+        check_gate(L"EnableGroundFrameCache", 24, (1ull << 26) | (1ull << 27) | (1ull << 46));
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableSmoothPathBudget", L"true", L".\\RA2MD.INI") != FALSE
-                && inspect_mod(mapped_base, disk_bytes) == 0x2FFFFFFFFFFDull,
+                && inspect_mod(mapped_base, disk_bytes) == 0x6FFFFFFFFFFDull,
                 "DLL MTSyringeInspectModule ignored the smooth path budget opt-in");
         fs::remove(L".\\RA2MD.INI");
         check_gate(L"EnableGroundSpiralFast", 26);
@@ -5158,10 +5275,18 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         check_gate(L"EnableFastSyringeHooks", 42);
         check_gate(L"EnableFastRegularPath", 43);
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableAIUnstuckFix", L"true", L".\\RA2MD.INI") != FALSE
-                && inspect_mod(mapped_base, disk_bytes) == 0x3FFFFDFFFFFDull,
+                && inspect_mod(mapped_base, disk_bytes) == 0x7FFFFDFFFFFDull,
                 "DLL MTSyringeInspectModule ignored the AI unstuck opt-in");
         fs::remove(L".\\RA2MD.INI");
         check_gate(L"EnableHuntRetentionFix", 45);
+        check_gate(L"EnableSmartHuntTargeting", 46);
+        Require(WritePrivateProfileStringW(L"RA2ModernMT", L"EnableSmartHuntTargeting", L"false", L".\\RA2ModernMT.ini")
+                && inspect_mod(mapped_base, disk_bytes) == 0x2FFFFDFFFFFDull,
+                "RA2ModernMT.ini did not disable Smart Hunt independently");
+        Require(WritePrivateProfileStringW(L"RA2ModernMT", L"EnableHuntRetentionFix", L"false", L".\\RA2ModernMT.ini")
+                && inspect_mod(mapped_base, disk_bytes) == (expected.Mask() & ~((1ull << 45) | (1ull << 46))),
+                "RA2ModernMT.ini did not disable both Hunt options");
+        fs::remove(L".\\RA2ModernMT.ini");
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"true", L".\\RA2MD.INI") != FALSE
                 && WritePrivateProfileStringW(L"MultiThreading", L"EnableArcingFix", L"false", L".\\RA2ModernMT.ini") != FALSE,
                 "arcing fix INI writes failed");
@@ -5185,6 +5310,9 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         FastVectorFind();
         FastBuildingAnimFind();
         AntiStutterBudgetAndCache();
+        TargetLockTableTest();
+        SmartHuntScoringTest();
+        HuntLockConcentrationTest();
         AIUnstuckTrackerTest();
         ThreatRegionBounds();
         RegularPathHeapAndScratchTest();

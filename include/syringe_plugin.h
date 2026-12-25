@@ -588,6 +588,7 @@ struct PluginSettings {
     bool enable_fast_regular_path = true;
     bool enable_ai_unstuck_fix = false;
     bool enable_hunt_retention_fix = true;
+    bool smart_hunt_targeting = true;
 
     bool EffectiveTargeting() const { return enable_combat && targeting; }
     bool EffectiveOwnerCheck() const { return EffectiveTargeting() && owner_check; }
@@ -665,6 +666,7 @@ struct RetailPaths {
     bool fast_regular_path = false;
     bool ai_unstuck_fix = false;
     bool hunt_retention_fix = false;
+    bool smart_hunt_targeting = true;
 
     bool AnyParallel() const {
         return whole_loop || sidebar || dsurface_blit || xsurface_blit || xsurface_fill
@@ -694,7 +696,8 @@ struct RetailPaths {
             | (std::uint64_t(fast_vector_find) << 38) | (std::uint64_t(fast_hier_path) << 39)
             | (std::uint64_t(long_route_cache) << 40) | (std::uint64_t(threat_bounds_fix) << 41)
             | (std::uint64_t(fast_syringe_hooks) << 42) | (std::uint64_t(fast_regular_path) << 43)
-            | (std::uint64_t(ai_unstuck_fix) << 44) | (std::uint64_t(hunt_retention_fix) << 45);
+            | (std::uint64_t(ai_unstuck_fix) << 44) | (std::uint64_t(hunt_retention_fix) << 45)
+            | (std::uint64_t(smart_hunt_targeting && ground_frame_cache) << 46);
     }
 };
 
@@ -708,6 +711,7 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
     p.owner_check = p.targeting && s.EffectiveOwnerCheck();
     p.whole_loop = p.targeting && span(ground_hook + 6, 0x6F9DA1) == 0x3964124D;
     p.ground_frame_cache = p.whole_loop && s.EffectiveGroundFrameCache();
+    p.smart_hunt_targeting = s.smart_hunt_targeting && p.ground_frame_cache;
     p.ground_spiral_fast = p.ground_frame_cache && s.EffectiveGroundSpiralFast()
         && span(0x6F9388u, ground_spiral_hook) == 0x65A1375Fu
         && span(ground_spiral_hook + 6, 0x6F93D0u) == 0x04EB7F01u;
@@ -2542,8 +2546,91 @@ public:
     }
 };
 
+class TargetLockTable {
+public:
+    static constexpr std::size_t NumSlots = 8192;
+
+private:
+    struct Slot {
+        std::uintptr_t target = 0;
+        std::uint8_t house = 0;
+        std::uint16_t count = 0;
+        std::uint32_t stamp = 0;
+    };
+    struct Storage {
+        std::array<Slot, NumSlots> slots_{};
+        std::uint32_t stamp_ = 1;
+
+        Slot *Lookup(int house, std::uintptr_t target, bool create) noexcept {
+            auto const hash = (target >> 4) ^ (target >> 14) ^ (std::uint32_t(house) * 2654435761u);
+            for (unsigned probe = 0; probe < 32; ++probe) {
+                auto &slot = slots_[(hash + probe) & (NumSlots - 1u)];
+                if (slot.stamp != stamp_) {
+                    if (!create) return nullptr;
+                    slot = {target, static_cast<std::uint8_t>(house), 0, stamp_};
+                    return &slot;
+                }
+                if (slot.target == target && slot.house == house) return &slot;
+            }
+            return nullptr;
+        }
+    };
+    std::unique_ptr<Storage> storage_;
+
+public:
+    void BeginFrame() noexcept {
+        if (storage_ && ++storage_->stamp_ == 0) {
+            storage_->slots_.fill({});
+            storage_->stamp_ = 1;
+        }
+    }
+
+    void Inc(int house, std::uintptr_t target) noexcept {
+        if (static_cast<unsigned>(house) >= 32u || !target) return;
+        if (!storage_) {
+            storage_.reset(new (std::nothrow) Storage);
+            if (!storage_) return;
+        }
+        auto *slot = storage_->Lookup(house, target, true);
+        if (slot && slot->count < UINT16_MAX) ++slot->count;
+    }
+
+    void Dec(int house, std::uintptr_t target) noexcept {
+        if (!storage_) return;
+        auto *slot = storage_->Lookup(house, target, false);
+        if (slot && slot->count) --slot->count;
+    }
+
+    int Count(int house, std::uintptr_t target) const noexcept {
+        auto const *slot = storage_ ? storage_->Lookup(house, target, false) : nullptr;
+        return slot ? slot->count : 0;
+    }
+};
+
+inline bool HuntTargetInRange(int dist_leptons, int weapon_range_leptons) noexcept {
+    return weapon_range_leptons > 0 && dist_leptons <= std::int64_t(weapon_range_leptons) + 128;
+}
+
+inline int AdjustThreatScoreForCrowding(int retail_val, int dist_leptons, int weapon_range_leptons,
+                                        int lock_count, bool spiral) noexcept {
+    if (retail_val <= 0) return retail_val;
+    bool const in_range = HuntTargetInRange(dist_leptons, weapon_range_leptons);
+    std::int64_t score = std::clamp(retail_val, 1000, 250000);
+    if (in_range) {
+        score += 250000;
+    } else if (!spiral) {
+        auto const excess_cells = std::max<std::int64_t>(0, (std::int64_t(dist_leptons) - weapon_range_leptons) >> 8);
+        score = score * 8 / (8 + excess_cells * 3);
+    }
+    int const cap = in_range || spiral ? 5 : 2;
+    if (lock_count > cap) score = score * cap / (cap + (std::int64_t(lock_count) - cap) * 3);
+    return static_cast<int>(std::clamp<std::int64_t>(score, 1, INT32_MAX));
+}
+
 class GroundTileCache {
 public:
+    static constexpr std::size_t TopK = 12;
+
     struct Key {
         int house;
         std::uintptr_t tclass;
@@ -2557,14 +2644,14 @@ public:
         Key key;
         int frame = -1000;
         std::uint8_t count = 0;
-        std::array<std::uintptr_t, 4> targets{};
+        std::array<std::uintptr_t, TopK> targets{};
     };
 
     struct TopCollector {
         std::uint8_t count = 0;
-        std::array<std::uintptr_t, 4> targets{};
-        std::array<int, 4> scores{};
-        std::array<int, 4> indices{};
+        std::array<std::uintptr_t, TopK> targets{};
+        std::array<int, TopK> scores{};
+        std::array<int, TopK> indices{};
 
         void Add(std::uintptr_t target, int score, int index = -1) {
             if (!target || (count == targets.size() && score <= scores.back())) return;
@@ -2590,27 +2677,40 @@ public:
     };
 
     const Slot *Find(const Key &key, int frame, int max_age = 2) const {
-        auto const &slot = slots_[Index(key)];
+        if (!storage_) return nullptr;
+        auto const &slot = storage_->slots_[Index(key)];
         return slot.count > 0 && frame >= slot.frame && std::int64_t(frame) - slot.frame <= max_age
             && slot.key == key ? &slot : nullptr;
     }
 
-    const std::array<int, 4> &TargetIndices(const Key &key) const {
-        return indices_[Index(key)];
+    const std::array<int, TopK> &TargetIndices(const Key &key) const {
+        static constexpr std::array<int, TopK> empty{};
+        return storage_ ? storage_->indices_[Index(key)] : empty;
     }
 
     void Store(const Key &key, int frame, const TopCollector &top) {
         if (!top.count) return;
+        if (!storage_) {
+            storage_.reset(new (std::nothrow) Storage);
+            if (!storage_) return;
+        }
         auto const index = Index(key);
-        slots_[index] = {key, frame, top.count, top.targets};
-        indices_[index] = top.indices;
+        storage_->slots_[index] = {key, frame, top.count, top.targets};
+        storage_->indices_[index] = top.indices;
     }
 
-    void Clear() { slots_.fill({}); }
+    void Clear() {
+        if (!storage_) return;
+        storage_->slots_.fill({});
+        storage_->indices_.fill({});
+    }
 
 private:
-    std::array<Slot, 2048> slots_{};
-    std::array<std::array<int, 4>, 2048> indices_{};
+    struct Storage {
+        std::array<Slot, 2048> slots_{};
+        std::array<std::array<int, TopK>, 2048> indices_{};
+    };
+    std::unique_ptr<Storage> storage_;
 
     static unsigned Index(const Key &key) {
         auto hash = static_cast<std::uint32_t>(key.tclass);
