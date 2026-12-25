@@ -1157,6 +1157,9 @@ int __fastcall FastTeamRecruit(void *team_ptr, void *, int type_idx) {
 std::uint8_t __fastcall FastDriveStartOfMove(void *loco_ptr, void *, std::uint8_t *stop_proc,
                                              std::uint8_t retry, std::uint8_t force_straight);
 
+Address __fastcall FastUnitApproachTarget(Address self, void *, std::uint8_t force);
+Address __fastcall FastInfantryApproachTarget(Address self, void *, std::uint8_t force);
+
 void InstallDirectFastPaths(const RetailPaths &paths) {
     bool const fast_math_untouched = paths.fast_syringe_hooks && Fnv1aRanges({
         {0x007C5F00u, 0x007C5F3Du}, {0x004CAC40u, 0x004CACAEu}, {0x0055A9B0u, 0x0055AA54u},
@@ -1289,6 +1292,10 @@ void InstallDirectFastPaths(const RetailPaths &paths) {
             for (Address cs : kEvalCellCalls)
                 PatchCallRel32(cs, 0x006F8960u, reinterpret_cast<Address>(&FastEvaluateCell));
         }
+    }
+    if (paths.smart_hunt_targeting && RetailTechnoVtablesIntact()) {
+        PatchVtableSlot(kUnitVtable + 0x53Cu, 0x007414E0u, reinterpret_cast<Address>(&FastUnitApproachTarget));
+        PatchVtableSlot(kInfantryVtable + 0x53Cu, 0x00522340u, reinterpret_cast<Address>(&FastInfantryApproachTarget));
     }
     if (paths.fast_regular_path && MatchesCallRel32(0x004B0647u, 0x004B2630u)
         && MatchesCallRel32(0x004B0A79u, 0x004B2630u) && RetailTechnoVtablesIntact()) {
@@ -1871,7 +1878,7 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
             Address const best_obj = scan.best.object;
             if (best_obj && scan.best.score > previous.score
                 && (vhp_scan == 0 || Read<int>(best_obj, 0x70) > 0)
-                && (!smart_hunt || best_in_range || best_locks <= 4)) {
+                && (!smart_hunt || best_in_range || best_locks <= 6)) {
                 return finish();
             }
             scan.best = previous;
@@ -3729,6 +3736,58 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTTechnoGuardKeepHunt(SyringeR
     if (Read<int>(unit, 0xB0) == 15) Write<int>(unit, -1, 0xB0);
     Method<void (__thiscall *)(Address, int)>(unit, 0x1F0)(unit, 15);
     return 0x0070F881u;
+}
+
+namespace {
+
+void TryRetargetHuntInRange(Address self) {
+    static thread_local bool in_hunt_retarget = false;
+    if (!self || in_hunt_retarget || !Features().smart_hunt_targeting || !OfflineAIGame()) return;
+
+    // Approach_Target also runs during retaliation, when Attack temporarily suspends Hunt.
+    int const m = Read<int>(self, 0xACu);
+    int const sus = Read<int>(self, 0xB0u);
+    if (!(m == 15 || (m == 1 && sus == 15))) return;
+    Address const tar = Read<Address>(self, 0x2B4u);
+    if (!tar || Read<std::uint8_t>(self, 0x298u) != 0 || Read<Address>(self, 0x2BCu) != 0) return;
+    Address const ttype = KnownTechnoType(self, Read<Address>(self));
+    if (!ttype || Read<std::uint8_t>(ttype, 0x6C0u) != 0) return;
+    if (FastCombatDamage(reinterpret_cast<void *>(self), nullptr, -1) < 0) return;
+
+    auto const in_range_fn = Method<bool (__thiscall *)(Address, Address)>(self, 0x3ACu);
+    if (in_range_fn(self, tar)) return;
+    int const wpn_range = AttackerWeaponRangeLeptons(self, ttype);
+    if (wpn_range <= 0) return;
+    int const cur_frame = Read<int>(0x00A8ED84u);
+    std::uint32_t const allies = PathAlliesMask(self);
+    if (allies != 0u && g_GroundCache.ValidForFrame(cur_frame)) {
+        int const cur_cx = Read<int>(self, 0x9Cu) >> 8, cur_cy = Read<int>(self, 0xA0u) >> 8;
+        int const pad = (wpn_range >> 8) + 2;
+        if (!g_GroundCache.HasAnyInCellBox(~allies, cur_cx, cur_cy, pad)) return;
+    }
+
+    std::int32_t coord[3] = {Read<int>(self, 0x9Cu), Read<int>(self, 0xA0u), Read<int>(self, 0xA4u)};
+    in_hunt_retarget = true;
+    struct Reset { ~Reset() { in_hunt_retarget = false; } } reset;
+    // THREAT_RANGE alone leaves Greatest_Threat with no eligible target classes.
+    Address const near_target = reinterpret_cast<Address (__thiscall *)(Address, int, const std::int32_t *, bool)>(
+        0x006F8DF0u)(self, 0x39, coord, false);
+    if (near_target != 0 && near_target != tar && in_range_fn(self, near_target))
+        Method<void (__thiscall *)(Address, Address)>(self, 0x3C8u)(self, near_target);
+}
+
+using ApproachTargetFn = Address (__thiscall *)(Address, std::uint8_t);
+
+Address __fastcall FastUnitApproachTarget(Address self, void *, std::uint8_t force) {
+    if (!force) TryRetargetHuntInRange(self);
+    return reinterpret_cast<ApproachTargetFn>(0x007414E0u)(self, force);
+}
+
+Address __fastcall FastInfantryApproachTarget(Address self, void *, std::uint8_t force) {
+    if (!force) TryRetargetHuntInRange(self);
+    return reinterpret_cast<ApproachTargetFn>(0x00522340u)(self, force);
+}
+
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTGroundSpiralSkip(SyringeRegisters *r) {

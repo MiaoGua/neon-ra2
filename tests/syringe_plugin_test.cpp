@@ -1918,7 +1918,9 @@ void AntiStutterBudgetAndCache() {
     GroundFrameCache cache;
     auto const vec = reinterpret_cast<std::uintptr_t>(units.data());
     auto const first = units.front().object, mid = units[count / 2].object, last = units.back().object;
+    Require(!cache.ValidForFrame(-1), "unbuilt ground cache accepted its initial frame");
     Require(cache.Build(frame, count, vec, first, mid, last, read, ranges), "ground frame cache build failed");
+    Require(cache.ValidForFrame(frame) && !cache.ValidForFrame(frame + 1), "ground cache frame validity differs");
     Require(cache.Matches(frame, count, vec, first, mid, last), "unchanged ground frame missed the cache");
     Require(!cache.Matches(frame + 1, count, vec, first, mid, last), "ground cache reused a previous frame");
     Require(!cache.Matches(frame, count - 1, vec, first, mid, last), "ground cache ignored a count change");
@@ -1965,6 +1967,9 @@ void AntiStutterBudgetAndCache() {
     Require(zone(3, 0) == 3 && zone(2, 0) == 1 && zone_calls == 3, "ground zone cache mixed movement zones");
     build_pair(++frame);
     Require(zone(2, 0) == 4 && zone(2, 0) == 4 && zone_calls == 4, "ground zone survived a frame rebuild");
+    Require(cache.ValidForFrame(frame) && !cache.ValidForFrame(frame - 1), "ground cache kept the old frame");
+    cache.Invalidate();
+    Require(!cache.ValidForFrame(frame), "invalidated ground cache still matched its frame");
 
     GroundTileCache::TopCollector top;
     top.Add(11, 30, 0);
@@ -2047,43 +2052,55 @@ void TargetLockTableTest() {
 void SmartHuntScoringTest() {
     constexpr int range = 4 * 256;
     auto const score = AdjustThreatScoreForCrowding;
-    int const firing = score(1, range + 128, range, 5, false);
-    int const vhp = score(200000, range + 129, range, 0, false);
-    Require(firing == 251000 && vhp == 200000 && firing > vhp, "out-of-range VHPScan target beat an immediate shot");
-    Require(score(INT32_MAX, range, range, 0, false) == 500000 && score(1, 0, 0, 0, false) == 1000,
-            "retail clamp or zero weapon range changed");
-    Require(score(50000, range + 256, range, 0, false) > score(200000, range + 20 * 256, range, 0, false),
-            "distant high threat beat a nearby pursuit");
+    Require(score(1, 0, 0, 0, false) == 1000, "zero weapon range qualified for a firing bonus");
+    Require(score(1, range + 255, range, 4, false) == 1000
+            && score(1, range + 256, range, 4, false) == 666,
+            "pursuit must decay the clamped base at the first full excess cell");
+    Require(score(INT32_MAX, range + 256, range, 5, false) == 111110
+            && score(INT32_MAX, range + 256, range, 7, true) == 187500,
+            "pursuit must clamp the base and truncate distance decay before lock tapering");
+    Require(score(50000, range + 256, range, 0, false) == 33333
+            && score(200000, range + 20 * 256, range, 0, false) == 18181,
+            "pursuit distance decay differs at one or twenty excess cells");
     auto pursue = [&](int n) { return score(110000, range + 256, range, n, false); };
-    Require(pursue(0) == 80000 && pursue(2) == pursue(0) && pursue(3) == 32000 && pursue(4) == 20000,
-            "pursuit locks did not taper after two");
-    Require(score(150000, range, range, 5, false) == 400000 && score(150000, range, range, 6, false) == 250000,
-            "in-range locks did not taper after five");
-    Require(score(200000, range + 20 * 256, range, 5, true) == 200000
-            && score(200000, range + 20 * 256, range, 6, true) == 125000,
-            "spiral applied distance decay or the wrong lock cap");
+    Require(pursue(0) == 73333 && pursue(4) == pursue(0) && pursue(5) == 48888 && pursue(6) == 36666,
+            "pursuit locks did not taper after four");
+    Require(score(200000, range + 20 * 256, range, 6, true) == 200000
+            && score(200000, range + 20 * 256, range, 7, true) == 150000,
+            "spiral applied distance decay or failed to taper after six locks");
     for (bool spiral : {false, true}) {
-        Require(score(1, INT32_MAX, 0, UINT16_MAX, spiral) == 1 && score(1, range, range, INT32_MAX, spiral) == 1,
-                "saturation discarded a positive target");
+        int const firing = score(1, range + 128, range, INT32_MAX, spiral);
+        int const vhp = score(INT32_MAX, range + 129, range, 0, spiral);
+        Require(firing == 1000001 && vhp == 250000 && firing > vhp,
+                "a saturated immediate shot must outrank the strongest pursuit");
+        Require(score(INT32_MAX, range, range, 0, spiral) == 2000000
+                && score(1, range, range, 0, spiral) == 1004000, "in-range retail clamp differs");
+        Require(score(150000, range, range, 6, spiral) == 1600000
+                && score(150000, range, range, 7, spiral) == 1450000,
+                "only the firing bonus should taper after six locks");
+        Require(score(1, INT32_MAX, 0, UINT16_MAX, spiral) == 1, "saturation discarded a positive pursuit");
         for (int v : {0, -1, INT32_MIN})
             Require(score(v, 0, range, 0, spiral) == v, "nonpositive retail score changed");
     }
 }
 
 void HuntLockConcentrationTest() {
-    constexpr int attackers = 48;
+    constexpr int attackers = 48, range = 4 * 256;
     GroundTileCache::TopCollector top;
     for (int i = 0; i < 12; ++i) top.Add(0x1000u + 16u * i, 200000 - 1000 * i, i);
-    auto peak = [&](bool smart) {
+    std::array<int, GroundTileCache::TopK> distances;
+    distances.fill(8 * 256);
+    auto distribute = [&](bool smart) {
         TargetLockTable locks;
-        std::array<int, 12> assigned{};
+        std::array<int, GroundTileCache::TopK> assigned{};
         int const candidates = smart ? top.count : 4;
         for (int i = 0; i < attackers; ++i) {
             BestTarget<int> best{-1, 0};
             for (int j = 0; j < candidates; ++j) {
                 best.Consider(j, [&](int k, int &val) {
                     val = top.scores[k];
-                    if (smart) val = AdjustThreatScoreForCrowding(val, 8 * 256, 4 * 256, locks.Count(0, top.targets[k]), false);
+                    if (smart) val = AdjustThreatScoreForCrowding(val, distances[k], range,
+                                                                 locks.Count(0, top.targets[k]), false);
                     return true;
                 });
             }
@@ -2091,12 +2108,20 @@ void HuntLockConcentrationTest() {
             ++assigned[best.object];
             if (smart) locks.Inc(0, top.targets[best.object]);
         }
-        return std::ranges::max(assigned);
+        return assigned;
     };
-    int const baseline = peak(false), balanced = peak(true);
-    Require(baseline == attackers && balanced == 4, "Smart Hunt did not disperse equal-distance pursuers");
+    int const baseline = std::ranges::max(distribute(false)), balanced = std::ranges::max(distribute(true));
+    Require(baseline == attackers && balanced == 5, "Smart Hunt did not disperse equal-distance pursuers");
     std::printf("Synthetic tile peak locks: v2.1.0 top-4 %d/%d, Smart Hunt top-12 %d/%d\n",
                 baseline, attackers, balanced, attackers);
+
+    // Only the weakest target is within firing range of all 48 attackers.
+    top.scores.back() = 1;
+    distances.back() = range;
+    int const ready = distribute(true).back();
+    std::printf("Synthetic Hunt selections: firing-ready %d/%d, ignored-in-range %d/%d\n",
+                ready, attackers, attackers - ready, attackers);
+    Require(ready == attackers, "a pursuer ignored the only target in firing range");
 }
 
 void AIUnstuckTrackerTest() {
@@ -4728,6 +4753,10 @@ void RetailBenchmark(const fs::path &path) {
         return value;
     };
     Require(word(0x4CAC9Cu) == 0x008650BCu, "retail square root table address differs");
+    static_assert(MISSION_HUNT == 15 && MISSION_ATTACK == 1);
+    static_assert(0x39u == (unsigned(THREAT_RANGE) | THREAT_INFANTRY | THREAT_VEHICLES | THREAT_BUILDINGS));
+    Require(word(0x007F61ACu) == 0x007414E0u, "UnitClass Approach_Target slot differs");
+    Require(word(0x007EB594u) == 0x00522340u, "InfantryClass Approach_Target slot differs");
     auto check_call = [&](unsigned va, unsigned target) {
         Require(bytes[va - retail_image_base] == 0xE8 && va + 5u + word(va + 1u) == target,
                 "direct fast path call has a different retail target");

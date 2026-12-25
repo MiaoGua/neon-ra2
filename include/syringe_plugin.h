@@ -2422,9 +2422,11 @@ class GroundFrameCache {
     mutable std::uint16_t zone_ready_mask_ = 0;
 
 public:
+    bool ValidForFrame(int frame) const noexcept { return valid_ && cached_frame_ == frame; }
+
     bool Matches(int frame, int count, std::uintptr_t vec, std::uintptr_t first,
                  std::uintptr_t mid, std::uintptr_t last) const {
-        return valid_ && cached_frame_ == frame && cached_count_ == count && cached_vec_ == vec
+        return ValidForFrame(frame) && cached_count_ == count && cached_vec_ == vec
             && cached_first_ == first && cached_mid_ == mid && cached_last_ == last;
     }
 
@@ -2615,16 +2617,21 @@ inline int AdjustThreatScoreForCrowding(int retail_val, int dist_leptons, int we
                                         int lock_count, bool spiral) noexcept {
     if (retail_val <= 0) return retail_val;
     bool const in_range = HuntTargetInRange(dist_leptons, weapon_range_leptons);
-    std::int64_t score = std::clamp(retail_val, 1000, 250000);
+    std::int64_t const base = std::clamp(retail_val, 1000, 250000);
     if (in_range) {
-        score += 250000;
-    } else if (!spiral) {
-        auto const excess_cells = std::max<std::int64_t>(0, (std::int64_t(dist_leptons) - weapon_range_leptons) >> 8);
-        score = score * 8 / (8 + excess_cells * 3);
+        std::int64_t bonus = base * 4;
+        constexpr int cap = 6;
+        if (lock_count > cap) bonus = bonus * cap / (cap + (std::int64_t(lock_count) - cap) * 2);
+        return static_cast<int>(1000000 + std::clamp<std::int64_t>(bonus, 1, 1000000));
     }
-    int const cap = in_range || spiral ? 5 : 2;
-    if (lock_count > cap) score = score * cap / (cap + (std::int64_t(lock_count) - cap) * 3);
-    return static_cast<int>(std::clamp<std::int64_t>(score, 1, INT32_MAX));
+    std::int64_t score = base;
+    if (!spiral) {
+        auto const excess_cells = std::max<std::int64_t>(0, (std::int64_t(dist_leptons) - weapon_range_leptons) >> 8);
+        score = score * 8 / (8 + excess_cells * 4);
+    }
+    int const cap = spiral ? 6 : 4;
+    if (lock_count > cap) score = score * cap / (cap + (std::int64_t(lock_count) - cap) * 2);
+    return static_cast<int>(std::clamp<std::int64_t>(score, 1, 250000));
 }
 
 class GroundTileCache {
