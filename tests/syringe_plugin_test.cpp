@@ -2332,11 +2332,11 @@ void RegularPathHeapAndScratchTest() {
 }
 
 void FlowFieldCacheTest() {
-    static_assert(sizeof(FlowFieldCache) <= 4 * sizeof(void *));
-    static_assert(FlowFieldCache::Window == 112 && FlowFieldCache::Half == 56 && FlowFieldCache::Cells == 12544);
-    static_assert(FlowFieldCache::NumSlots == 64 && FlowFieldCache::Buckets == 16);
-    static_assert(FlowFieldCache::MaxDist == 140 && FlowFieldCache::MaxMoves == 48);
-    static_assert(FlowFieldCache::TriggerHits == 2 && FlowFieldCache::HitWindow == 24 && FlowFieldCache::TtlFrames == 24);
+    static_assert(sizeof(FlowFieldCache) == sizeof(void *));
+    static_assert(FlowFieldCache::Window == 128 && FlowFieldCache::Half == 64 && FlowFieldCache::Cells == 16384);
+    static_assert(FlowFieldCache::NumSlots == 64 && FlowFieldCache::Buckets == 32);
+    static_assert(FlowFieldCache::MaxDist == 360 && FlowFieldCache::MaxMoves == 48);
+    static_assert(FlowFieldCache::TriggerHits == 2 && FlowFieldCache::HitWindow == 24 && FlowFieldCache::TtlFrames == 28);
     static_assert(FlowFieldKey{}.coarse_shift == 2);
     static_assert(FlowFieldKey{} != FlowFieldKey{.coarse_shift = 3});
     FlowFieldCache cache;
@@ -2353,7 +2353,7 @@ void FlowFieldCacheTest() {
         return (y - origin) * FlowFieldCache::Window + x - origin;
     };
     auto terrain = [](int x, int y) {
-        if (x == 52 && y >= 59 && y <= 69) return y == 64 ? 4 : 0;
+        if (x == 52 && y >= 59 && y <= 69) return y == 64 ? 6 : 0;
         return 1;
     };
     auto request = [&](int frame, int x = 40, int limit = FlowFieldCache::MaxMoves, int goal = 64) {
@@ -2369,8 +2369,20 @@ void FlowFieldCacheTest() {
         }
         return true;
     };
-    Require(cold_hits(10) && std::ranges::all_of(calls, [](int n) { return n == 0; }),
-            "isolated units built a flow field");
+    int probes = 0;
+    auto existing = [&](int frame) {
+        moves.fill(-2);
+        return cache.TryTraceExisting(key, epoch, frame, 40, 64, 64, 64, [&](int cx, int cy) {
+            ++probes;
+            return terrain(cx, cy);
+        }, moves.data(), 24, steps, cost);
+    };
+    auto miss = [&](int frame) {
+        int const before = probes;
+        return !existing(frame) && !steps && !cost && moves[0] == -2 && probes == before;
+    };
+    Require(miss(9) && cold_hits(10) && miss(11) && std::ranges::all_of(calls, [](int n) { return n == 0; }),
+            "an isolated request or trace-only miss triggered a flow field build");
     constexpr int built = 12;
     Require(request(built) && steps == 24 && cost == 24 && moves[steps] == -2,
             "triggering block hit missed the shortest open flank");
@@ -2394,55 +2406,64 @@ void FlowFieldCacheTest() {
     }
     Require(x / 4 == 16 && y / 4 == 16 && std::ranges::all_of(calls, [](int n) { return n <= 1; }),
             "flow missed its goal block or evaluated a cell twice during expansion");
-    for (int i = 0; i < 2; ++i) {
-        blocked_x = first[i].first;
-        blocked_y = first[i].second;
-        Require(!request(13) && steps == 0 && moves[0] == -2, "live blocker did not trigger a clean A* fallback");
-    }
+    auto const built_moves = moves;
+    Require(existing(built) && steps == 24 && cost == 24 && moves == built_moves && probes == 2,
+            "trace-only hit rebuilt the field or changed the full 24-step path");
+    int const downhill = moves[0];
+    blocked_x = first[0].first;
+    blocked_y = first[0].second;
+    Require(request(13) && steps == 24 && cost == 24 && moves[0] != downhill && moves[steps] == -2,
+            "a blocked first step missed the open flank");
+    blocked_x = first[1].first;
+    blocked_y = first[1].second;
+    Require(!request(13) && !steps && !cost && moves[0] == -2, "a blocked second step did not fall back cleanly");
     blocked_x = blocked_y = origin - 1;
     Require(!request(14, origin - 1) && !request(14, end) && !request(14, 64) && !request(14, 40, 0),
             "flow accepted an outside start, zero-distance seed or empty output");
     Require(request(14, 61) && steps == 3 && cost == 3 && moves[steps] == -2, "three-cell approach failed");
-    Require(request(14, 12, 100) && steps == FlowFieldCache::MaxMoves && cost == 52 && moves.back() == -2,
+    Require(request(14, 4, 100) && steps == FlowFieldCache::MaxMoves && cost == 60 && moves.back() == -2,
             "flow lost the full cost or exceeded its trace limit");
     constexpr int last = built + FlowFieldCache::TtlFrames;
-    Require(request(last, 40, 3, 67) && steps == 3 && moves[3] == -2 && cold_hits(last + 1),
-            "flow ignored its construction TTL or exceeded a caller limit");
+    Require(existing(last) && moves == built_moves && request(last, 40, 3, 67) && steps == 3 && moves[3] == -2
+            && miss(last + 1) && cold_hits(last + 1), "flow ignored its construction TTL or exceeded a caller limit");
     Require(request(last + 2), "expired field did not retrigger");
     ++epoch;
-    Require(cold_hits(last + 3) && request(last + 4), "flow survived a topology change");
+    Require(miss(last + 3) && cold_hits(last + 3) && request(last + 4), "flow survived a topology change");
     ++key.allies;
     constexpr int restart = last + 5 + FlowFieldCache::HitWindow + 1;
-    Require(cold_hits(last + 5) && cold_hits(restart) && request(restart + FlowFieldCache::HitWindow),
+    Require(miss(last + 5) && cold_hits(last + 5) && cold_hits(restart) && request(restart + FlowFieldCache::HitWindow),
             "flow mixed alliances or miscounted the trigger window");
-    Require(!request(1), "flow survived a frame rollback");
+    Require(miss(1) && !request(1), "flow survived a frame rollback");
 
     FlowFieldCache lane;
     FlowFieldKey const lane_key{8, 8, 2, 0x1234u, 3u, 3};
+    constexpr int start = 64 - FlowFieldCache::MaxDist / 15;
     auto approach = [&](int from, int guard_x = -1) {
         moves.fill(-2);
         return lane.TryBuildOrTrace(lane_key, epoch, 5, from, 64, 64, 64, [guard_x](int cx, int cy) {
-            return cy == 64 && cx < 64 && cx != guard_x ? 4 : 0;
+            if (cy != 64 || cx >= 64 || cx == guard_x) return 0;
+            return cx >= start ? 15 : 1;
         }, moves.data(), FlowFieldCache::MaxMoves, steps, cost, [guard_x](int cx, int) { return cx != guard_x; });
     };
-    constexpr int start = 64 - FlowFieldCache::MaxDist / 4;
     for (int hit = 1; hit < FlowFieldCache::TriggerHits; ++hit)
         Require(!approach(start), "weighted flow built before the trigger");
-    Require(approach(start) && steps == 35 && moves[steps] == -2 && cost == FlowFieldCache::MaxDist
+    Require(approach(start + 1) && steps == 23 && moves[steps] == -2 && cost == 23 * 15
             && std::all_of(moves.begin(), moves.begin() + steps, [](int dir) { return dir == 2; }),
-            "flow failed to trace 35 allied ranks at cost 140");
-    Require(!approach(start - 1) && !approach(63), "flow exceeded its cost limit or ignored a blocked immediate goal");
-    for (int target : {41, 42, 56, 64})
-        Require(!approach(40, target) && !steps && !cost && moves[0] == -2,
+            "flow failed to trace 23 stationary ranks at cost 345");
+    Require(approach(start) && steps == 24 && cost == FlowFieldCache::MaxDist && moves[steps] == -2
+            && !approach(start - 1) && !steps && !cost && moves[0] == -2, "flow missed the 360/361 cost boundary");
+    Require(!approach(63), "flow ignored a blocked immediate goal");
+    for (int target : {start + 1, start + 2, 56, 64})
+        Require(!approach(start, target) && !steps && !cost && moves[0] == -2,
                 "shared flow crossed a Guard Area target or published a partial path");
-    Require(approach(40, 65) && steps == 24 && cost == 96, "unrelated Guard Area target disabled shared flow");
+    Require(approach(start, 65) && steps == 24 && cost == 360, "unrelated Guard Area target disabled shared flow");
 
     FlowFieldCache front;
     for (int hit = 1; hit <= FlowFieldCache::TriggerHits + 1; ++hit) {
         for (int i = 0; i < FlowFieldCache::NumSlots; ++i) {
             auto sector = key;
             sector.goal_bx = static_cast<std::int16_t>(16 + i);
-            int const goal = sector.goal_bx * 4, weight = i % 2 ? 4 : 1;
+            int const goal = sector.goal_bx * 4, weight = i % 2 ? 15 : 1;
             int evaluations = 0;
             bool const ok = front.TryBuildOrTrace(sector, epoch, hit, goal - 4, 64, goal, 64, [&](int, int cy) {
                 ++evaluations;
@@ -2455,19 +2476,158 @@ void FlowFieldCacheTest() {
     }
 }
 
+void FlowFieldOpenStepTest() {
+    FlowFieldCache cache;
+    FlowFieldKey const key{8, 8, 2, 0x1234u, 3u, 3};
+    std::array<int, FlowFieldCache::MaxMoves + 1> moves;
+    int steps, cost, frame = 0, tail_calls = 0, guard_x = -1;
+    std::uint64_t epoch = 1;
+    int east = 1, northeast = 8, southeast = 9, south = 1, west = 0, second = 1;
+    auto terrain = [&](int x, int y) {
+        if (x == 55 && y == 64) return west;
+        if (x == 56 && y == 65) return south;
+        if (x == 57 && y == 63) return northeast;
+        if (x == 57 && y == 65) return southeast;
+        if (y != 64 || x < 56 || x > 64) return 0;
+        if (x == 57) return east;
+        if (x == 58) return second;
+        return 1;
+    };
+    auto trace = [&](int limit = FlowFieldCache::MaxMoves) {
+        moves.fill(-2);
+        tail_calls = 0;
+        return cache.TryBuildOrTrace(key, epoch, ++frame, 56, 64, 64, 64, terrain, moves.data(), limit, steps, cost,
+            [&](int x, int) { ++tail_calls; return x != guard_x; });
+    };
+    auto check_route = [&](int first_dir, int length) {
+        Require(trace() && steps == length && cost == 8 && moves[0] == first_dir && moves[steps] == -2,
+                "flow chose the wrong opening, length or cached cost");
+        Require(tail_calls == steps - 2, "flow did not validate exactly the tail after the two live steps");
+        int x = 56, y = 64;
+        std::vector<std::pair<int, int>> seen{{x, y}};
+        for (int i = 0; i < steps; ++i) {
+            int const dir = moves[i];
+            Require(static_cast<unsigned>(dir) < 8u, "invalid detour direction");
+            x += AdjacentCellDx[dir];
+            y += AdjacentCellDy[dir];
+            Require(i == 0 ? terrain(x, y) == 1 : terrain(x, y) > 0, "flow entered a blocked lane");
+            Require(std::ranges::find(seen, std::pair{x, y}) == seen.end(), "flow detour revisited a cell");
+            seen.emplace_back(x, y);
+        }
+        Require(x == 64 && y == 64, "flow detour missed the goal");
+    };
+    auto clean_miss = [&] { return !trace() && !steps && !cost && moves[0] == -2; };
+    Require(clean_miss(), "cold detour field produced a path");
+    check_route(2, 8);
+
+    // An empty exit six cost units uphill is allowed; seven is too far.
+    south = 0;
+    northeast = southeast = 1;
+    for (int blocker : {0, 6, 15}) {
+        east = blocker;
+        check_route(1, 8);
+    }
+    Require(trace(1) && steps == 1 && moves[0] == 1 && moves[1] == -2 && !tail_calls,
+            "detour exceeded the one-step limit");
+    second = 0;
+    Require(clean_miss(), "detour ignored a blocked second step");
+    second = 1;
+    guard_x = 59;
+    Require(clean_miss() && tail_calls == 1, "detour crossed a guarded third step");
+    guard_x = -1;
+    south = 1;
+    check_route(4, 9);
+    Require(moves[1] == 1, "lateral exit failed to rejoin the downhill route through an ally");
+    south = 0;
+    northeast = 6;
+    Require(trace() && moves[0] == 2 && steps == 8, "a distant empty exit displaced the only viable allied lane");
+    east = 0;
+    Require(clean_miss(), "blocked start took an empty exit beyond the detour limit");
+
+    ++epoch;
+    east = northeast = 6;
+    west = 1;
+    Require(clean_miss(), "new detour topology reused a field");
+    check_route(3, 8);
+    west = 0;
+    east = northeast = 1;
+    southeast = 15;
+    check_route(2, 8);
+    west = 1;
+    east = northeast = 0;
+    Require(clean_miss(), "uphill detour returned to the start cell");
+}
+
+void DriveStallTrackerTest() {
+    static_assert(DriveStallTracker::NumSlots == 4096 && sizeof(DriveStallTracker) == sizeof(void *));
+    DriveStallTracker tracker;
+    std::uintptr_t foot = 0x12340u;
+    int uid = 37, prev_x = 0, prev_y = 0, since = 0;
+    auto update = [&](int frame, int x, int y) {
+        return tracker.UpdateAndStuckFrames(foot, uid, frame, x, y, prev_x, prev_y, since);
+    };
+    Require(update(81, 30, 40) == 0 && update(90, 30, 40) == 9 && update(91, 30, 40) == 10
+            && prev_x == -1 && prev_y == -1 && since == 1091, "first drive stall inherited a cell or cooldown");
+    tracker.MarkNudge(foot, uid, 91);
+    Require(update(91, 30, 40) == 10 && since == 0 && update(98, 30, 40) == 17 && since == 7
+            && update(99, 30, 40) == 18 && since == 8 && update(108, 30, 40) == 27 && since == 17
+            && update(109, 30, 40) == 28 && since == 18, "nudge restarted the stall timer or lost its cooldown");
+    Require(update(110, 31, 40) == 0 && update(111, 31, 40) == 1 && prev_x == 30 && prev_y == 40 && since == 1111,
+            "horizontal progress lost the prior cell or kept the cooldown");
+    tracker.MarkNudge(foot, uid, 111);
+    Require(update(112, 31, 41) == 0 && update(117, 31, 41) == 5 && prev_x == 31 && prev_y == 40 && since == 1117,
+            "vertical progress did not replace the previous cell and reset the stall");
+    tracker.MarkNudge(foot, uid, 117);
+    Require(update(115, 31, 41) == 0 && update(118, 31, 41) == 3 && prev_x == -1 && prev_y == -1 && since == 1118,
+            "drive stall survived a frame rollback");
+    tracker.MarkNudge(foot, uid, 118);
+    uid += 4096;
+    Require(update(119, 31, 41) == 0 && update(120, 31, 41) == 1 && since == 1120 && prev_x == -1 && prev_y == -1,
+            "colliding unit ID inherited drive history");
+    foot += 1u << 26;
+    Require(update(121, 31, 41) == 0 && update(126, 31, 41) == 5, "colliding unit address inherited a stall");
+
+    auto open = [](int, int, int) { return true; };
+    auto closed = [](int, int, int) { return false; };
+    using Drive = DriveStallTracker;
+    Require(Drive::PickOpenSideStep(10, 10, 15, 10, -1, -1, -1, 1, 12, open) == 2,
+            "drive preferred a smaller turn over a closer cell");
+    Require(Drive::PickOpenSideStep(10, 10, 15, 10, 2, -1, -1, 4, 12, open) == 3
+            && Drive::PickOpenSideStep(10, 10, 15, 10, 2, -1, -1, 7, 12, open) == 1,
+            "drive reused the blocked direction or missed the shortest circular turn");
+    Require(Drive::PickOpenSideStep(10, 10, 15, 10, 2, 11, 9, 1, 19, open) == 3
+            && Drive::PickOpenSideStep(10, 10, 15, 10, 2, 11, 9, 1, 20, open) == 1,
+            "drive ignored the previous-cell exclusion or its 20-frame expiry");
+    auto northwest = [](int dir, int x, int y) { return dir == 7 && x == 9 && y == 9; };
+    Require(Drive::PickOpenSideStep(10, 10, 12, 10, 2, -1, -1, 2, 12, northwest) == 7
+            && Drive::PickOpenSideStep(10, 10, 17, 10, 2, -1, -1, 2, 19, northwest) == -1
+            && Drive::PickOpenSideStep(10, 10, 17, 10, 2, -1, -1, 2, 20, northwest) == 7
+            && Drive::PickOpenSideStep(10, 10, 18, 10, 2, -1, -1, 2, 20, northwest) == -1,
+            "drive did not expand the squared distance allowance from six to sixteen at frame 20");
+    auto north = [](int dir, int, int) { return dir == 0; };
+    Require(Drive::PickOpenSideStep(10, 10, 50, 12, 2, -1, -1, 2, 12, north) == 0
+            && Drive::PickOpenSideStep(10, 10, 50, 13, 2, -1, -1, 2, 19, north) == -1
+            && Drive::PickOpenSideStep(10, 10, 50, 17, 2, -1, -1, 2, 20, north) == 0
+            && Drive::PickOpenSideStep(10, 10, 50, 18, 2, -1, -1, 2, 20, north) == -1,
+            "lateral drive detour crossed its squared distance limit");
+    Require(Drive::PickOpenSideStep(10, 10, 15, 10, 2, -1, -1, 2, 30, closed) == -1,
+            "boxed drive selected an occupied cell");
+}
+
 void FlowFieldCongestionTest() {
     FlowFieldCache cache;
     FlowFieldKey key{12, 12, 2, 0x1234u, 3u, 3};
     std::array<int, FlowFieldCache::MaxMoves + 1> moves{};
-    int steps, cost, evaluations = 0;
+    int steps, cost, evaluations = 0, ally_cost = 6;
+    std::uint64_t epoch = 7;
     constexpr std::uint16_t occupied_land = 0x4u;
-    auto allied = [](int x, int y) { return x >= 88 && x <= 90 && std::abs(y - 100) <= 14; };
+    auto allied = [](int x, int y) { return x >= 88 && x <= 90 && std::abs(y - 100) <= 17; };
     auto trace = [&](int frame) {
         evaluations = 0;
-        return cache.TryBuildOrTrace(key, 7, frame, 80, 100, 100, 100, [&](int x, int y) {
+        return cache.TryBuildOrTrace(key, epoch, frame, 80, 100, 100, 100, [&](int x, int y) {
             ++evaluations;
             if (!allied(x, y)) return 1;
-            return (key.land_mask & occupied_land) ? 4 : 0;
+            return (key.land_mask & occupied_land) ? ally_cost : 0;
         }, moves.data(), FlowFieldCache::MaxMoves, steps, cost);
     };
     auto crossings = [&] {
@@ -2482,30 +2642,64 @@ void FlowFieldCongestionTest() {
         Require(x >= 98 && x <= 101 && y >= 98 && y <= 101, "distant flow stopped outside the 4x4 core");
         return count;
     };
-    Require(!trace(1) && trace(2) && steps == 18 && cost == 27 && crossings() == 3,
-            "cost-4 flow did not cut through three allied ranks instead of taking the longer flank");
-    Require(trace(3) && evaluations == 2 && steps == 18 && cost == 27 && crossings() == 3,
+    Require(!trace(1) && trace(2) && steps == 18 && cost == 33 && crossings() == 3,
+            "flow missed the cheaper route through three moving ranks");
+    Require(trace(3) && evaluations == 2 && steps == 18 && cost == 33 && crossings() == 3,
             "shared congestion field was rebuilt or changed the allied cost");
+    ally_cost = 15;
+    ++epoch;
+    Require(!trace(4) && trace(5) && steps == 36 && cost == 36 && crossings() == 0,
+            "flow pushed through stationary ranks instead of flanking");
     key.land_mask ^= occupied_land;
-    Require(!trace(4) && trace(5) && steps == 30 && cost == 30 && crossings() == 0,
+    Require(!trace(6) && trace(7) && steps == 36 && cost == 36 && crossings() == 0,
             "flow reused a different land mask or crossed impassable terrain");
 
+    key.land_mask |= occupied_land;
+    ++epoch;
     auto back_row = [&](int from, int goal) {
         evaluations = 0;
         moves.fill(-2);
-        return cache.TryBuildOrTrace(key, 8, 5, from, 100, goal, 100, [&](int x, int y) {
+        return cache.TryBuildOrTrace(key, epoch, 8, from, 100, goal, 100, [&](int x, int y) {
             ++evaluations;
             if (y != 100 || x == 96) return 0;
-            return x >= 48 && x <= 76 ? 4 : 1;
+            return x >= 48 && x <= 76 ? 6 : 1;
         }, moves.data(), FlowFieldCache::MaxMoves, steps, cost);
     };
-    Require(!back_row(44, 96) && !evaluations && back_row(44, 96) && steps == FlowFieldCache::MaxMoves
-            && moves.back() == -2 && cost == 29 * 4 + 23
+    Require(!back_row(36, 96) && !evaluations && back_row(36, 96) && steps == FlowFieldCache::MaxMoves
+            && moves.back() == -2 && cost == 29 * 6 + 31
             && std::all_of(moves.begin(), moves.begin() + steps, [](int d) { return d == 2; }),
-            "52-cell back row missed the occupied outer goal or lost its full congestion cost");
+            "60-cell back row missed the occupied outer goal or lost its full congestion cost");
     Require(back_row(125, 100) && evaluations == 2 && steps == 24 && cost == 24
             && std::all_of(moves.begin(), moves.begin() + steps, [](int d) { return d == 6; }),
             "a different goal in the same 8x8 block did not reuse the central 4x4 seeds");
+
+    ++epoch;
+    auto wall = [](int x, int y) {
+        if (x < 70) return 0;
+        return x >= 71 && x <= 85 && std::abs(y - 100) <= 28 ? 15 : 1;
+    };
+    auto build = [&](int frame) {
+        return cache.TryBuildOrTrace(key, epoch, frame, 70, 100, 100, 100, wall,
+                                     moves.data(), FlowFieldCache::MaxMoves, steps, cost);
+    };
+    Require(!build(9) && build(10) && cost == 70 && steps == 48 && moves[0] == 0,
+            "flow missed the lateral start of the 70-cell flank around 15 stationary ranks");
+    int x = 70, y = 100;
+    auto clear = [&](int cx, int cy) { return wall(cx, cy) == 1 ? 1 : 0; };
+    for (int remaining = 70; remaining > 0; remaining -= steps) {
+        moves.fill(-2);
+        Require(cache.TryTraceExisting(key, epoch, 11, x, y, 100, 100, clear, moves.data(), 24, steps, cost, clear)
+                && cost == remaining && steps == std::min(24, remaining) && moves[steps] == -2,
+                "cached flank lost a segment or exceeded 24 directions");
+        for (int i = 0; i < steps; ++i) {
+            int const dir = moves[i];
+            Require(static_cast<unsigned>(dir) < 8u, "invalid cached flank direction");
+            x += AdjacentCellDx[dir];
+            y += AdjacentCellDy[dir];
+            Require(clear(x, y) == 1, "cached flank crossed the stationary army");
+        }
+    }
+    Require(x >= 98 && x <= 101 && y >= 98 && y <= 101, "cached flank stopped before the goal block");
 }
 
 void PathCaches() {
@@ -4427,38 +4621,10 @@ void RetailBenchmark(const fs::path &path) {
                 "direct fast path call has a different retail target");
     };
     check_call(0x006E9281u, 0x006EAA90u);
+    check_call(0x004B0647u, 0x004B2630u);
+    check_call(0x004B0A79u, 0x004B2630u);
     for (unsigned va : {0x006F9440u, 0x006F95EDu, 0x006F97CEu, 0x006F9982u}) check_call(va, 0x006F8960u);
     for (unsigned va : {0x0046B0F6u, 0x00706F52u, 0x00707331u, 0x00749CBEu, 0x00749DA8u}) check_call(va, 0x00753E00u);
-    for (unsigned va : {0x006F3970u, 0x006F8960u, 0x00756AF3u}) {
-        std::printf("Direct retail prologue %08X:", va);
-        for (unsigned i = 0; i < 16; ++i) std::printf(" %02X", unsigned(bytes[va - retail_image_base + i]));
-        std::puts("");
-    }
-    for (unsigned va : {0x753E00u, 0x757120u, 0x757360u, 0x757980u, 0x757BF0u, 0x7581F0u, 0x758430u}) {
-        std::printf("Voxel routine %08X RET ends:", va);
-        for (unsigned i = va + 1; i < va + 0x300u; ++i) {
-            auto const *p = bytes + (i - retail_image_base);
-            if (p[-1] == 0xC3 && (*p == 0xCC || *p == 0x90 || !(i & 15) || (p[-2] & 0xF8) == 0x58))
-                std::printf(" %X", i);
-        }
-        std::puts("");
-    }
-    constexpr Interval recruit_ranges[] = {{0x6EAA90, 0x6EAE28}, {0x6EA610, 0x6EA862}, {0x6F1870, 0x6F18D9}};
-    for (auto [lo, hi] : recruit_ranges) {
-        std::printf("Recruit %X field accesses (offset:op/modrm+disp):", lo);
-        for (unsigned va = lo; va < hi; ++va) {
-            auto const *p = bytes + (va - retail_image_base);
-            if (p[0] == 0xA1 || p[0] == 0xA0) std::printf(" %X:%02X@%X", va - lo, unsigned(p[0]), word(va + 1));
-            if (p[0] != 0x8B && p[0] != 0x8A && p[0] != 0x80 && p[0] != 0x83 && p[0] != 0x38
-                && p[0] != 0x39 && p[0] != 0x3A && p[0] != 0x3B && p[0] != 0x8D && p[0] != 0xB6) continue;
-            unsigned const mode = p[1] >> 6, rm = p[1] & 7;
-            if (mode == 3 || (!mode && rm != 5) || (rm == 4 && p[2] == 0x24)) continue;
-            unsigned const where = va + (rm == 4 ? 3u : 2u);
-            unsigned const disp = mode == 1 ? word(where) & 255u : word(where);
-            if (disp < 0xB93000u) std::printf(" %X:%02X%02X+%X", va - lo, unsigned(p[0]), unsigned(p[1]), disp);
-        }
-        std::puts("");
-    }
     auto inspect_cfg = [&](const PluginSettings &cfg, unsigned changed, bool patch_our_hooks = false) {
         return InspectRetail(cfg, [&](unsigned begin, unsigned end, unsigned hash) {
             for (unsigned i = begin; i < end; ++i) {
@@ -5023,7 +5189,9 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         ThreatRegionBounds();
         RegularPathHeapAndScratchTest();
         FlowFieldCacheTest();
+        FlowFieldOpenStepTest();
         FlowFieldCongestionTest();
+        DriveStallTrackerTest();
         PathCaches();
         Presentation();
         DirtyAreas();

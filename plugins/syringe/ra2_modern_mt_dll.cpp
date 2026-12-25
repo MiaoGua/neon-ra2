@@ -267,6 +267,7 @@ static thread_local HierPathCache g_HierCache;
 static thread_local HierMinHeap g_HierHeap;
 static thread_local RegularPathScratch g_RegularScratch;
 static thread_local FlowFieldCache g_FlowField;
+static thread_local DriveStallTracker g_DriveStall;
 static thread_local LongRouteCache g_RouteCache;
 static thread_local AIUnstuckTracker g_AIUnstuck;
 static thread_local FootUnstuckTracker g_FootUnstuck;
@@ -1143,6 +1144,9 @@ int __fastcall FastTeamRecruit(void *team_ptr, void *, int type_idx) {
     return 1;
 }
 
+std::uint8_t __fastcall FastDriveStartOfMove(void *loco_ptr, void *, std::uint8_t *stop_proc,
+                                             std::uint8_t retry, std::uint8_t force_straight);
+
 void InstallDirectFastPaths(const RetailPaths &paths) {
     bool const fast_math_untouched = paths.fast_syringe_hooks && Fnv1aRanges({
         {0x007C5F00u, 0x007C5F3Du}, {0x004CAC40u, 0x004CACAEu}, {0x0055A9B0u, 0x0055AA54u},
@@ -1276,6 +1280,12 @@ void InstallDirectFastPaths(const RetailPaths &paths) {
                 PatchCallRel32(cs, 0x006F8960u, reinterpret_cast<Address>(&FastEvaluateCell));
         }
     }
+    if (paths.fast_regular_path && MatchesCallRel32(0x004B0647u, 0x004B2630u)
+        && MatchesCallRel32(0x004B0A79u, 0x004B2630u) && RetailTechnoVtablesIntact()) {
+        auto const target = reinterpret_cast<Address>(&FastDriveStartOfMove);
+        PatchCallRel32(0x004B0647u, 0x004B2630u, target);
+        PatchCallRel32(0x004B0A79u, 0x004B2630u, target);
+    }
     if (paths.fast_vector_find) InstallDvcIdFastPaths();
     if ((paths.fast_blitters || paths.reveal_area1) && MatchesCode(0x006D8700u, cell_shadow))
         PatchRel32Jump(0x006D8700u, reinterpret_cast<Address>(&FastCellShadow));
@@ -1380,6 +1390,12 @@ int FootHouseId(Address foot) {
     return house ? Read<int>(house, 0x30) : -1;
 }
 
+void SetPathDelay(Address foot, int frame, int delay) {
+    Write<int>(foot, frame, 0x640u);
+    Write<int>(foot, 0, 0x644u);
+    Write<int>(foot, delay, 0x648u);
+}
+
 void TryDeferPathDelay(Address foot, bool no_path) {
     if (!foot) return;
     int const st = Read<int>(0x00A8B238);
@@ -1391,9 +1407,7 @@ void TryDeferPathDelay(Address foot, bool no_path) {
     bool const is_new_navcom = Read<unsigned char>(foot, 0x68A) != 0;
     int delay = 0;
     if (!g_PathBudget.EvaluateDefer(foot, frame, is_new_navcom, FootHouseId(foot), no_path, delay)) return;
-    Write<int>(foot, frame, 0x640);
-    Write<int>(foot, 0, 0x644);
-    Write<int>(foot, delay, 0x648);
+    SetPathDelay(foot, frame, delay);
 }
 
 HMODULE CncDDrawWrapper() {
@@ -2669,6 +2683,205 @@ __forceinline bool InMap512(CellWord w) {
     return InMap512(w.x, w.y);
 }
 
+__forceinline Address PathCellAt(const Address *map_array, int x, int y) {
+    return InMap512(x, y) ? map_array[(y << 9) | x] : 0u;
+}
+
+std::uint32_t PathAlliesMask(Address foot) {
+    Address const house = Read<Address>(foot, 0x21Cu);
+    int const id = house ? Read<int>(house, 0x30u) : -1;
+    return static_cast<unsigned>(id) < 32u ? Read<std::uint32_t>(house, 0x5788u) | (1u << id) : 0u;
+}
+
+std::uint16_t PassableLandMask(unsigned speed) {
+    std::uint16_t mask = 0;
+    for (unsigned land = 0; land < 16u; ++land) {
+        if (Read<float>(0x0089EA40u + (land * 9u + speed) * 4u) != 0.0f)
+            mask |= static_cast<std::uint16_t>(1u << land);
+    }
+    return mask;
+}
+
+LocalRadarBounds PathRadarBounds(int play_w) {
+    return MakeLocalRadarBounds(play_w, Read<int>(kMap, 0xFCu), Read<int>(kMap, 0x100u),
+                                Read<int>(kMap, 0x104u), Read<int>(kMap, 0x108u));
+}
+
+struct UnitFlowContext {
+    const Address *map_array;
+    LocalRadarBounds radar_bounds;
+    Address self_vtbl, skip_target;
+    int cur_frame, cur_height;
+    std::uint16_t passable_land_mask;
+    std::uint32_t self_allies;
+
+    FlowFieldKey Key(int dest_cx, int dest_cy, int dist_c) const {
+        std::uint8_t const shift = dist_c >= 10 ? 3u : 2u;
+        return {static_cast<std::int16_t>(dest_cx >> shift), static_cast<std::int16_t>(dest_cy >> shift),
+                static_cast<std::int16_t>(cur_height), passable_land_mask, self_allies, shift};
+    }
+
+    int Cost(int x, int y) const {
+        Address const cell = PathCellAt(map_array, x, y);
+        if (!cell || (Read<std::uint32_t>(cell, 0x140u) & 0x100u)
+            || Read<signed char>(cell, 0x11Bu) != cur_height || Read<unsigned char>(cell, 0x11Cu)
+            || Read<int>(cell, 0x44u) != -1 || !InLocalRadarFlat(radar_bounds, x, y, cur_height)) return 0;
+        int const land = Read<int>(cell, 0xECu);
+        if (static_cast<unsigned>(land) >= 16u || !(passable_land_mask & (1u << land))) return 0;
+        constexpr int moving_ally_cost = 6, stationary_ally_cost = 15;
+        Address const occ_obj = Read<Address>(cell, 0xE4u);
+        if (!occ_obj) {
+            unsigned const occ = Read<unsigned char>(cell, 0x124u) & 0x3Fu;
+            return !occ ? 1 : ((occ & 0x20u) ? moving_ally_cost : 0);
+        }
+        if (occ_obj == skip_target || Read<Address>(occ_obj) != self_vtbl || Read<Address>(occ_obj, 0x30u)) return 0;
+        int const owner = FootHouseId(occ_obj);
+        if (static_cast<unsigned>(owner) >= 32u || !(self_allies & (1u << owner))) return 0;
+        if (Read<Address>(occ_obj, 0x5A4u) || ReadFacingIsRotating(occ_obj + 0x388u, cur_frame))
+            return moving_ally_cost;
+        return stationary_ally_cost;
+    }
+
+    // A shared field may cross another unit's Guard Area target, even at the destination seed.
+    bool CheckTail(int x, int y) const {
+        if (!skip_target) return true;
+        Address const cell = PathCellAt(map_array, x, y);
+        return cell && Read<Address>(cell, 0xE4u) != skip_target;
+    }
+};
+
+using CanEnterCellFn = int (__thiscall *)(Address, Address, int, int, Address, bool);
+static thread_local bool in_repath = false;
+
+std::uint8_t __fastcall FastDriveStartOfMove(void *loco_ptr, void *, std::uint8_t *stop_proc,
+                                             std::uint8_t retry, std::uint8_t force_straight) {
+    using StartOfMoveFn = std::uint8_t (__thiscall *)(void *, std::uint8_t *, std::uint8_t, std::uint8_t);
+    auto const retail = reinterpret_cast<StartOfMoveFn>(0x004B2630u);
+    auto const fallback = [&] { return retail(loco_ptr, stop_proc, retry, force_straight); };
+    if (!loco_ptr || in_repath || !OfflineAIGame() || !Features().fast_regular_path) return fallback();
+
+    Address const loco = reinterpret_cast<Address>(loco_ptr);
+    Address const foot = Read<Address>(loco, 0x0Cu);
+    if (!foot || Read<Address>(foot) != kUnitVtable || Read<int>(loco, 0x58u) != -1
+        || Read<std::uint8_t>(foot, 0x8Cu)) return fallback();
+    Address const utype = Read<Address>(foot, 0x6C4u);
+    if (!utype || Read<std::uint8_t>(utype, 0xC94u) || Read<std::uint8_t>(utype, 0xE18u)
+        || Read<Address>(foot, 0x69Cu)) return fallback();
+    int const mission = Read<int>(foot, 0xACu);
+    if (mission == 7 || mission == 10 || mission == 16 || mission == 20) return fallback();
+
+    int const dest_x = Read<int>(loco, 0x34u), dest_y = Read<int>(loco, 0x38u), dest_z = Read<int>(loco, 0x3Cu);
+    if (dest_x == 0 && dest_y == 0 && dest_z == 0) return fallback();
+    int const cur_frame = Read<int>(0x00A8ED84u), uid = Read<int>(foot, 0x10u);
+    int const pos_x = Read<int>(foot, 0x9Cu), pos_y = Read<int>(foot, 0xA0u);
+    int const cur_x = pos_x >> 8, cur_y = pos_y >> 8, dest_cx = dest_x >> 8, dest_cy = dest_y >> 8;
+    if (!InMap512(cur_x, cur_y) || !InMap512(dest_cx, dest_cy)) return fallback();
+    int prev_x = -1, prev_y = -1, since_nudge = 0;
+    int const stuck_frames = g_DriveStall.UpdateAndStuckFrames(foot, uid, cur_frame, cur_x, cur_y,
+                                                               prev_x, prev_y, since_nudge);
+    if (stuck_frames < 10 || since_nudge < 8 || ReadFacingIsRotating(foot + 0x388u, cur_frame)) return fallback();
+    int const dist_c = std::max(std::abs(cur_x - dest_cx), std::abs(cur_y - dest_cy));
+    if (dist_c <= 1) return fallback();
+    Address const rules = Read<Address>(0x008871E0u);
+    int const close_enough = rules ? Read<int>(rules, 0x1718u) : 256;
+    std::int64_t const dx = std::int64_t(pos_x) - dest_x, dy = std::int64_t(pos_y) - dest_y;
+    if (dx * dx + dy * dy < std::int64_t(close_enough) * close_enough) return fallback();
+
+    auto const *map_array = Read<const Address *>(0x0087F924u);
+    if (!map_array || Read<int>(0x0087F928u) < 0x40000) return fallback();
+    Address const cur_cell = map_array[(cur_y << 9) | cur_x];
+    if (!cur_cell || Read<int>(cur_cell, 0xECu) == 10 || (Read<std::uint32_t>(cur_cell, 0x140u) & 0x100u))
+        return fallback();
+    int const path0 = Read<int>(foot, 0x5E0u);
+    int const cur_h = Read<signed char>(cur_cell, 0x11Bu);
+    auto const can_enter_fn = Method<CanEnterCellFn>(foot, 0x1ACu);
+    if (!can_enter_fn) return fallback();
+    Address const adj = static_cast<unsigned>(path0) < 8u
+        ? PathCellAt(map_array, cur_x + AdjacentCellDx[path0], cur_y + AdjacentCellDy[path0]) : 0;
+    int const path0_move = adj ? can_enter_fn(foot, adj, path0, cur_h, 0, true) : 7;
+    if (path0_move == 0) return fallback();
+
+    auto const is_open = [&](int dir, int nx, int ny) {
+        Address const nc = PathCellAt(map_array, nx, ny);
+        if (!nc || (Read<std::uint32_t>(nc, 0x140u) & 0x100u) || Read<signed char>(nc, 0x11Bu) != cur_h)
+            return false;
+        if (Address const obj = Read<Address>(nc, 0xE4u)) {
+            Address const vt = Read<Address>(obj);
+            if (vt == kUnitVtable || vt == kBuildingVtable) return false;
+        }
+        // Retail decides whether infantry can be crushed and empty cells are passable.
+        return can_enter_fn(foot, nc, dir, cur_h, 0, true) == 0;
+    };
+    auto const open_step = [&](int dir) {
+        return static_cast<unsigned>(dir) < 8u && is_open(dir, cur_x + AdjacentCellDx[dir], cur_y + AdjacentCellDy[dir]);
+    };
+    bool has_open = false;
+    for (int dir = 0; dir < 8; ++dir) {
+        if (dir != path0 && open_step(dir)) {
+            has_open = true;
+            break;
+        }
+    }
+    if (!has_open) {
+        if (retry && (path0_move == 6 || (path0_move == 2 && stuck_frames >= 18))) {
+            SetPathDelay(foot, cur_frame, 8);
+            return retail(loco_ptr, stop_proc, 0, force_straight);
+        }
+        return fallback();
+    }
+
+    auto const start_open_path = [&] {
+        g_DriveStall.MarkNudge(foot, uid, cur_frame);
+        SetPathDelay(foot, cur_frame, 0);
+        return retail(loco_ptr, stop_proc, 0, 0);
+    };
+    std::uint32_t const self_allies = PathAlliesMask(foot);
+    unsigned const speed = Read<unsigned>(utype, 0x67Cu);
+    if (dist_c >= 3 && dist_c <= 60 && Read<unsigned char>(cur_cell, 0x11Cu) == 0
+        && self_allies != 0u && speed < 9u) {
+        Address const skip_target = mission == 11 ? Read<Address>(foot, 0x218u) : 0u;
+        UnitFlowContext const flow{map_array, PathRadarBounds(Read<int>(kMap, 0xF4u)), kUnitVtable,
+                                   skip_target, cur_frame, cur_h, PassableLandMask(speed), self_allies};
+        FlowFieldKey const ff_key = flow.Key(dest_cx, dest_cy, dist_c);
+        auto eval_cost = [&](int x, int y) { return flow.Cost(x, y); };
+        auto check_tail = [&](int x, int y) { return flow.CheckTail(x, y); };
+        auto const epoch = g_MapTopologyEpoch.load(std::memory_order_relaxed);
+        constexpr int max_dirs = 23;
+        static_assert(0x5E0u + (max_dirs + 1) * sizeof(int) == 0x640u);
+        int ff_moves[max_dirs], ff_steps, ff_cost;
+        if (g_FlowField.TryBuildOrTrace(ff_key, epoch, cur_frame, cur_x, cur_y, dest_cx, dest_cy,
+                eval_cost, ff_moves, max_dirs, ff_steps, ff_cost, check_tail) && ff_steps >= 1 && open_step(ff_moves[0])) {
+            int const count = std::min(ff_steps, max_dirs);
+            auto *const out_path = reinterpret_cast<int *>(foot + 0x5E0u);
+            std::copy_n(ff_moves, count, out_path);
+            out_path[count] = -1;
+            return start_open_path();
+        }
+    }
+
+    bool const try_basic = stuck_frames >= 18 && since_nudge >= 18;
+    bool repathed = false;
+    if (try_basic) {
+        in_repath = true;
+        struct Reset { ~Reset() { in_repath = false; } } reset;
+        repathed = reinterpret_cast<bool (__thiscall *)(Address, CellWord, int, int)>(0x004D3920u)(
+            foot, CellWord{static_cast<short>(dest_cx), static_cast<short>(dest_cy)}, 0, 2);
+    }
+    if (repathed && open_step(Read<int>(foot, 0x5E0u))) return start_open_path();
+
+    int const facing_dir8 = Dir8FromRaw(ReadFacingRaw(foot + 0x388u, cur_frame));
+    int const best_dir = DriveStallTracker::PickOpenSideStep(cur_x, cur_y, dest_cx, dest_cy, path0,
+                                                             prev_x, prev_y, facing_dir8, stuck_frames, is_open);
+    if (best_dir < 0) {
+        // Cool down failed Basic_Path calls, not lane probes that would starve the 18-frame fallback.
+        if (try_basic) g_DriveStall.MarkNudge(foot, uid, cur_frame);
+        return fallback();
+    }
+    Write<int>(foot, best_dir, 0x5E0u);
+    Write<int>(foot, -1, 0x5E4u);
+    return start_open_path();
+}
+
 // Return -1 when the retail CanEnterCell must decide.
 __declspec(noinline) int TryFastAlliedUnitEnter(Address foot, Address occ_obj, Address self_vtbl,
                                                std::uint32_t self_allies, int self_dir8, int cur_frame,
@@ -2806,28 +3019,13 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
     int const grid_cells = stride * stride;
     if (grid_cells <= 0 || grid_cells > 1048576) return 0;
 
-    using CanEnterCellFn = int (__thiscall *)(Address, Address, int, int, Address, bool);
     using GetMoveCostFn = double (__thiscall *)(Address, Address, Address, bool, int, Address);
     auto const can_enter_fn = Method<CanEnterCellFn>(foot, 0x1AC);
     auto const get_cost_fn = reinterpret_cast<GetMoveCostFn>(0x00429830);
     if (!can_enter_fn) return 0;
 
     AvoidanceGuard guard(astar, foot, avoidance);
-    if (!g_RegularScratch.Reset(grid_cells)) return 0;
-    static thread_local RetailFastSqrtLut g_RegularSqrtLut;
-    auto const *sqrt_table = reinterpret_cast<const std::uint32_t *>(0x008650BCu);
     int const dx0 = from_w.x - to_w.x, dy0 = from_w.y - to_w.y;
-    if (g_RegularScratch.AllocNode(reinterpret_cast<Address>(from_slot), -1, cur_height, 1, 0.0f,
-                                   g_RegularSqrtLut.Lookup(dx0 * dx0 + dy0 * dy0, sqrt_table), 0) < 0) return 0;
-    int const start_idx = from_w.x + stride * from_w.y;
-    if (cur_height > start_height) {
-        br_vis[start_idx] = unique_id;
-        br_cost[start_idx] = 0.0f;
-    } else {
-        reg_vis[start_idx] = unique_id;
-        reg_cost[start_idx] = 0.0f;
-    }
-
     Address const unit_type = rtti == 1 ? Read<Address>(foot, 0x6C4) : 0;
     bool const is_passive = unit_type && Read<unsigned char>(unit_type, 0xE0C) != 0;
     if (max_loops < 0) max_loops = 0xFFF7;
@@ -2844,24 +3042,17 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
     std::uint16_t passable_land_mask = 0;
     LocalRadarBounds radar_bounds{};
     if (fast_unit_enter) {
-        int const speed = Read<int>(unit_type, 0x67C);
-        if (static_cast<unsigned>(speed) < 9u) {
-            for (int land = 0; land < 16; ++land) {
-                if (Read<float>(0x0089EA40u + static_cast<unsigned>(land * 9 + speed) * 4u) != 0.0f)
-                    passable_land_mask |= static_cast<std::uint16_t>(1u << land);
-            }
-            radar_bounds = MakeLocalRadarBounds(play_w, Read<int>(0x0087F7E8u, 0xFC), Read<int>(0x0087F7E8u, 0x100),
-                                                Read<int>(0x0087F7E8u, 0x104), Read<int>(0x0087F7E8u, 0x108));
+        unsigned const speed = Read<unsigned>(unit_type, 0x67Cu);
+        if (speed < 9u) {
+            passable_land_mask = PassableLandMask(speed);
+            radar_bounds = PathRadarBounds(play_w);
         } else {
             fast_unit_enter = false;
         }
     }
 
     int const cur_frame = Read<int>(0x00A8ED84u);
-    Address const self_house = Read<Address>(foot, 0x21C);
-    int const self_house_id = self_house ? Read<int>(self_house, 0x30) : -1;
-    std::uint32_t const self_allies = (self_house && static_cast<unsigned>(self_house_id) < 32u)
-        ? (Read<std::uint32_t>(self_house, 0x5788) | (1u << self_house_id)) : 0u;
+    std::uint32_t const self_allies = PathAlliesMask(foot);
     int const self_mission = Read<int>(foot, 0xAC);
     Address const self_target = Read<Address>(foot, 0x218u);
     Address const skip_target = self_mission == 11 ? self_target : 0u;
@@ -2884,48 +3075,43 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
         moves[plen - 1] = -1;
     };
     int const dist_c = std::max(std::abs(dx0), std::abs(dy0));
-    if (fast_unit_enter && self_simple_occ && (avoidance == 0 || avoidance == 1)
-        && cur_height == start_height && cur_height == dest_height && dist_c >= 3 && dist_c <= 52 && OfflineAIGame()
+    bool const offline = OfflineAIGame();
+    if (fast_unit_enter && self_simple_occ && (avoidance >= 0 && avoidance <= 2)
+        && cur_height == start_height && cur_height == dest_height && dist_c >= 3 && dist_c <= 60 && offline
         && Read<unsigned char>(from_cell, 0x11Cu) == 0 && !(Read<std::uint32_t>(from_cell, 0x140u) & 0x100u)) {
-        std::uint8_t const shift = dist_c >= 16 ? 3u : 2u;
-        FlowFieldKey const ff_key{static_cast<std::int16_t>(to_w.x >> shift), static_cast<std::int16_t>(to_w.y >> shift),
-                                  static_cast<std::int16_t>(cur_height), passable_land_mask, self_allies, shift};
-        auto flow_cell = [map_array](int x, int y) -> Address {
-            return InMap512(x, y) ? map_array[(y << 9) | x] : 0u;
-        };
-        auto eval_cost = [&](int x, int y) {
-            Address const cell = flow_cell(x, y);
-            if (!cell || (Read<std::uint32_t>(cell, 0x140u) & 0x100u)
-                || Read<signed char>(cell, 0x11Bu) != cur_height || Read<unsigned char>(cell, 0x11Cu)
-                || Read<int>(cell, 0x44u) != -1 || !InLocalRadarFlat(radar_bounds, x, y, cur_height)) return 0;
-            int const land = Read<int>(cell, 0xECu);
-            if (static_cast<unsigned>(land) >= 16u || !(passable_land_mask & (1u << land))) return 0;
-            constexpr int ally_cost = 4;
-            Address const occ_obj = Read<Address>(cell, 0xE4u);
-            if (!occ_obj) {
-                unsigned const occ = Read<unsigned char>(cell, 0x124u) & 0x3Fu;
-                return !occ ? 1 : ((occ & 0x20u) ? ally_cost : 0);
-            }
-            if (occ_obj == skip_target) return 0;
-            if (Read<Address>(occ_obj) != self_vtbl || Read<Address>(occ_obj, 0x30u)) return 0;
-            int const owner = FootHouseId(occ_obj);
-            return static_cast<unsigned>(owner) < 32u && (self_allies & (1u << owner)) ? ally_cost : 0;
-        };
-        // A shared field may cross another unit's Guard Area target, even at the destination seed.
-        auto check_tail = [&](int x, int y) {
-            if (!skip_target) return true;
-            Address const cell = flow_cell(x, y);
-            return cell && Read<Address>(cell, 0xE4u) != skip_target;
-        };
-        int ff_steps, ff_cost;
-        if (g_FlowField.TryBuildOrTrace(ff_key, g_MapTopologyEpoch.load(std::memory_order_relaxed), cur_frame,
-                from_w.x, from_w.y, to_w.x, to_w.y, eval_cost, moves, std::min(max_loops, FlowFieldCache::MaxMoves),
-                ff_steps, ff_cost, check_tail)) {
+        UnitFlowContext const flow{map_array, radar_bounds, self_vtbl, skip_target, cur_frame, cur_height,
+                                   passable_land_mask, self_allies};
+        FlowFieldKey const ff_key = flow.Key(to_w.x, to_w.y, dist_c);
+        auto eval_cost = [&](int x, int y) { return flow.Cost(x, y); };
+        auto check_tail = [&](int x, int y) { return flow.CheckTail(x, y); };
+        auto const epoch = g_MapTopologyEpoch.load(std::memory_order_relaxed);
+        // Keep a rejected avoidance trace out of the caller's path buffer.
+        int candidate[FlowFieldCache::MaxMoves], ff_steps, ff_cost;
+        int *const ff_moves = avoidance == 2 ? candidate : moves;
+        if (g_FlowField.TryBuildOrTrace(ff_key, epoch, cur_frame, from_w.x, from_w.y, to_w.x, to_w.y,
+                eval_cost, ff_moves, std::min(max_loops, FlowFieldCache::MaxMoves), ff_steps, ff_cost, check_tail)
+            && ff_steps >= 1 && (avoidance != 2 || eval_cost(from_w.x + AdjacentCellDx[ff_moves[0]],
+                                                             from_w.y + AdjacentCellDy[ff_moves[0]]) == 1)) {
+            if (avoidance == 2) std::copy_n(ff_moves, ff_steps, moves);
             prepare_path(ff_cost, ff_steps + 1);
             std::fill_n(cell_heights, ff_steps, static_cast<std::uint32_t>(cur_height));
             r->EAX = 1;
             return 0x0042A43Bu;
         }
+    }
+
+    if (!g_RegularScratch.Reset(grid_cells)) return 0;
+    static thread_local RetailFastSqrtLut g_RegularSqrtLut;
+    auto const *sqrt_table = reinterpret_cast<const std::uint32_t *>(0x008650BCu);
+    if (g_RegularScratch.AllocNode(reinterpret_cast<Address>(from_slot), -1, cur_height, 1, 0.0f,
+                                   g_RegularSqrtLut.Lookup(dx0 * dx0 + dy0 * dy0, sqrt_table), 0) < 0) return 0;
+    int const start_idx = from_w.x + stride * from_w.y;
+    if (cur_height > start_height) {
+        br_vis[start_idx] = unique_id;
+        br_cost[start_idx] = 0.0f;
+    } else {
+        reg_vis[start_idx] = unique_id;
+        reg_cost[start_idx] = 0.0f;
     }
 
     int tries = 0;
@@ -3023,7 +3209,10 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
                     } else if (avoidance != 0 || !EvalMovingChainClear(ncell, self_vtbl, cur_frame, map_array)) {
                         raw_cost = 4.0f;
                     }
+                } else if (offline && avoidance == 2 && move == 6) {
+                    raw_cost = 200.0f;
                 }
+                if (working_idx == 0 && offline && avoidance >= 1 && (move == 6 || move == 2)) raw_cost *= 4.0f;
                 if ((nflags & 0x40000u) != 0) raw_cost *= 4.0f;
                 step_cost = raw_cost * move_mul + facing_costs[face];
             } else {

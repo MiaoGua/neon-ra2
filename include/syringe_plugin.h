@@ -1601,6 +1601,10 @@ private:
 static constexpr short AdjacentCellDx[8] = {0, 1, 1, 1, 0, -1, -1, -1};
 static constexpr short AdjacentCellDy[8] = {-1, -1, 0, 1, 1, 1, 0, -1};
 
+inline constexpr int Dir8TurnDistance(int dir, int facing) noexcept {
+    return std::min((dir - facing) & 7, (facing - dir) & 7);
+}
+
 struct FlowFieldKey {
     std::int16_t goal_bx, goal_by, base_height;
     std::uint16_t land_mask;
@@ -1611,9 +1615,9 @@ struct FlowFieldKey {
 
 class FlowFieldCache {
 public:
-    static constexpr int Window = 112, Half = Window / 2, Cells = Window * Window;
-    static constexpr int Buckets = 16, MaxDist = 140, MaxMoves = 48;
-    static constexpr int NumSlots = 64, TriggerHits = 2, HitWindow = 24, TtlFrames = 24;
+    static constexpr int Window = 128, Half = Window / 2, Cells = Window * Window;
+    static constexpr int Buckets = 32, MaxDist = 360, MaxMoves = 48;
+    static constexpr int NumSlots = 64, TriggerHits = 2, HitWindow = 24, TtlFrames = 28;
 
 private:
     struct Slot {
@@ -1638,22 +1642,27 @@ private:
     };
     std::unique_ptr<Storage> storage_;
 
-    Slot &Lookup(const FlowFieldKey &key, std::uint64_t epoch, int frame) {
-        if (!storage_) storage_ = std::make_unique<Storage>();
+    Slot *Lookup(const FlowFieldKey &key, std::uint64_t epoch, int frame, bool create) {
+        if (!storage_) {
+            if (!create) return nullptr;
+            storage_ = std::make_unique<Storage>();
+        }
         Slot *victim = &storage_->slots.front();
         for (auto &s : storage_->slots) {
+            if (!create && s.built_frame < 0) continue;
             if (s.last_used_frame >= 0) {
                 bool const stale = s.built_frame < 0 ? frame - s.first_hit_frame > HitWindow
                                                     : frame - s.built_frame > TtlFrames;
                 if (s.epoch != epoch || frame < s.last_used_frame || stale) {
-                    s.last_used_frame = -1;
+                    if (create) s.last_used_frame = -1;
                 } else if (s.key == key) {
                     s.last_used_frame = frame;
-                    return s;
+                    return &s;
                 }
             }
-            if (s.last_used_frame < victim->last_used_frame) victim = &s;
+            if (create && s.last_used_frame < victim->last_used_frame) victim = &s;
         }
+        if (!create) return nullptr;
         victim->key = key;
         victim->epoch = epoch;
         victim->first_hit_frame = victim->last_used_frame = frame;
@@ -1665,7 +1674,7 @@ private:
         int const center_y = (key.goal_by << shift) + (block_size >> 1);
         victim->origin_x = center_x - Half;
         victim->origin_y = center_y - Half;
-        return *victim;
+        return victim;
     }
 
     template<class EvalCost>
@@ -1687,9 +1696,11 @@ private:
             bucket.clear();
             bucket.reserve(512);
         }
+        int queued = 0;
         auto enqueue = [&](int i, int d) {
             s.dist[i] = static_cast<std::uint16_t>(d);
             buckets[d & (Buckets - 1)].push_back(i);
+            ++queued;
         };
         // The exact destination always attracts paths; both block sizes share only the passable 4x4 core.
         enqueue(target, 0);
@@ -1716,7 +1727,9 @@ private:
                     s.next_dir[v] = static_cast<std::uint8_t>((face + 4) & 7);
                 }
             }
+            queued -= static_cast<int>(bucket.size());
             bucket.clear();
+            if (queued == 0) break;
         }
     }
 
@@ -1724,40 +1737,68 @@ private:
         bool operator()(int, int) const { return true; }
     };
 
-public:
-    template<class EvalCost, class CheckTail = AllowAnyStep>
-    bool TryBuildOrTrace(const FlowFieldKey &key, std::uint64_t epoch, int frame,
-                         int from_x, int from_y, int to_x, int to_y, EvalCost eval_cost,
-                         int *out_moves, int max_moves, int &out_steps, int &out_cost, CheckTail check_tail = {}) {
+    template<bool MayBuild, class EvalCost, class CheckTail>
+    bool TryTrace(const FlowFieldKey &key, std::uint64_t epoch, int frame,
+                  int from_x, int from_y, int to_x, int to_y, EvalCost &eval_cost,
+                  int *out_moves, int max_moves, int &out_steps, int &out_cost, CheckTail &check_tail) {
         out_steps = out_cost = 0;
         if (!out_moves || max_moves <= 0 || frame < 0) return false;
         if (key.coarse_shift != 2 && key.coarse_shift != 3) return false;
         try {
-            auto &s = Lookup(key, epoch, frame);
+            auto *slot = Lookup(key, epoch, frame, MayBuild);
+            if (!slot) return false;
+            auto &s = *slot;
             int const start = s.Index(from_x, from_y), target = s.Index(to_x, to_y);
             if (start < 0 || target < 0) return false;
-            if (s.built_frame < 0) {
-                if (++s.hits < TriggerHits) return false;
-                Build(s, target, eval_cost);
-                s.built_frame = frame;
+            if constexpr (MayBuild) {
+                if (s.built_frame < 0) {
+                    if (++s.hits < TriggerHits) return false;
+                    Build(s, target, eval_cost);
+                    s.built_frame = frame;
+                }
             }
-            if (s.dist[start] == 0xFFFFu || s.next_dir[start] >= 8) return false;
-            int cur = start, steps = 0;
+            int const first_dir = s.next_dir[start];
+            if (start == target || s.dist[start] == 0xFFFFu || first_dir >= 8) return false;
+            int const nx0 = from_x + AdjacentCellDx[first_dir], ny0 = from_y + AdjacentCellDy[first_dir];
+            int best_v = s.Index(nx0, ny0);
+            if (best_v < 0 || s.dist[best_v] >= s.dist[start]) return false;
+            int const c0 = eval_cost(nx0, ny0);
+            int best_dir = c0 > 0 ? first_dir : -1;
+            if (c0 != 1) {
+                // Only the first move may leave the downhill path to use an empty lane.
+                int best_dist = s.dist[start] + 6, best_turn = 5;
+                for (int d = 0; d < 8; ++d) {
+                    int const vx = from_x + AdjacentCellDx[d], vy = from_y + AdjacentCellDy[d];
+                    int const v = s.Index(vx, vy);
+                    if (v < 0 || s.dist[v] == 0xFFFFu || s.dist[v] > best_dist) continue;
+                    int const turn = Dir8TurnDistance(d, first_dir);
+                    if (s.dist[v] == best_dist && turn >= best_turn) continue;
+                    if ((d == first_dir ? c0 : eval_cost(vx, vy)) != 1) continue;
+                    best_dir = d;
+                    best_v = v;
+                    best_dist = s.dist[v];
+                    best_turn = turn;
+                }
+                if (best_dir < 0) return false;
+            }
+
             int const limit = std::min(max_moves, MaxMoves);
             int moves[MaxMoves];
-            while (steps < limit && cur != target) {
+            moves[0] = best_dir;
+            from_x += AdjacentCellDx[best_dir];
+            from_y += AdjacentCellDy[best_dir];
+            int cur = best_v, steps = 1;
+            while (steps < limit && cur != target && s.dist[cur] != 0) {
                 int const dir = s.next_dir[cur];
-                if (dir >= 8) break;
+                if (dir >= 8) return false;
                 from_x += AdjacentCellDx[dir];
                 from_y += AdjacentCellDy[dir];
                 int const next = s.Index(from_x, from_y);
-                if (next < 0 || s.dist[next] >= s.dist[cur]) return false;
-                if (steps < 2 ? eval_cost(from_x, from_y) <= 0 : !check_tail(from_x, from_y)) return false;
+                if (next < 0 || next == start || s.dist[next] >= s.dist[cur]) return false;
+                if (steps == 1 ? eval_cost(from_x, from_y) <= 0 : !check_tail(from_x, from_y)) return false;
                 moves[steps++] = dir;
                 cur = next;
-                if (!s.dist[cur]) break;
             }
-            if (!steps) return false;
             std::copy_n(moves, steps, out_moves);
             out_steps = steps;
             out_cost = std::max<int>(1, s.dist[start]);
@@ -1765,6 +1806,99 @@ public:
         } catch (const std::bad_alloc &) {
             return false;
         }
+    }
+
+public:
+    template<class EvalCost, class CheckTail = AllowAnyStep>
+    bool TryBuildOrTrace(const FlowFieldKey &key, std::uint64_t epoch, int frame,
+                         int from_x, int from_y, int to_x, int to_y, EvalCost eval_cost,
+                         int *out_moves, int max_moves, int &out_steps, int &out_cost, CheckTail check_tail = {}) {
+        return TryTrace<true>(key, epoch, frame, from_x, from_y, to_x, to_y, eval_cost,
+                              out_moves, max_moves, out_steps, out_cost, check_tail);
+    }
+
+    template<class EvalCost, class CheckTail = AllowAnyStep>
+    bool TryTraceExisting(const FlowFieldKey &key, std::uint64_t epoch, int frame,
+                          int from_x, int from_y, int to_x, int to_y, EvalCost eval_cost,
+                          int *out_moves, int max_moves, int &out_steps, int &out_cost, CheckTail check_tail = {}) {
+        return TryTrace<false>(key, epoch, frame, from_x, from_y, to_x, to_y, eval_cost,
+                               out_moves, max_moves, out_steps, out_cost, check_tail);
+    }
+};
+
+struct DriveStallSlot {
+    std::uintptr_t foot = 0;
+    int uid = 0;
+    std::int16_t cell_x = 0, cell_y = 0, prev_x = -1, prev_y = -1;
+    int stuck_since = -1, last_nudge = -1, last_frame = -1;
+};
+
+class DriveStallTracker {
+public:
+    static constexpr std::size_t NumSlots = 4096;
+
+private:
+    using Slots = std::array<DriveStallSlot, NumSlots>;
+    std::unique_ptr<Slots> slots_;
+
+    static std::size_t Index(std::uintptr_t foot, int uid) noexcept {
+        return ((foot >> 4) ^ (foot >> 14) ^ static_cast<std::uint32_t>(uid)) & (NumSlots - 1u);
+    }
+
+public:
+    int UpdateAndStuckFrames(std::uintptr_t foot, int uid, int frame, int cx, int cy,
+                             int &out_prev_x, int &out_prev_y, int &out_since_nudge) noexcept {
+        if (!slots_) {
+            slots_.reset(new (std::nothrow) Slots);
+            if (!slots_) return 0;
+        }
+        auto &slot = (*slots_)[Index(foot, uid)];
+        bool const reset = slot.last_frame < 0 || frame < slot.last_frame || slot.foot != foot || slot.uid != uid;
+        if (reset || cx != slot.cell_x || cy != slot.cell_y) {
+            slot.foot = foot;
+            slot.uid = uid;
+            slot.prev_x = reset ? std::int16_t(-1) : slot.cell_x;
+            slot.prev_y = reset ? std::int16_t(-1) : slot.cell_y;
+            slot.cell_x = static_cast<std::int16_t>(cx);
+            slot.cell_y = static_cast<std::int16_t>(cy);
+            slot.stuck_since = frame;
+            slot.last_nudge = -1000;
+        }
+        slot.last_frame = frame;
+        out_prev_x = slot.prev_x;
+        out_prev_y = slot.prev_y;
+        out_since_nudge = static_cast<int>(std::min<std::int64_t>(std::int64_t(frame) - slot.last_nudge, INT32_MAX));
+        return frame - slot.stuck_since;
+    }
+
+    void MarkNudge(std::uintptr_t foot, int uid, int frame) noexcept {
+        if (!slots_) return;
+        auto &slot = (*slots_)[Index(foot, uid)];
+        if (slot.foot == foot && slot.uid == uid) slot.last_nudge = frame;
+    }
+
+    static int PickOpenSideStep(int cur_x, int cur_y, int dest_x, int dest_y, int blocked_dir,
+                                int prev_x, int prev_y, int facing_dir8, int stuck_frames, auto &&is_open) {
+        auto distance_sq = [dest_x, dest_y](int x, int y) {
+            std::int64_t const dx = std::int64_t(x) - dest_x, dy = std::int64_t(y) - dest_y;
+            return dx * dx + dy * dy;
+        };
+        auto best_dist_sq = distance_sq(cur_x, cur_y) + (stuck_frames >= 20 ? 16 : 6);
+        int best_dir = -1, best_turn = 5;
+        for (int dir = 0; dir < 8; ++dir) {
+            if (dir == blocked_dir) continue;
+            int const nx = cur_x + AdjacentCellDx[dir], ny = cur_y + AdjacentCellDy[dir];
+            if (nx == prev_x && ny == prev_y && stuck_frames < 20) continue;
+            auto const ndist_sq = distance_sq(nx, ny);
+            if (ndist_sq > best_dist_sq) continue;
+            int const turn = Dir8TurnDistance(dir, facing_dir8);
+            if (ndist_sq == best_dist_sq && turn >= best_turn) continue;
+            if (!is_open(dir, nx, ny)) continue;
+            best_dir = dir;
+            best_dist_sq = ndist_sq;
+            best_turn = turn;
+        }
+        return best_dir;
     }
 };
 
