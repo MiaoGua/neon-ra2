@@ -172,5 +172,8 @@ The LINK probes run when Wine and the toolchain are installed.
 
 Ported from the link pipeline of [gagarin](https://github.com/r-melvin/gagarin), another
 matching decompilation of the same executable. Its author contributes it here under the MIT
-licence, as for the rest of `tools/`. The `M1`/`M2`/`M3` that some comments mention are
+licence. The `M1`/`M2`/`M3` that some comments mention are
 gagarin's names for the stub link, the hybrid image and source data.
+
+Five independent tests by MiaoGua use [MITNC-1.1](../../LICENSE.MITNC).
+Their headers carry `LicenseRef-MITNC-1.1`. See the [file list](../../LICENSE).

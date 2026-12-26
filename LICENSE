@@ -1,10 +1,28 @@
+Licensing for MiaoGua/neon-ra2
+
+MITNC-1.1 (MIT + No Capture) covers original documentation authored and
+owned by MiaoGua in this repository and independent files marked
+LicenseRef-MITNC-1.1. See LICENSE.MITNC for the full terms. In documents with
+multiple authors, this grant covers only MiaoGua's original additions.
+
+These five standalone tests in tools/exelink/ carry that identifier.
+
+    test_asm_layout.py, test_idata.py, test_import_thunks.py,
+    test_libdata.py, test_rsrc_pack.py
+
+The GNU GPL version 3 or later covers the game code in src/, include/ and plugins/
+and files marked GPL-3.0-or-later. See COPYING.md for the GPL and the
+additional terms that apply to EA material. MITNC-1.1 imposes no conditions
+on GPL-covered work or its Corresponding Source.
+
+Other tooling and data, including upstream documentation, retain the MIT
+licence below unless separately marked. Third-party material retains its
+own notices and terms. Licences already granted for prior copies remain
+unchanged.
+
 MIT License
 
 Copyright (c) 2026 ra2-decomp contributors
-
-This licence covers the tooling and data in this repository: everything outside `src/`
-and `include/`. The game source in those two directories is licensed under the GNU GPL
-version 3 or later; see COPYING.md.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

@@ -1,4 +1,6 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Copyright (c) 2026 MiaoGua
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE.MITNC
 """VC6-style packaging for reconstructed inline assembly."""
 import shutil
 import tempfile
