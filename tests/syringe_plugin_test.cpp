@@ -5677,6 +5677,22 @@ void RetailBenchmark(const fs::path &path) {
     Require(word(0x007E2080u) == 0x007BB050u && word(0x007E2084u) == 0x007BB020u,
             "retail BSurface fill slots differ");
     Require(word(0x007EB058u + 0x1ACu) == 0x0051BF90u, "retail infantry CanEnterCell slot differs");
+    constexpr std::uint8_t loco_enter[] = {0x33, 0xC0, 0xC2, 0x08, 0x00};
+    constexpr std::uint8_t foot_enter[] = {
+        0x56, 0x8B, 0xF1, 0x8B, 0x86, 0x74, 0x06, 0x00, 0x00, 0x85, 0xC0, 0x74, 0x36,
+        0x8A, 0x44, 0x24, 0x18, 0x84, 0xC0, 0x74, 0x2E
+    };
+    Require(std::memcmp(bytes + (0x0055ABF0u - retail_image_base), loco_enter, sizeof(loco_enter)) == 0,
+            "retail LocomotionClass::Can_Enter_Cell bytes differ");
+    Require(std::memcmp(bytes + (0x004D9C10u - retail_image_base), foot_enter, sizeof(foot_enter)) == 0,
+            "retail FootClass::Can_Enter_Cell prefix differs");
+    Require(word(0x007E7EB0u + 0x1Cu) == 0x0055ABF0u, "DriveLocomotionClass::Can_Enter_Cell slot differs");
+    Require(word(0x007EACFCu + 0x1Cu) == 0x0055ABF0u, "HoverLocomotionClass::Can_Enter_Cell slot differs");
+    Require(word(0x007F69F8u + 0x1Cu) == 0x0055ABF0u, "WalkLocomotionClass::Can_Enter_Cell slot differs");
+    Require(word(0x007EDB6Cu + 0x1Cu) == 0x0055ABF0u, "MechLocomotionClass::Can_Enter_Cell slot differs");
+    Require(word(0x007F2D8Cu + 0x1Cu) == 0x0055ABF0u, "ShipLocomotionClass::Can_Enter_Cell slot differs");
+    Require(word(0x007ECD68u + 0x1Cu) == 0x0055ABF0u, "JumpjetLocomotionClass::Can_Enter_Cell slot differs");
+    Require(word(0x007F5A24u + 0x1Cu) == 0x0072A090u, "TunnelLocomotionClass::Can_Enter_Cell override differs");
     constexpr std::uint8_t render_voxel[] = {0x8B, 0x44, 0x24, 0x0C, 0x81, 0xEC, 0x2C, 0x01, 0x00, 0x00};
     Require(std::memcmp(bytes + (0x00706ED0u - retail_image_base), render_voxel, sizeof(render_voxel)) == 0,
             "retail voxel renderer opening bytes differ");

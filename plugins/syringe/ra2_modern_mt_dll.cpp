@@ -289,6 +289,7 @@ static thread_local ParallelBlitQueue g_BlitQueue;
 static thread_local VoxelSurfaceDirtyTracker g_VoxelDirty;
 static VoxelSurfacePendingLayers g_VoxelPending;
 static bool g_VoxelMissGuard = false;
+static bool g_LocoEnterNoopOk = false;
 static bool g_SortYObjOk = false, g_SortYAnimOk = false, g_SortYBldgOk = false;
 static bool g_SortYFastUnit = false, g_SortYFastInf = false, g_SortYFastAir = false, g_SortYFastAnim = false;
 static thread_local FxOverdrawLimiter g_FxDedup;
@@ -1524,6 +1525,12 @@ void InstallDirectFastPaths(const RetailPaths &paths) {
         PatchVtableSlot(kUnitVtable + 0x53Cu, 0x007414E0u, reinterpret_cast<Address>(&FastUnitApproachTarget));
         PatchVtableSlot(kInfantryVtable + 0x53Cu, 0x00522340u, reinterpret_cast<Address>(&FastInfantryApproachTarget));
     }
+    static constexpr std::uint8_t loco_enter[] = {0x33, 0xC0, 0xC2, 0x08, 0x00};
+    static constexpr std::uint8_t foot_enter[] = {
+        0x56, 0x8B, 0xF1, 0x8B, 0x86, 0x74, 0x06, 0x00, 0x00, 0x85, 0xC0, 0x74, 0x36,
+        0x8A, 0x44, 0x24, 0x18, 0x84, 0xC0, 0x74, 0x2E
+    };
+    g_LocoEnterNoopOk = MatchesCode(0x0055ABF0u, loco_enter) && MatchesCode(0x004D9C10u, foot_enter);
     if (paths.fast_regular_path && MatchesCallRel32(0x004B0647u, 0x004B2630u)
         && MatchesCallRel32(0x004B0A79u, 0x004B2630u) && RetailTechnoVtablesIntact()) {
         auto const target = reinterpret_cast<Address>(&FastDriveStartOfMove);
@@ -3452,10 +3459,16 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
 
     bool const offline = OfflineAIGame();
     unsigned const speed = Read<unsigned>(unit_type ? unit_type : ttype, 0x67Cu);
-    bool const fast_unit_enter = rtti == 1 && unit_type && !use_loco && speed < 9u
+    bool loco_enter_noop = !use_loco;
+    if (!loco_enter_noop && g_LocoEnterNoopOk) {
+        Address const loco = Read<Address>(foot, 0x674u);
+        loco_enter_noop = !loco || Method<Address>(loco, 0x1Cu) == 0x0055ABF0u;
+    }
+    bool const fast_unit_enter = rtti == 1 && unit_type && loco_enter_noop && speed < 9u
         && reinterpret_cast<Address>(can_enter_fn) == 0x0073F0A0u
         && Read<int>(unit_type, 0xDFC) == -1 && Read<int>(0x00A8E7ACu) == 0;
-    bool const fast_infantry_enter = offline && rtti == 15 && self_vtbl == kInfantryVtable && !use_loco
+    // Retail infantry ignores the locomotor check flag.
+    bool const fast_infantry_enter = offline && rtti == 15 && self_vtbl == kInfantryVtable
         && reinterpret_cast<Address>(can_enter_fn) == 0x0051BF90u && Read<unsigned char>(foot, 0x418u) == 0
         && Read<int>(0x00A8E7ACu) == 0 && speed < 9u;
     std::uint16_t passable_land_mask = 0;
@@ -3489,12 +3502,16 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
         moves[plen - 1] = -1;
     };
     int const dist_c = std::max(std::abs(dx0), std::abs(dy0));
-    bool const infantry_flow = fast_infantry_enter && self_allies != 0u && Read<Address>(foot, 0x69Cu) == 0
-        && (self_mission == 1 || self_mission == 5 || self_mission == 11 || self_mission == 15);
-    bool const self_has_weapon0 = (self_simple_occ || infantry_flow) && PathHasWeapon0(foot);
-    if (offline && (self_simple_occ || infantry_flow) && avoidance >= 0 && avoidance <= 2
-        && cur_height == start_height && cur_height == dest_height && dist_c >= 3 && dist_c <= 90
-        && Read<unsigned char>(from_cell, 0x11Cu) == 0 && !(Read<std::uint32_t>(from_cell, 0x140u) & 0x100u)) {
+    // Missions requiring an exact destination stay on A*.
+    bool const flow_mission = self_mission == 1 || self_mission == 5 || self_mission == 11 || self_mission == 15;
+    bool const infantry_flow = fast_infantry_enter && self_allies != 0u && Read<Address>(foot, 0x69Cu) == 0;
+    int const ff_limit = std::min(max_loops - 1, FlowFieldCache::MaxMoves);
+    bool const try_flow = offline && flow_mission && (self_simple_occ || infantry_flow) && ff_limit >= 1
+        && avoidance >= 0 && avoidance <= 2 && cur_height == start_height && cur_height == dest_height
+        && dist_c >= 3 && dist_c <= 90 && Read<unsigned char>(from_cell, 0x11Cu) == 0
+        && !(Read<std::uint32_t>(from_cell, 0x140u) & 0x100u);
+    bool const self_has_weapon0 = (self_simple_occ || try_flow) && PathHasWeapon0(foot);
+    if (try_flow) {
         GroundFlowContext const ctx{map_array, radar_bounds, self_vtbl, skip_target, cur_frame, cur_height,
                                     passable_land_mask, self_allies, self_has_weapon0};
         FlowFieldKey const ff_key = ctx.Key(to_w.x, to_w.y, dist_c);
@@ -3506,15 +3523,15 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
         auto trace = [&](const auto &flow) {
             auto eval_cost = [&](int x, int y) { return flow.Cost(x, y); };
             if (!g_FlowField.TryBuildOrTrace(ff_key, epoch, cur_frame, from_w.x, from_w.y, to_w.x, to_w.y,
-                    eval_cost, ff_moves, std::min(max_loops, FlowFieldCache::MaxMoves), ff_steps, ff_cost,
+                    eval_cost, ff_moves, ff_limit, ff_steps, ff_cost,
                     check_tail, FlowFieldTriggerHits(cur_frame)) || ff_steps < 1) return false;
             return avoidance != 2 || FlowFieldCache::OpenOrBoxedIn(from_w.x, from_w.y, ff_moves[0], eval_cost);
         };
         if (infantry_flow ? trace(InfantryFlowContext{ctx}) : trace(UnitFlowContext{ctx})) {
             if (avoidance == 2) std::copy_n(ff_moves, ff_steps, moves);
             prepare_path(ff_cost, ff_steps + 1);
-            std::fill_n(cell_heights, ff_steps, static_cast<std::uint32_t>(cur_height));
-            r->EAX = 1;
+            std::fill_n(cell_heights, ff_steps + 1, static_cast<std::uint32_t>(cur_height));
+            r->EAX = path;
             return 0x0042A43Bu;
         }
     }
