@@ -50,7 +50,14 @@ void Avx2StreamCopyRows(unsigned char *dst, int dpitch, const unsigned char *src
                         std::size_t row_bytes, int height) noexcept;
 void Avx2FillBytes(unsigned char *dst, std::size_t bytes, std::uint8_t value) noexcept;
 void Avx2FillRow16(unsigned char *dst, int count, std::uint16_t value) noexcept;
+bool Avx2IsAllZero(const std::uint8_t *src, int length) noexcept;
 int Avx2FindPtr32(const std::uint32_t *items, int count, std::uint32_t target) noexcept;
+
+// Only a false result rules out a reference. Foot leaf kinds: 0 Infantry, 1 Unit, 2 Aircraft.
+bool Avx2PgiMayReferenceFoot(const void *self, std::uintptr_t dead_ptr, std::uint8_t removed, int leaf_kind) noexcept;
+bool Avx2PgiMayReferenceAnim(const void *self, std::uintptr_t dead_ptr) noexcept;
+bool Avx2PgiMayReferenceFootAnim(const void *self, std::uintptr_t dead_ptr) noexcept;
+bool Avx2PgiMayReferenceFootBullet(const void *self, std::uintptr_t dead_ptr) noexcept;
 
 void __cdecl Avx2AlphaLightRect(const std::uint8_t *alpha, std::uint16_t *dst, int alpha_pitch,
                                 int dst_pitch, int width, int height, const std::uint32_t *lut) noexcept;
@@ -58,6 +65,9 @@ void Avx2SpotLightBlendRect(const std::uint8_t *alpha, std::uint16_t *dst, int a
                             int dst_pitch_bytes, int width, int height, std::uint32_t spot_flags,
                             const std::uint32_t *channel_shifts) noexcept;
 void Avx2CopyKey0_8_Span(std::uint8_t *dst, const std::uint8_t *src, int length) noexcept;
+void Avx2CopyKey0_8_Rect(std::uint8_t *first_row, int dest_stride, const std::uint8_t *decoded,
+                         int src_width, const std::uint16_t *row_x0, const std::uint16_t *row_x1,
+                         int src_x, int src_y, int src_w, int src_h, int end_high) noexcept;
 void Avx2PlainKey0_8_RemapSpan(std::uint8_t *dst, const std::uint8_t *src, int length,
                                const std::uint8_t *remap) noexcept;
 void Avx2BitTransXlatAlphaZRead16(std::uint16_t *dst, const unsigned char *src, int length, int z_min,

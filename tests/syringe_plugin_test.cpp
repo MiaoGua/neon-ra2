@@ -824,6 +824,122 @@ void CopyKey0SpanBitExact() {
     }
 }
 
+void Avx2CopyKey0RectBitExact() {
+    constexpr int pitch = 113, rows = 9, guard = 35;
+    constexpr std::uint16_t x0[rows] = {0, 0, 0, pitch, 13, 0, 81, 27, 0};
+    constexpr std::uint16_t x1[rows] = {pitch, pitch, pitch, 0, 79, 3, pitch, 28, pitch};
+    std::array<std::uint8_t, pitch * rows> decoded{};
+    for (int y = 0; y < rows; ++y) {
+        for (int x = x0[y]; x < x1[y]; ++x) {
+            if (y == 1 || x == x0[y] || x + 1 == x1[y] || (x + 3 * y) % 5)
+                decoded[y * pitch + x] = static_cast<std::uint8_t>(1 + (x * 47 + y * 19) % 255);
+        }
+    }
+    auto const original = decoded;
+    for (int width = 1; width <= 97; ++width) {
+        for (int sx : {0, 5, pitch - width}) {
+            constexpr int sy = 1, height = rows - 2;
+            int const stride = width + 17;
+            std::vector<std::uint8_t> actual(2 * guard + stride * height, 0xA5);
+            auto expected = actual;
+            for (int y = 0; y < height; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    auto const v = original[(sy + y) * pitch + sx + x];
+                    if (v) expected[guard + y * stride + x] = v;
+                }
+            }
+            Avx2CopyKey0_8_Rect(actual.data() + guard, stride, decoded.data(), pitch, x0, x1,
+                                sx, sy, width, height, 0);
+            Require(actual == expected && decoded == original, "AVX2 key-zero rect changed pixels, padding or guards");
+        }
+    }
+
+    // The exclusive end of a full-width 65536x1 pose wraps to zero in row_x1.
+    std::vector<std::uint8_t> wide(65536);
+    wide[65503] = 37;
+    wide.back() = 91;
+    constexpr std::uint16_t first = 65503, end = 0;
+    std::array<std::uint8_t, 2 * guard + 37> actual{};
+    actual.fill(0xEA);
+    auto expected = actual;
+    expected[guard + 4] = 37;
+    expected[guard + 36] = 91;
+    Avx2CopyKey0_8_Rect(actual.data() + guard, 37, wide.data(), 65536, &first, &end, 65499, 0, 37, 1, 65536);
+    Require(actual == expected, "AVX2 key-zero rect lost the wrapped row end");
+}
+
+void IsAllZeroTests() {
+    bool const avx2 = CpuHasAvx2();
+    alignas(32) std::array<std::uint8_t, 192> bytes;
+    for (int offset : {32, 35, 63}) {
+        auto *src = bytes.data() + offset;
+        for (int length = 0; length <= 97; ++length) {
+            bytes.fill(0xFF);
+            std::fill_n(src, length, 0);
+            Require(Sse2IsAllZero(src, length), "SSE2 zero check included row padding");
+            if (avx2) Require(Avx2IsAllZero(src, length), "AVX2 zero check included row padding");
+            for (int i = 0; i < length; ++i) {
+                src[i] = static_cast<std::uint8_t>(1u << (i & 7));
+                Require(!Sse2IsAllZero(src, length), "SSE2 zero check missed a single set bit");
+                if (avx2) Require(!Avx2IsAllZero(src, length), "AVX2 zero check missed a single set bit");
+                src[i] = 0;
+            }
+        }
+    }
+}
+
+void Avx2PgiPreFilterTests() {
+    constexpr std::uint32_t dead = 0x1234ABC0u, other = 0x5678ABC0u;
+    alignas(32) std::array<std::uint32_t, 0x700 / 4> obj{};
+    auto check = [&](const char *name, auto filter, unsigned offset, std::uint32_t value) {
+        obj[offset / 4] = value;
+        bool const hit = filter();
+        obj[offset / 4] = 0;
+        if (!hit) {
+            char message[112];
+            std::snprintf(message, sizeof(message), "%s PGI skipped field 0x%X", name, offset);
+            throw std::runtime_error(message);
+        }
+    };
+    for (int leaf : {0, 1, 2}) {
+        auto foot = [&] { return Avx2PgiMayReferenceFoot(obj.data(), dead, 1, leaf); };
+        Require(!foot(), "empty Foot PGI did not skip");
+        for (unsigned off : techno_detach_ptr_offsets) check("Techno", foot, off, dead);
+        for (unsigned off : {0x30u, 0x34u, 0x88u, 0x5A4u, 0x5A8u, 0x5C8u, 0x5CCu, 0x5D4u, 0x5D8u})
+            check("Foot", foot, off, dead);
+        for (unsigned i = 0; i < 8; ++i) check("Foot particle", foot, 0x304u + 4 * i, dead);
+        check("Foot type", foot, leaf == 0 ? 0x6C0u : 0x6C4u, dead);
+        if (leaf == 1) check("Unit following", foot, 0x6C8u, dead);
+        check("Disguised", foot, 0x1D8, 1);
+        check("Passenger", foot, 0x118, other);
+        for (unsigned off : {0x274u, 0x294u, 0x2BCu, 0x2D0u, 0x694u}) check("Sub-manager", foot, off, other);
+        obj[0x2B4 / 4] = other;
+        Require(!foot(), "Foot PGI matched only half a pointer");
+        obj[0x2B4 / 4] = dead;
+        Require(Avx2PgiMayReferenceFoot(obj.data(), dead, 0, leaf), "temporary PGI missed a target");
+        obj[0x2B4 / 4] = 0;
+#ifdef _M_IX86
+        std::array<std::uint32_t, 9> refs{};
+        refs.back() = dead;
+        for (unsigned off : {0xE0u, 0x458u, 0x470u, 0x588u, 0x5ACu}) {
+            unsigned const count = off + (off == 0xE0u ? 8u : 0x10u);
+            obj[(off + 4) / 4] = reinterpret_cast<std::uintptr_t>(refs.data());
+            check("Foot vector", foot, count, static_cast<std::uint32_t>(refs.size()));
+            obj[(off + 4) / 4] = 0;
+        }
+#endif
+    }
+    auto anim = [&] { return Avx2PgiMayReferenceAnim(obj.data(), dead); };
+    auto foot_anim = [&] { return Avx2PgiMayReferenceFootAnim(obj.data(), dead); };
+    auto foot_bullet = [&] { return Avx2PgiMayReferenceFootBullet(obj.data(), dead); };
+    Require(!anim() && !foot_anim() && !foot_bullet(), "empty specialized PGI did not skip");
+    for (unsigned off : {0x30u, 0x34u, 0x88u, 0xC8u, 0xCCu, 0x17Cu, 0x180u}) check("Anim", anim, off, dead);
+    for (unsigned off : {0x88u, 0x12Cu, 0x130u, 0x1D4u, 0x2C8u}) check("Foot anim", foot_anim, off, dead);
+    for (unsigned i = 0; i < 8; ++i) check("Foot particle", foot_anim, 0x304u + 4 * i, dead);
+    for (unsigned off : {0x218u, 0x2B4u, 0x2B8u, 0x5A4u, 0x5A8u, 0x5C8u, 0x5CCu})
+        check("Foot bullet", foot_bullet, off, dead);
+}
+
 void Avx2RemapBitExact() {
     std::array<std::uint8_t, 256> remap{};
     for (unsigned i = 0; i < remap.size(); ++i) remap[i] = static_cast<std::uint8_t>(197 * i + 13);
@@ -1628,6 +1744,7 @@ void Avx2AndFastPathTests() {
     InPlaceStubTests();
     ObjectHeightStubTest();
     CopyKey0SpanBitExact();
+    IsAllZeroTests();
     EliteAndRangeTests();
     LocoInterfaceTests();
     RecruitPreFilterTests();
@@ -1676,6 +1793,8 @@ void Avx2AndFastPathTests() {
     SpotLightBitExact();
     CellHeightAndFastMathTests();
     if (CpuHasAvx2()) {
+        Avx2CopyKey0RectBitExact();
+        Avx2PgiPreFilterTests();
         Avx2RemapBitExact();
         Avx2AlphaZReadBitExact();
         Avx2RowsBitExact();
@@ -2408,6 +2527,15 @@ void RegularPathHeapAndScratchTest() {
         seen[idx] = true;
     }
     Require(heap.Empty() && heap.Pop() == -1, "regular heap retained nodes after draining");
+
+    constexpr std::array signed_scores{+0.0f, 12.5f, -1.25f, -0.0f, -9.0f, 0.125f};
+    for (std::uint32_t i = 0; i < signed_scores.size(); ++i) heap.Push(signed_scores[i], i);
+    for (int idx : {4, 2, 3, 0, 5, 1})
+        Require(heap.Pop() == idx, "regular heap lost negative or signed-zero key order");
+    heap.Push(+0.0f, 0);
+    Require(heap.ReplaceOrPop(1, -0.0f) == 1 && heap.Pop() == 0, "negative zero displaced positive zero");
+    heap.Push(-0.0f, 1);
+    Require(heap.ReplaceOrPop(0, +0.0f) == 1 && heap.Pop() == 0, "positive zero preceded negative zero");
 
     heap.Push(3.0f, 17);
     heap.Push(5.0f, 8);
@@ -3766,6 +3894,87 @@ void ParallelBlitQueueBitExact() {
     queue.EndPass();
 }
 
+void BlitQueueTrimAndBands(bool known_bounds) {
+    constexpr int height = 2160, pitch = 96, width = 67, rows = 137, src_pitch = width + 7;
+    constexpr int zp = 103, ap = 109, zn = zp * height, an = ap * height;
+    // After three skipped rows the first horizontal crop wraps Z by six words and alpha by four.
+    int const first_top = known_bounds ? 3 : 0;
+    int const z_origin = known_bounds ? zn - first_top * zp - 5 : zn - 19 * zp - 33;
+    int const a_origin = known_bounds ? an - first_top * ap - 7 : an - 23 * ap - 45;
+    int const left = known_bounds ? 9 : 0, right = known_bounds ? width - 5 : width;
+    std::vector<std::uint16_t> pixels(height * pitch, 0xBEEF), depth(zn), alpha(an), palette(65536);
+    std::array<std::uint16_t, 256> lut{};
+    for (int i = 0; i < zn; ++i) depth[i] = static_cast<std::uint16_t>(i % 7 ? 31000 : 25000);
+    for (int i = 0; i < an; ++i) alpha[i] = static_cast<std::uint16_t>((i * 53) & 255);
+    for (int i = 0; i < 65536; ++i) palette[i] = static_cast<std::uint16_t>(i * 37 + 3);
+    for (int i = 0; i < 256; ++i) lut[i] = static_cast<std::uint16_t>(i << 8);
+    auto expected = pixels, expected_z = depth;
+    auto const initial_a = alpha;
+    std::vector<std::uint8_t> src(rows * src_pitch, 0xEF);
+    auto *base = reinterpret_cast<unsigned char *>(pixels.data());
+    ParallelBlitQueue queue;
+    queue.BeginPass(base, height, pitch * 2);
+    BlitCmd cmd;
+    cmd.width = width;
+    cmd.height = rows;
+    cmd.dstride = pitch * 2;
+    cmd.use_z = cmd.use_alpha = true;
+    cmd.z_pitch = zp;
+    cmd.a_pitch = ap;
+    cmd.z_end = reinterpret_cast<std::uintptr_t>(depth.data() + zn);
+    cmd.a_end = reinterpret_cast<std::uintptr_t>(alpha.data() + an);
+    cmd.z_size = zn * sizeof(std::uint16_t);
+    cmd.a_size = an * sizeof(std::uint16_t);
+    cmd.xlat = palette.data();
+    cmd.aLUT = lut.data();
+    cmd.z_den = 3;
+    cmd.z_num = 7;
+    for (int i = 0; i < 120; ++i) {
+        int const position = (37 * i) % 120;
+        int const y = 17 * position, x = 2 + (11 * i) % 21;
+        int const top = position == 0 ? first_top : (position == 1 ? 16 : 3 + i % 9);
+        int const bottom = position == 119 ? rows : (position == 1 ? 17 : rows - 2 - i % 7);
+        bool const write = i % 3 == 0;
+        cmd.op = write ? BlitOp::BitTransXlatAlphaZReadWrite : BlitOp::BitTransXlatAlphaZRead;
+        cmd.y0 = y;
+        cmd.dbuffer = base + 2 * (y * pitch + x);
+        cmd.zb = depth.data() + (z_origin + y * zp + x) % zn;
+        cmd.ab = alpha.data() + (a_origin + y * ap + x) % an;
+        cmd.current_z = 30000 - 17 * i;
+        cmd.z_frac = i % 7;
+        cmd.z_inc = (i & 1) ? 2 : -1;
+        for (int r = 0; r < rows; ++r) {
+            int const z = cmd.current_z + (cmd.z_frac + r * cmd.z_den) / cmd.z_num * cmd.z_inc;
+            for (int c = 0; c < width; ++c) {
+                auto &v = src[r * src_pitch + c];
+                v = r < top || r >= bottom || c < left || c >= right || r == 56 || (r + c + i) % 9 == 0
+                    ? 0 : static_cast<std::uint8_t>(1 + (r * 31 + c * 11 + i * 5) % 255);
+                int const zi = (z_origin + (y + r) * zp + x + c) % zn;
+                if (!v || z >= expected_z[zi]) continue;
+                int const ai = (a_origin + (y + r) * ap + x + c) % an;
+                expected[(y + r) * pitch + x + c] = palette[lut[initial_a[ai]] | v];
+                if (write) expected_z[zi] = static_cast<std::uint16_t>(z);
+            }
+        }
+        BoxRect const bounds{left, top, right - left, bottom - top};
+        Require(queue.EnqueueBit(cmd, src.data(), src_pitch, known_bounds ? &bounds : nullptr),
+                "queue rejected an overlapping trimmed sprite");
+    }
+    std::fill(src.begin(), src.end(), 0);
+    Require(queue.EnqueueBit(cmd, src.data(), src_pitch) && queue.HasPending(), "blank sprite disturbed the batch");
+    int bands = 0;
+    MTRuntime::Configure(4, true, false);
+    queue.Flush(4, [&](int n, auto work) {
+        bands = n;
+        MTRuntime::Parallel_For(n, 1, [&](int first, int last, int) { work(first, last); });
+    });
+    MTRuntime::Shutdown();
+    Require(bands == 64 && !queue.HasPending(), "2160-row batch did not dispatch and clear all 64 bands");
+    Require(pixels == expected, "trim or band ordering changed pixels, padding or alpha alignment");
+    Require(depth == expected_z && alpha == initial_a, "trim or band replay changed Z/A ring alignment");
+    queue.EndPass();
+}
+
 void FxOverdrawLimits() {
     FxOverdrawLimiter limiter;
     limiter.BeginFrame();
@@ -3845,6 +4054,7 @@ void BlitQueueScratchGrowth() {
     cmd.dbuffer = reinterpret_cast<unsigned char *>(pixels.data());
     cmd.xlat = palette.data();
     queue.BeginPass(cmd.dbuffer, height, stride);
+    Require(queue.EnqueueBit(cmd, source.data(), width) && !queue.HasPending(), "all-zero sprite queued work");
     for (int block = 0; block < 16; ++block) {
         palette[block + 1] = static_cast<std::uint16_t>(0x7000 + block);
         for (int y = 0; y < height; ++y) source[y * width + block] = static_cast<unsigned char>(block + 1);
@@ -3852,6 +4062,8 @@ void BlitQueueScratchGrowth() {
         for (int y = 0; y < height; ++y) source[y * width + block] = 0;
     }
     cmd.height = cmd.width = 1;
+    Require(queue.EnqueueBit(cmd, source.data(), 1) && queue.HasPending(), "empty sprite needed scratch at capacity");
+    source[0] = 16;
     Require(!queue.EnqueueBit(cmd, source.data(), 1) && queue.HasPending(), "scratch accepted byte 16 MiB + 1");
     auto serial = [](int count, auto work) { work(0, count); };
     queue.Flush(1, serial);
@@ -3860,10 +4072,49 @@ void BlitQueueScratchGrowth() {
             Require(pixels[y * width + block] == palette[block + 1], "scratch growth lost earlier sprite pixels");
         Require(pixels[y * width + 16] == 0xBEEF, "scratch growth changed transparent pixels");
     }
-    source[0] = 16;
     Require(queue.EnqueueBit(cmd, source.data(), 1), "flush did not reset scratch usage");
     queue.Flush(1, serial);
     Require(pixels[0] == palette[16] && pixels[1] == palette[2], "reused scratch replayed stale pixels");
+
+    // Each 1 MiB sprite retains exactly 512 KiB, including its interior transparent rows.
+    constexpr int top = 173, last = top + 511;
+    cmd.width = width;
+    cmd.height = height;
+    source[0] = 0;
+    source[top * width + 17] = 1;
+    source[last * width + width - 1] = 2;
+    for (int i = 0; i < 32; ++i)
+        Require(queue.EnqueueBit(cmd, source.data(), width), "trimmed sprite used more than 512 KiB");
+    cmd.height = cmd.width = 1;
+    source[0] = 3;
+    Require(!queue.EnqueueBit(cmd, source.data(), 1), "trimmed sprites used less than 16 MiB");
+    queue.Flush(1, serial);
+    Require(pixels[top * width + 17] == palette[1] && pixels[last * width + width - 1] == palette[2]
+            && pixels[(top + 1) * width + 17] == 0xBEEF, "empty-row trim shifted the retained rows");
+
+    constexpr BoxRect empty{}, outside{1, 0, 2, 1};
+    Require(queue.EnqueueBit(cmd, source.data(), 1, &empty) && queue.EnqueueBit(cmd, source.data(), 1, &outside)
+            && !queue.HasPending(), "empty or disjoint source bounds queued work");
+    std::fill(source.begin(), source.end(), 0);
+    cmd.op = BlitOp::BitPlainXlat;
+    palette[0] = 0x1357;
+    Require(queue.EnqueueBit(cmd, source.data(), 1, &empty) && queue.HasPending(), "plain zero pixel was cropped");
+    queue.Flush(1, serial);
+    Require(pixels[0] == palette[0], "plain translation ignored index zero with a known empty box");
+
+    // Each clipped box retains exactly 512 x 512 bytes even when all its rows are zero.
+    constexpr BoxRect crops[] = {{512, 512, 600, 600}, {-1, -1, 513, 513}};
+    cmd.op = BlitOp::BitTransXlat;
+    cmd.width = width;
+    cmd.height = height;
+    for (int i = 0; i < 64; ++i)
+        Require(queue.EnqueueBit(cmd, source.data(), width, &crops[i % 2]), "known bounds exceeded cropped scratch");
+    cmd.width = cmd.height = 1;
+    source[0] = 1;
+    Require(!queue.EnqueueBit(cmd, source.data(), 1) && queue.HasPending(), "known boxes were scanned or overtrimmed");
+    queue.Flush(1, serial);
+    Require(pixels[0] == palette[0], "cropped transparent scratch changed the destination");
+    queue.EndPass();
 }
 
 void BlitQueueBounds() {
@@ -4117,6 +4368,90 @@ void IonBlasts() {
     for (int i = 0; i < 256; ++i) Require(!seen.SeenOrInsert(7, i * 4096, 16), "ion collision lost a ripple");
     for (int i = 0; i < 256; ++i) Require(seen.SeenOrInsert(7, i * 4096, 16), "ion duplicate missed");
     Require(!seen.SeenOrInsert(8, 0, 16), "full ion table suppressed a unique ripple");
+}
+
+bool SameBox(const BoxRect &a, const BoxRect &b) {
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+void VoxelSurfaceDirtyTrackerTest() {
+    static_assert(sizeof(VoxelSurfaceDirtyTracker) <= (sizeof(void *) == 4 ? 32 : 40));
+    VoxelSurfaceDirtyTracker dirty;
+    unsigned char buf[80]{}, other[80]{};
+    Require(!dirty.Matches(buf, 10, 8) && SameBox(dirty.DirtyBox(), {}), "cold voxel tracker was dirty");
+    dirty.BeginZeroClear(buf, 10, 8);
+    Require(dirty.Matches(buf, 10, 8) && !dirty.Matches(other, 10, 8) && !dirty.Matches(nullptr, 10, 8)
+            && !dirty.Matches(buf, 9, 8) && !dirty.Matches(buf, 10, 7), "voxel tracker mixed surfaces or extents");
+    Require(dirty.Contains(buf) && dirty.Contains(buf + 79) && !dirty.Contains(buf + 80)
+            && !dirty.Contains(other), "voxel buffer range was not half-open");
+    dirty.Expand(other, 10, 8, {0, 0, 10, 8});
+    dirty.Expand(buf, 9, 8, {0, 0, 9, 8});
+    dirty.Expand(buf, 10, 8, {2, 1, 0, 4});
+    Require(dirty.x0 == 10 && dirty.y0 == 8 && !dirty.x1 && !dirty.y1 && SameBox(dirty.DirtyBox(), {}),
+            "invalid draw changed a clean voxel surface");
+    dirty.Expand(buf, 10, 8, {3, 2, 2, 1});
+    dirty.Expand(buf, 10, 8, {5, 4, 3, 2});
+    dirty.Expand(buf, 10, 8, {-10, 0, 2, 8});
+    dirty.Invalidate(other);
+    Require(SameBox(dirty.DirtyBox(), {3, 2, 5, 4}), "voxel union lost its tight half-open bounds");
+    dirty.Expand(buf, 10, 8, {-2, 5, 3, 8});
+    Require(SameBox(dirty.DirtyBox(), {0, 2, 8, 6}), "voxel union escaped the left or bottom edge");
+    dirty.Expand(buf, 10, 8, {9, -3, 9, 6});
+    Require(SameBox(dirty.DirtyBox(), {0, 0, 10, 8}), "voxel union escaped the top or right edge");
+    dirty.Invalidate(buf);
+    dirty.Expand(buf, 10, 8, {2, 2, 1, 1});
+    Require(!dirty.valid && !dirty.Contains(buf) && SameBox(dirty.DirtyBox(), {}), "invalidated bounds revived");
+    dirty.BeginZeroClear(other, 8, 10);
+    Require(dirty.Matches(other, 8, 10) && SameBox(dirty.DirtyBox(), {}), "new clear retained old voxel bounds");
+    dirty.Invalidate();
+    Require(!dirty.valid, "global invalidation kept a voxel surface");
+}
+
+void VoxelDrawnBoundsTest() {
+    constexpr unsigned char packed[] = {
+        4, 0, 0, 10,
+        7, 0, 0, 1, 7, 0, 8,
+        10, 0, 0, 4, 1, 2, 3, 4, 0, 2,
+        4, 0, 0, 10,
+        8, 0, 0, 3, 5, 6, 0, 5,
+        7, 0, 0, 8, 9, 0, 1,
+        4, 0, 0, 10
+    };
+    VoxelPoseCache cache;
+    std::array<unsigned char, 18 * 14> surface{};
+    std::array<unsigned char, 256> palette{};
+    for (int i = 0; i < 256; ++i) palette[i] = static_cast<unsigned char>(i);
+    auto check = [&](BoxRect clip, int dx, int dy, BoxRect expected, bool success = true) {
+        BoxRect drawn{7, 8, 9, 10};
+        surface.fill(0xEE);
+        Require(cache.TryBlit(surface.data(), 16, 14, 18, clip, {dx, dy, 10, 7}, packed,
+                              packed + sizeof(packed), palette.data(), &drawn) == success,
+                "unexpected voxel bounds draw result");
+        Require(SameBox(drawn, expected), "voxel bounds included empty spans or lost a clip offset");
+        if (!expected.Valid())
+            Require(std::ranges::all_of(surface, [](auto v) { return v == 0xEE; }), "empty voxel wrote pixels");
+    };
+    for (bool zero_free : {true, false}) {
+        cache.Reset();
+        palette[9] = zero_free ? 9 : 0;
+        check({2, 1, 14, 11}, 1, 2, {4, 4, 8, 5});
+        Require(surface[8 * 18 + 11] == palette[9], "voxel bounds lost a literal translated to zero");
+        check({4, 3, 5, 5}, -2, -1, {5, 4, 4, 3});
+        check({4, 2, 2, 2}, -2, -1, {});
+        check({2, 2, 3, 3}, 3, 1, {});
+        check({-1, 0, 10, 7}, 0, 0, {}, false);
+    }
+
+    std::vector<unsigned char> wide{0, 0};
+    for (int i = 0; i < 257; ++i) wide.insert(wide.end(), {0, 255});
+    wide.push_back(17);
+    auto const bytes = static_cast<std::uint16_t>(wide.size());
+    std::memcpy(wide.data(), &bytes, sizeof(bytes));
+    BoxRect drawn;
+    Require(cache.TryBlit(surface.data(), 16, 14, 18, {2, 3, 6, 1}, {-65530, 0, 65536, 1},
+                          wide.data(), wide.data() + wide.size(), palette.data(), &drawn)
+            && SameBox(drawn, {7, 3, 1, 1}) && surface[3 * 18 + 7] == 17,
+            "voxel bounds lost the wrapped exclusive end of a 65536-pixel row");
 }
 
 void VoxelPoseRemapTest() {
@@ -4753,6 +5088,11 @@ void RetailBenchmark(const fs::path &path) {
         return value;
     };
     Require(word(0x4CAC9Cu) == 0x008650BCu, "retail square root table address differs");
+    constexpr std::uint8_t compare_sort_y[] = {
+        0x56, 0x8B, 0xF1, 0x8B, 0x4C, 0x24, 0x08, 0x57, 0x8B, 0x01, 0xFF, 0x90, 0xB8, 0x00, 0x00, 0x00
+    };
+    Require(std::memcmp(bytes + (0x005F6220u - retail_image_base), compare_sort_y, sizeof(compare_sort_y)) == 0,
+            "retail ObjectClass Sort_Y comparison opening bytes differ");
     static_assert(MISSION_HUNT == 15 && MISSION_ATTACK == 1);
     static_assert(0x39u == (unsigned(THREAT_RANGE) | THREAT_INFANTRY | THREAT_VEHICLES | THREAT_BUILDINGS));
     Require(word(0x007F61ACu) == 0x007414E0u, "UnitClass Approach_Target slot differs");
@@ -5360,8 +5700,12 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         BlitQueueBounds();
         BlitQueueScratchGrowth();
         ParallelBlitQueueBitExact();
+        BlitQueueTrimAndBands(false);
+        BlitQueueTrimAndBands(true);
         FxOverdrawLimits();
         RadarDirtyCells();
+        VoxelSurfaceDirtyTrackerTest();
+        VoxelDrawnBoundsTest();
         VoxelPoseRemapTest();
         VoxelCacheAndSort();
         BulletVoxels();

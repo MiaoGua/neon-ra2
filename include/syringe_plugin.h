@@ -21,6 +21,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <utility>
 #include <vector>
 
 struct SyringeRegisters {
@@ -1362,9 +1363,14 @@ class RegularMinHeap {
 public:
     static constexpr int MaxNodes = 65536;
     struct Item {
-        float score;
+        std::uint32_t key;
         std::uint32_t node_idx;
     };
+
+    static constexpr std::uint32_t FloatOrderKey(float s) noexcept {
+        std::uint32_t const b = std::bit_cast<std::uint32_t>(s);
+        return (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
+    }
 
     void Clear() {
         if (items_.empty()) items_.resize(MaxNodes + 1);
@@ -1376,14 +1382,15 @@ public:
     void Push(float score, std::uint32_t idx) {
         if (size_ >= MaxNodes) return;
         if (items_.empty()) Clear();
+        auto const key = FloatOrderKey(score);
         int pos = ++size_;
         while (pos > 1) {
             int const parent = pos / 2;
-            if (!(score < items_[parent].score)) break;
+            if (items_[parent].key <= key) break;
             items_[pos] = items_[parent];
             pos = parent;
         }
-        items_[pos] = {score, idx};
+        items_[pos] = {key, idx};
     }
 
     int Pop() {
@@ -1396,9 +1403,10 @@ public:
 
     int ReplaceOrPop(int candidate_idx, float candidate_score) {
         if (candidate_idx < 0) return Pop();
-        if (Empty() || candidate_score < items_[1].score) return candidate_idx;
+        auto const key = FloatOrderKey(candidate_score);
+        if (Empty() || key < items_[1].key) return candidate_idx;
         int const result = static_cast<int>(items_[1].node_idx);
-        SiftDown({candidate_score, static_cast<std::uint32_t>(candidate_idx)});
+        SiftDown({key, static_cast<std::uint32_t>(candidate_idx)});
         return result;
     }
 
@@ -1410,8 +1418,8 @@ private:
         int pos = 1;
         while (pos * 2 <= size_) {
             int child = pos * 2;
-            if (child < size_ && !(items_[child].score <= items_[child + 1].score)) ++child;
-            if (!(items_[child].score < item.score)) break;
+            if (child < size_ && items_[child + 1].key < items_[child].key) ++child;
+            if (item.key <= items_[child].key) break;
             items_[pos] = items_[child];
             pos = child;
         }
@@ -2953,6 +2961,49 @@ inline BoxRect IntersectRect(const BoxRect &bound, const BoxRect &draw) {
     return r;
 }
 
+struct VoxelSurfaceDirtyTracker {
+    const unsigned char *buf = nullptr;
+    int w = 0, h = 0;
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    bool valid = false;
+
+    void Invalidate(const unsigned char *p = nullptr) noexcept {
+        if (!p || p == buf) valid = false;
+    }
+
+    bool Matches(const unsigned char *p, int sw, int sh) const noexcept {
+        return valid && p && p == buf && sw == w && sh == h;
+    }
+
+    bool Contains(const unsigned char *p) const noexcept {
+        auto const base = reinterpret_cast<std::uintptr_t>(buf);
+        auto const addr = reinterpret_cast<std::uintptr_t>(p);
+        return valid && buf && addr >= base && addr - base < std::size_t(w) * h;
+    }
+
+    BoxRect DirtyBox() const noexcept {
+        return valid && x0 < x1 && y0 < y1 ? BoxRect{x0, y0, x1 - x0, y1 - y0} : BoxRect{};
+    }
+
+    void BeginZeroClear(const unsigned char *p, int sw, int sh) noexcept {
+        buf = p;
+        w = x0 = sw;
+        h = y0 = sh;
+        x1 = y1 = 0;
+        valid = true;
+    }
+
+    void Expand(const unsigned char *p, int sw, int sh, const BoxRect &r) noexcept {
+        if (!Matches(p, sw, sh) || !r.Valid()) return;
+        auto const clipped = IntersectRect({0, 0, w, h}, r);
+        if (!clipped.Valid()) return;
+        x0 = std::min(x0, clipped.x);
+        y0 = std::min(y0, clipped.y);
+        x1 = std::max(x1, clipped.x + clipped.width);
+        y1 = std::max(y1, clipped.y + clipped.height);
+    }
+};
+
 // Fill coordinates are relative to the original clip origin, even when it lies outside the surface.
 inline bool BSurfaceFillClip(int surf_w, int surf_h, const BoxRect &cliprect, const BoxRect &fillrect,
                              BoxRect &out_rect) {
@@ -3863,9 +3914,27 @@ struct BlitCmd {
     int current_z = 0, z_frac = 0, z_den = 0, z_num = 0, z_inc = 0;
 };
 
+inline bool Sse2IsAllZero(const std::uint8_t *src, int length) noexcept {
+    __m128i const zero = _mm_setzero_si128();
+    int i = 0;
+    for (; length - i >= 16; i += 16) {
+        __m128i const chunk = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(chunk, zero)) != 0xFFFF) return false;
+    }
+    for (; i < length; ++i) {
+        if (src[i]) return false;
+    }
+    return true;
+}
+
+inline bool RowIsAllZero(const std::uint8_t *src, int length, bool avx2) noexcept {
+    return avx2 ? Avx2IsAllZero(src, length) : Sse2IsAllZero(src, length);
+}
+
 class ParallelBlitQueue {
     static constexpr std::size_t ScratchLimit = 16u * 1024u * 1024u;
     std::vector<BlitCmd> cmds_;
+    std::vector<std::uint32_t> band_cmds_;
     std::unique_ptr<unsigned char[]> scratch_buf_;
     std::size_t scratch_cap_ = 0;
     std::size_t scratch_size_ = 0;
@@ -3996,8 +4065,46 @@ public:
         return true;
     }
 
-    bool EnqueueBit(BlitCmd cmd, const unsigned char *src, int src_stride) {
+    bool EnqueueBit(BlitCmd cmd, const unsigned char *src, int src_stride,
+                    const BoxRect *known_nonzero_src = nullptr) {
         if (!src || cmd.op >= BlitOp::RleTransXlat || !FitsRow(cmd)) return false;
+        if (cmd.op != BlitOp::BitPlainXlat) {
+            BoxRect crop{0, 0, cmd.width, cmd.height};
+            if (known_nonzero_src) {
+                crop = IntersectRect(crop, *known_nonzero_src);
+                if (!crop.Valid()) return true;
+            } else {
+                bool const avx2 = CpuHasAvx2();
+                int top = 0;
+                while (top < cmd.height && RowIsAllZero(src + std::ptrdiff_t(top) * src_stride, cmd.width, avx2))
+                    ++top;
+                if (top == cmd.height) return true;
+                int bottom = cmd.height;
+                while (bottom > top && RowIsAllZero(src + std::ptrdiff_t(bottom - 1) * src_stride, cmd.width, avx2))
+                    --bottom;
+                crop.y = top;
+                crop.height = bottom - top;
+            }
+
+            // Skipped rows advance both rings and the depth gradient at the original pitch.
+            cmd.sbuffer = src;
+            cmd.sstride = src_stride;
+            for (int k = 0; k < crop.y; ++k) Advance(cmd);
+            cmd.y0 += crop.y;
+            src = cmd.sbuffer;
+            if (crop.x > 0) {
+                cmd.dbuffer += std::ptrdiff_t(crop.x) * 2;
+                src += crop.x;
+                auto advance_words = [left = crop.x](blit_detail::Buffer16 ring) {
+                    ring.Advance(left);
+                    return ring.ptr;
+                };
+                if (cmd.zb) cmd.zb = advance_words({cmd.zb, cmd.z_end, cmd.z_size});
+                if (cmd.ab) cmd.ab = advance_words({cmd.ab, cmd.a_end, cmd.a_size});
+            }
+            cmd.width = crop.width;
+            cmd.height = crop.height;
+        }
         auto const width = std::size_t(cmd.width);
         if (std::size_t(cmd.height) > (ScratchLimit - scratch_size_) / width) return false;
         auto const offset = scratch_size_;
@@ -4160,20 +4267,55 @@ public:
             ParallelBlitQueue &queue;
             ~Reset() { queue.Clear(); }
         } reset{*this};
+        constexpr int MaxBands = 64;
         int const span = max_y_ - min_y_;
-        if (cmds_.size() < 24 || workers <= 1 || span < 64 || !IndependentDepthRows()) {
+        auto serial = [&] {
             for (auto const &cmd : cmds_) ExecuteCmdRange(cmd, 0, cmd.height);
-            return;
+        };
+        if (cmds_.size() < 24 || workers <= 1 || span < 64 || cmds_.size() > UINT32_MAX / MaxBands
+            || !IndependentDepthRows()) return serial();
+
+        int const bands = std::min({MaxBands, std::max(1, span / 32)});
+        std::array<int, MaxBands + 1> boundary{};
+        for (int b = 0; b <= bands; ++b)
+            boundary[b] = min_y_ + static_cast<int>(std::int64_t(span) * b / bands);
+        auto band_for_row = [&](int y) {
+            int b = std::clamp(static_cast<int>(std::int64_t(y - min_y_) * bands / span), 0, bands - 1);
+            while (b > 0 && boundary[b] > y) --b;
+            while (b + 1 < bands && boundary[b + 1] <= y) ++b;
+            return b;
+        };
+        auto visit_overlaps = [&](auto visit) {
+            for (std::uint32_t idx = 0; idx < cmds_.size(); ++idx) {
+                auto const &cmd = cmds_[idx];
+                int const b_first = band_for_row(cmd.y0);
+                int const end = cmd.y0 + cmd.height;
+                int const b_last = end <= boundary[b_first + 1] ? b_first : band_for_row(end - 1);
+                for (int b = b_first; b <= b_last; ++b) visit(b, idx);
+            }
+        };
+
+        std::array<std::uint32_t, MaxBands + 1> offsets{};
+        visit_overlaps([&](int b, std::uint32_t) { ++offsets[b + 1]; });
+        for (int b = 0; b < bands; ++b) offsets[b + 1] += offsets[b];
+        if (band_cmds_.size() < offsets[bands]) {
+            try {
+                band_cmds_.resize(offsets[bands]);
+            } catch (...) {
+                return serial();
+            }
         }
-        int const bands = std::min({workers * 2, 16, std::max(1, span / 32)});
-        auto boundary = [&](int b) { return min_y_ + static_cast<int>(std::int64_t(span) * b / bands); };
+        auto cursor = offsets;
+        visit_overlaps([&](int b, std::uint32_t idx) { band_cmds_[cursor[b]++] = idx; });
+
         parallel(bands, [&](int b0, int b1) {
             for (int b = b0; b < b1; ++b) {
-                int const by0 = boundary(b), by1 = boundary(b + 1);
-                for (auto const &cmd : cmds_) {
+                int const by0 = boundary[b], by1 = boundary[b + 1];
+                for (auto i = offsets[b]; i < offsets[b + 1]; ++i) {
+                    auto const &cmd = cmds_[band_cmds_[i]];
                     int const first = std::max(0, by0 - cmd.y0);
                     int const last = std::min(cmd.height, by1 - cmd.y0);
-                    if (first < last) ExecuteCmdRange(cmd, first, last);
+                    ExecuteCmdRange(cmd, first, last);
                 }
             }
         });
@@ -4948,7 +5090,8 @@ public:
     bool TryBlit(unsigned char *dest_base, int dest_w, int dest_h, int dest_stride,
                  const BoxRect &clip, const BoxRect &destination,
                  const unsigned char *packed, const unsigned char *arena_end,
-                 const unsigned char *translator) {
+                 const unsigned char *translator, BoxRect *out_drawn = nullptr) {
+        if (out_drawn) *out_drawn = {};
         if (!dest_base || !translator || !packed || dest_w <= 0 || dest_h <= 0 || dest_stride < dest_w) return false;
         if (clip.x < 0 || clip.y < 0 || !clip.Valid()
             || clip.width > dest_w - clip.x || clip.height > dest_h - clip.y) return false;
@@ -4967,13 +5110,37 @@ public:
         bool const avx2 = CpuHasAvx2();
         // Only a 65536x1 pose can wrap a nonempty exclusive end to zero.
         int const end_high = bounds.width == 65536 && pose->decoded.back() ? 65536 : 0;
+        auto row_span = [&](int sy) {
+            return std::pair{std::max<int>(source.x, pose->row_x0[sy]),
+                             std::min<int>(source.x + source.width, pose->row_x1[sy] + end_high)};
+        };
+        if (out_drawn) {
+            int min_x = source.x + source.width, max_x = source.x;
+            int min_y = source.height, max_y = 0;
+            for (int y = 0; y < source.height; ++y) {
+                auto const [x0, x1] = row_span(source.y + y);
+                if (x0 >= x1) continue;
+                min_x = std::min(min_x, x0);
+                max_x = std::max(max_x, x1);
+                min_y = std::min(min_y, y);
+                max_y = y + 1;
+            }
+            if (min_x >= max_x || min_y >= max_y) return true;
+            *out_drawn = {clip.x + draw.x + (min_x - source.x), clip.y + draw.y + min_y,
+                          max_x - min_x, max_y - min_y};
+        }
         auto *const first_row = dest_base
             + static_cast<std::size_t>(clip.y + draw.y) * static_cast<std::size_t>(dest_stride)
             + static_cast<std::size_t>(clip.x + draw.x);
+        if (zero_free && avx2) {
+            Avx2CopyKey0_8_Rect(first_row, dest_stride, pose->decoded.data(), bounds.width,
+                               pose->row_x0.data(), pose->row_x1.data(), source.x, source.y,
+                               source.width, source.height, end_high);
+            return true;
+        }
         for (int y = 0; y < source.height; ++y) {
             int const sy = source.y + y;
-            int const x0 = std::max<int>(source.x, pose->row_x0[sy]);
-            int const x1 = std::min<int>(source.x + source.width, pose->row_x1[sy] + end_high);
+            auto const [x0, x1] = row_span(sy);
             if (x0 >= x1) continue;
 
             int const span_len = x1 - x0;
@@ -4981,8 +5148,7 @@ public:
             auto *__restrict dst_row = out + (x0 - source.x);
             auto const *__restrict src_row = pose->decoded.data() + std::size_t(sy) * bounds.width + x0;
             if (zero_free) {
-                if (avx2) Avx2CopyKey0_8_Span(dst_row, src_row, span_len);
-                else Sse2CopyKey0_8_Span(dst_row, src_row, span_len);
+                Sse2CopyKey0_8_Span(dst_row, src_row, span_len);
                 continue;
             }
             if (avx2) {

@@ -79,6 +79,34 @@ void Avx2FillRow16(unsigned char *dst, int count, std::uint16_t value) noexcept 
     _mm256_zeroupper();
 }
 
+bool Avx2IsAllZero(const std::uint8_t *src, int length) noexcept {
+    int i = 0;
+    for (; length - i >= 32; i += 32) {
+        __m256i const v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
+        if (!_mm256_testz_si256(v, v)) {
+            _mm256_zeroupper();
+            return false;
+        }
+    }
+    if (length - i >= 16) {
+        __m128i const v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i));
+        if (!_mm_testz_si128(v, v)) {
+            _mm256_zeroupper();
+            return false;
+        }
+        i += 16;
+    }
+    std::uint32_t tail = 0;
+    for (; length - i >= 4; i += 4) {
+        std::uint32_t word;
+        std::memcpy(&word, src + i, sizeof(word));
+        tail |= word;
+    }
+    for (; i < length; ++i) tail |= src[i];
+    _mm256_zeroupper();
+    return tail == 0;
+}
+
 int Avx2FindPtr32(const std::uint32_t *items, int count, std::uint32_t target) noexcept {
     __m256i const needle = _mm256_set1_epi32(static_cast<int>(target));
     int i = 0;
@@ -112,6 +140,142 @@ int Avx2FindPtr32(const std::uint32_t *items, int count, std::uint32_t target) n
     while (i < count && items[i] != target) ++i;
     _mm256_zeroupper();
     return i < count ? i : -1;
+}
+
+namespace {
+
+// YR 1.001 / Ares 3.0 fields use the 32-bit game layout even on a 64-bit test host.
+struct PgiFields {
+    const std::uint8_t *s;
+
+    std::uint32_t u32(int offset) const noexcept {
+        std::uint32_t value;
+        std::memcpy(&value, s + offset, sizeof(value));
+        return value;
+    }
+
+    std::int32_t i32(int offset) const noexcept {
+        return static_cast<std::int32_t>(u32(offset));
+    }
+
+    bool ScanItems(int items_offset, int count, int limit, std::uint32_t d) const noexcept {
+        if (count <= 0) return false;
+        if (count > limit) return true;
+#if defined(_M_IX86)
+        const std::uint32_t *items;
+        std::memcpy(&items, s + items_offset, sizeof(items));
+        if (!items) return true;
+        for (int i = 0; i < count; ++i) {
+            if (items[i] == d) return true;
+        }
+        return false;
+#else
+        // A nonempty array cannot be ruled out without following a 32-bit game pointer.
+        (void)items_offset;
+        (void)d;
+        return true;
+#endif
+    }
+
+    bool ScanEmbeddedDvc(int offset, std::uint32_t d) const noexcept {
+        return ScanItems(offset + 0x04, i32(offset + 0x10), 64, d);
+    }
+};
+
+}
+
+bool Avx2PgiMayReferenceFoot(const void *self, std::uintptr_t dead_ptr, std::uint8_t removed, int leaf_kind) noexcept {
+    auto const *s = static_cast<const std::uint8_t *>(self);
+    PgiFields const f{s};
+    if (!self || !dead_ptr || reinterpret_cast<std::uintptr_t>(self) == dead_ptr ||
+        static_cast<unsigned>(leaf_kind) > 2u || s[0x1D8] != 0 || (removed && f.u32(0x118) != 0) ||
+        (f.u32(0x274) | f.u32(0x294) | f.u32(0x2BC) | f.u32(0x2D0) | f.u32(0x694)) != 0) {
+        _mm256_zeroupper();
+        return true;
+    }
+
+    std::uint32_t const d = static_cast<std::uint32_t>(dead_ptr);
+    __m256i const needle = _mm256_set1_epi32(static_cast<int>(d));
+    __m256i const a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s + 0x2A8));
+    __m256i const b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s + 0x2C8));
+    __m256i const c = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s + 0x304));
+    __m256i const e = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s + 0x5BC));
+    __m256i const ab = _mm256_or_si256(_mm256_cmpeq_epi32(needle, a), _mm256_cmpeq_epi32(needle, b));
+    __m256i const ce = _mm256_or_si256(_mm256_cmpeq_epi32(needle, c), _mm256_cmpeq_epi32(needle, e));
+    __m256i hits = _mm256_or_si256(ab, ce);
+
+    __m256i const refs0 = _mm256_setr_epi32(f.i32(0x30), f.i32(0x34), f.i32(0x88), f.i32(0x11C),
+                                            f.i32(0x12C), f.i32(0x130), f.i32(0x1CC), f.i32(0x1D0));
+    hits = _mm256_or_si256(hits, _mm256_cmpeq_epi32(needle, refs0));
+    __m256i const refs1 = _mm256_setr_epi32(f.i32(0x1D4), f.i32(0x218), f.i32(0x21C), f.i32(0x278),
+                                            f.i32(0x324), f.i32(0x428), f.i32(0x434), f.i32(0x500));
+    hits = _mm256_or_si256(hits, _mm256_cmpeq_epi32(needle, refs1));
+    int const leaf1 = f.i32(leaf_kind == 0 ? 0x6C0 : 0x6C4);
+    int const leaf2 = leaf_kind == 0 ? 0 : f.i32(leaf_kind == 1 ? 0x6C8 : 0x6CC);
+    __m256i const refs2 = _mm256_setr_epi32(f.i32(0x5A4), f.i32(0x5A8), leaf1, leaf2, 0, 0, 0, 0);
+    hits = _mm256_or_si256(hits, _mm256_cmpeq_epi32(needle, refs2));
+    bool const hit = !_mm256_testz_si256(hits, hits);
+    _mm256_zeroupper();
+    if (hit) return true;
+
+    if (f.ScanItems(0xE4, f.i32(0xE8), 16, d)) return true;
+    if ((f.u32(0x468) | f.u32(0x480) | f.u32(0x5BC) | f.u32(0x598)) == 0) return false;
+    return f.ScanEmbeddedDvc(0x458, d) || f.ScanEmbeddedDvc(0x470, d) ||
+           f.ScanEmbeddedDvc(0x5AC, d) || f.ScanEmbeddedDvc(0x588, d);
+}
+
+bool Avx2PgiMayReferenceAnim(const void *self, std::uintptr_t dead_ptr) noexcept {
+    if (!self) {
+        _mm256_zeroupper();
+        return true;
+    }
+    PgiFields const f{static_cast<const std::uint8_t *>(self)};
+    __m256i const needle = _mm256_set1_epi32(static_cast<int>(dead_ptr));
+    int const last = f.i32(0x180);
+    __m256i const refs = _mm256_setr_epi32(f.i32(0x30), f.i32(0x34), f.i32(0x88), f.i32(0xC8),
+                                           f.i32(0xCC), f.i32(0x17C), last, last);
+    __m256i const hits = _mm256_cmpeq_epi32(needle, refs);
+    bool const hit = !_mm256_testz_si256(hits, hits);
+    _mm256_zeroupper();
+    return hit;
+}
+
+bool Avx2PgiMayReferenceFootAnim(const void *self, std::uintptr_t dead_ptr) noexcept {
+    if (!self) {
+        _mm256_zeroupper();
+        return true;
+    }
+    auto const *s = static_cast<const std::uint8_t *>(self);
+    PgiFields const f{s};
+    __m256i const needle = _mm256_set1_epi32(static_cast<int>(dead_ptr));
+    __m256i const refs = _mm256_setr_epi32(f.i32(0x30), f.i32(0x34), f.i32(0x88), f.i32(0x12C),
+                                           f.i32(0x130), f.i32(0x1D4), f.i32(0x2C8), f.i32(0x324));
+    __m256i const particles = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s + 0x304));
+    __m256i const hits = _mm256_or_si256(_mm256_cmpeq_epi32(needle, refs), _mm256_cmpeq_epi32(needle, particles));
+    bool const hit = !_mm256_testz_si256(hits, hits);
+    _mm256_zeroupper();
+    return hit;
+}
+
+bool Avx2PgiMayReferenceFootBullet(const void *self, std::uintptr_t dead_ptr) noexcept {
+    auto const *s = static_cast<const std::uint8_t *>(self);
+    PgiFields const f{s};
+    std::uint32_t const d = static_cast<std::uint32_t>(dead_ptr);
+    if (!self || f.u32(0x30) == d || f.u32(0x34) == d || f.u32(0x218) == d ||
+        (f.u32(0x294) | f.u32(0x2D0)) != 0) {
+        _mm256_zeroupper();
+        return true;
+    }
+    __m256i const needle = _mm256_set1_epi32(static_cast<int>(d));
+    __m256i const a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s + 0x2A8));
+    __m256i const b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s + 0x2C8));
+    __m256i const c = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(s + 0x5BC));
+    __m256i const ab = _mm256_or_si256(_mm256_cmpeq_epi32(needle, a), _mm256_cmpeq_epi32(needle, b));
+    __m256i const hits = _mm256_or_si256(ab, _mm256_cmpeq_epi32(needle, c));
+    bool const hit = !_mm256_testz_si256(hits, hits);
+    _mm256_zeroupper();
+    if (hit || f.u32(0x5A4) == d || f.u32(0x5A8) == d) return true;
+    return f.ScanEmbeddedDvc(0x470, d) || f.ScanEmbeddedDvc(0x5AC, d);
 }
 
 void __cdecl Avx2AlphaLightRect(const std::uint8_t *alpha, std::uint16_t *dst, int alpha_pitch,
@@ -291,25 +455,23 @@ void Avx2SpotLightBlendRect(const std::uint8_t *alpha, std::uint16_t *dst, int a
     _mm256_zeroupper();
 }
 
-void Avx2CopyKey0_8_Span(std::uint8_t *dst, const std::uint8_t *src, int length) noexcept {
-    if (!dst || !src || length <= 0) {
-        _mm256_zeroupper();
-        return;
-    }
-    __m256i const zero = _mm256_setzero_si256();
+namespace {
+
+__forceinline void CopyKey0_8_SpanCore(std::uint8_t *dst, const std::uint8_t *src, int length,
+                                       __m256i zero256) noexcept {
     int i = 0;
     for (; length - i >= 32; i += 32) {
         __m256i const v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
         if (_mm256_testz_si256(v, v)) continue;
-        __m256i const zmask = _mm256_cmpeq_epi8(v, zero);
+        __m256i const zmask = _mm256_cmpeq_epi8(v, zero256);
         auto *d = reinterpret_cast<__m256i *>(dst + i);
         __m256i const old = _mm256_loadu_si256(d);
         _mm256_storeu_si256(d, _mm256_blendv_epi8(v, old, zmask));
     }
+    __m128i const zero128 = _mm256_castsi256_si128(zero256);
     if (length - i >= 16) {
         __m128i const v16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i));
         if (!_mm_testz_si128(v16, v16)) {
-            __m128i const zero128 = _mm256_castsi256_si128(zero);
             __m128i const zmask = _mm_cmpeq_epi8(v16, zero128);
             auto *d = reinterpret_cast<__m128i *>(dst + i);
             __m128i const old = _mm_loadu_si128(d);
@@ -317,8 +479,52 @@ void Avx2CopyKey0_8_Span(std::uint8_t *dst, const std::uint8_t *src, int length)
         }
         i += 16;
     }
+    if (length - i >= 8) {
+        __m128i const v8 = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(src + i));
+        __m128i const zmask = _mm_cmpeq_epi8(v8, zero128);
+        auto *d = reinterpret_cast<__m128i *>(dst + i);
+        __m128i const old = _mm_loadl_epi64(d);
+        _mm_storel_epi64(d, _mm_blendv_epi8(v8, old, zmask));
+        i += 8;
+    }
+    if (length - i >= 4) {
+        std::uint32_t sv, dv;
+        std::memcpy(&sv, src + i, sizeof(sv));
+        std::memcpy(&dv, dst + i, sizeof(dv));
+        __m128i const v4 = _mm_cvtsi32_si128(static_cast<int>(sv));
+        __m128i const old = _mm_cvtsi32_si128(static_cast<int>(dv));
+        __m128i const zmask = _mm_cmpeq_epi8(v4, zero128);
+        dv = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_blendv_epi8(v4, old, zmask)));
+        std::memcpy(dst + i, &dv, sizeof(dv));
+        i += 4;
+    }
     for (; i < length; ++i) {
-        if (src[i]) dst[i] = src[i];
+        std::uint8_t const px = src[i];
+        dst[i] = px ? px : dst[i];
+    }
+}
+
+}
+
+void Avx2CopyKey0_8_Span(std::uint8_t *dst, const std::uint8_t *src, int length) noexcept {
+    if (dst && src && length > 0) CopyKey0_8_SpanCore(dst, src, length, _mm256_setzero_si256());
+    _mm256_zeroupper();
+}
+
+void Avx2CopyKey0_8_Rect(std::uint8_t *first_row, int dest_stride, const std::uint8_t *decoded,
+                         int src_width, const std::uint16_t *row_x0, const std::uint16_t *row_x1,
+                         int src_x, int src_y, int src_w, int src_h, int end_high) noexcept {
+    if (first_row && decoded && row_x0 && row_x1 && src_w > 0) {
+        __m256i const zero256 = _mm256_setzero_si256();
+        for (int y = 0; y < src_h; ++y) {
+            int const sy = src_y + y;
+            int const x0 = std::max<int>(src_x, row_x0[sy]);
+            int const x1 = std::min<int>(src_x + src_w, row_x1[sy] + end_high);
+            if (x0 < x1) {
+                CopyKey0_8_SpanCore(first_row + std::size_t(y) * dest_stride + (x0 - src_x),
+                                    decoded + std::size_t(sy) * src_width + x0, x1 - x0, zero256);
+            }
+        }
     }
     _mm256_zeroupper();
 }

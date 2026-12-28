@@ -286,6 +286,7 @@ static thread_local GroundTileCache g_TileCache;
 static thread_local int g_TileCacheLastFrame = -1;
 static thread_local bool g_GroundBusy = false;
 static thread_local ParallelBlitQueue g_BlitQueue;
+static thread_local VoxelSurfaceDirtyTracker g_VoxelDirty;
 static thread_local FxOverdrawLimiter g_FxDedup;
 static thread_local RadarDirtyDeduper g_RadarDedup;
 
@@ -296,6 +297,13 @@ void FlushBlitQueue() {
     g_BlitQueue.Flush(workers, [](int n, auto work) {
         MTRuntime::Parallel_For(n, 1, [&](int b0, int b1, int) { work(b0, b1); });
     });
+}
+
+void InvalidateVoxelDestination(Address surf) {
+    if (!g_VoxelDirty.valid || !surf) return;
+    Address const vt = Read<Address>(surf);
+    if (vt != 0x007E2070u && vt != 0x007E85D4u) return;
+    if (auto const *buf = Read<const unsigned char *>(surf, 0x14u)) g_VoxelDirty.Invalidate(buf);
 }
 
 void FlushIfTarget(Address surf) {
@@ -386,6 +394,19 @@ std::uint32_t Fnv1aRanges(std::initializer_list<std::pair<Address, Address>> ran
     for (auto const &[lo, hi] : ranges) {
         if (hi < lo || !ReadableSpan(lo, hi - lo)) return 0;
         h = Fnv1aSpan(reinterpret_cast<const std::uint8_t *>(lo), hi - lo, h);
+    }
+    return h;
+}
+
+std::uint32_t Fnv1aRangesMasked(std::initializer_list<std::pair<Address, Address>> ranges,
+                                std::initializer_list<std::pair<Address, Address>> skips) {
+    std::uint32_t h = 0x811C9DC5u;
+    for (auto const &[lo, hi] : ranges) {
+        if (hi < lo || !ReadableSpan(lo, hi - lo)) return 0;
+        for (Address va = lo; va < hi; ++va) {
+            if (std::ranges::any_of(skips, [va](auto s) { return s.first <= va && va < s.second; })) continue;
+            h = (h ^ Read<std::uint8_t>(va)) * 0x01000193u;
+        }
     }
     return h;
 }
@@ -680,12 +701,25 @@ unsigned char __fastcall FastBSurfaceFillRect(Address self, void *, const BoxRec
     int const w = Read<int>(self, 4), h = Read<int>(self, 8), bpp = Read<int>(self, 0x10);
     auto *buf = Read<unsigned char *>(self, 0x14);
     FlushIfPointer(buf);
+    bool const zero_clear = bpp == 1 && color == 0;
+    if (buf == g_VoxelDirty.buf && (!zero_clear || w != g_VoxelDirty.w || h != g_VoxelDirty.h))
+        g_VoxelDirty.Invalidate(buf);
     if (bpp != 1 && bpp != 2) return retail(self, cliprect, fillrect, color);
     BoxRect rect{};
     if (!BSurfaceFillClip(w, h, *cliprect, *fillrect, rect)) return 0;
     if (!buf || w > INT32_MAX / bpp || std::uint64_t(w) * h * bpp > UINTPTR_MAX - reinterpret_cast<Address>(buf))
         return 0;
 
+    BoxRect const orig_rect = rect;
+    if (zero_clear && g_VoxelDirty.Matches(buf, w, h)
+        && rect.x <= g_VoxelDirty.x0 && rect.y <= g_VoxelDirty.y0
+        && rect.x + rect.width >= g_VoxelDirty.x1 && rect.y + rect.height >= g_VoxelDirty.y1) {
+        rect = g_VoxelDirty.DirtyBox();
+        if (!rect.Valid()) {
+            g_VoxelDirty.BeginZeroClear(buf, w, h);
+            return 1;
+        }
+    }
     int const pitch = w * bpp;
     auto *start = buf + std::size_t(rect.y) * pitch + std::size_t(rect.x) * bpp;
     bool const full_width = rect.width == w;
@@ -703,6 +737,8 @@ unsigned char __fastcall FastBSurfaceFillRect(Address self, void *, const BoxRec
             else FillRow16(row, static_cast<int>(pixels), value);
         }
     }
+    if (zero_clear && orig_rect.x == 0 && orig_rect.y == 0 && orig_rect.width == w && orig_rect.height == h)
+        g_VoxelDirty.BeginZeroClear(buf, w, h);
     return 1;
 }
 
@@ -1159,8 +1195,82 @@ std::uint8_t __fastcall FastDriveStartOfMove(void *loco_ptr, void *, std::uint8_
 
 Address __fastcall FastUnitApproachTarget(Address self, void *, std::uint8_t force);
 Address __fastcall FastInfantryApproachTarget(Address self, void *, std::uint8_t force);
+std::uint8_t __fastcall FastObjectCompareSortY(Address self, void *, Address other);
+
+using PgiFn = void (__thiscall *)(void *, void *, std::uint8_t);
+constexpr Address kInfantryPgi = 0x0051AA10u, kUnitPgi = 0x007446E0u;
+constexpr Address kAircraftPgi = 0x0041B660u, kAnimPgi = 0x00425150u;
+
+bool FootPgiMayReference(const void *self, Address dead_ptr, std::uint8_t removed, int leaf_kind) {
+    if (!dead_ptr) return true;
+    // The invalidated object remains alive throughout the broadcast.
+    Address const dead_vtbl = Read<Address>(dead_ptr);
+    if (dead_vtbl == 0x007E3354u || dead_vtbl == 0x007EFB9Cu)
+        return Avx2PgiMayReferenceFootAnim(self, dead_ptr);
+    if (dead_vtbl == 0x007E46E4u) return Avx2PgiMayReferenceFootBullet(self, dead_ptr);
+    return Avx2PgiMayReferenceFoot(self, dead_ptr, removed, leaf_kind);
+}
+
+void __fastcall FastInfantryPgi(void *self, void *, void *dead_ptr, std::uint8_t removed) {
+    if (FootPgiMayReference(self, reinterpret_cast<Address>(dead_ptr), removed, 0))
+        reinterpret_cast<PgiFn>(kInfantryPgi)(self, dead_ptr, removed);
+}
+
+void __fastcall FastUnitPgi(void *self, void *, void *dead_ptr, std::uint8_t removed) {
+    if (FootPgiMayReference(self, reinterpret_cast<Address>(dead_ptr), removed, 1))
+        reinterpret_cast<PgiFn>(kUnitPgi)(self, dead_ptr, removed);
+}
+
+void __fastcall FastAircraftPgi(void *self, void *, void *dead_ptr, std::uint8_t removed) {
+    if (FootPgiMayReference(self, reinterpret_cast<Address>(dead_ptr), removed, 2))
+        reinterpret_cast<PgiFn>(kAircraftPgi)(self, dead_ptr, removed);
+}
+
+void __fastcall FastAnimPgi(void *self, void *, void *dead_ptr, std::uint8_t removed) {
+    if (Avx2PgiMayReferenceAnim(self, reinterpret_cast<Address>(dead_ptr)))
+        reinterpret_cast<PgiFn>(kAnimPgi)(self, dead_ptr, removed);
+}
+
+struct PgiSlot {
+    Address slot, original;
+    decltype(&FastInfantryPgi) replacement;
+};
+
+constexpr PgiSlot kPgiSlots[] = {
+    {0x007EB080u, kInfantryPgi, &FastInfantryPgi},
+    {0x007F5C98u, kUnitPgi, &FastUnitPgi},
+    {0x007E22CCu, kAircraftPgi, &FastAircraftPgi},
+    {0x007E337Cu, kAnimPgi, &FastAnimPgi}
+};
+
+bool ValidatePgiIntegrity() {
+    for (auto const &p : kPgiSlots) {
+        if (!ReadableSpan(p.slot, sizeof(Address)) || Read<Address>(p.slot) != p.original) return false;
+    }
+    for (Address vtbl : {kInfantryVtable, kUnitVtable, kAircraftVtable}) {
+        if (!ReadableSpan(vtbl + 0xC4u, sizeof(Address)) || Read<Address>(vtbl, 0xC4u) != 0x0041C010u) return false;
+    }
+    static constexpr std::uint8_t is_disguised[] = {0x8A, 0x81, 0xD8, 0x01, 0x00, 0x00, 0xC3};
+    if (!MatchesCode(0x0041C010u, is_disguised)) return false;
+
+    // Exclude only the five Ares 3.0 hook spans in Techno and Foot.
+    return Fnv1aRangesMasked({
+        {0x005F5230u, 0x005F527Du}, {0x0065AAC0u, 0x0065AB0Bu},
+        {0x007077C0u, 0x00707CAEu}, {0x004D9960u, 0x004D9BF5u},
+        {0x0051AA10u, 0x0051AA3Au}, {0x007446E0u, 0x00744718u},
+        {0x0041B660u, 0x0041B698u}, {0x00425150u, 0x004251E7u}
+    }, {
+        {0x00707A47u, 0x00707A47u + 10u}, {0x00707B09u, 0x00707B09u + 6u},
+        {0x00707B19u, 0x00707B19u + 6u}, {0x004D99AAu, 0x004D99AAu + 6u},
+        {0x004D9A83u, 0x004D9A83u + 6u}
+    }) == 0xC293EED3u;
+}
 
 void InstallDirectFastPaths(const RetailPaths &paths) {
+    if (paths.fast_syringe_hooks && CpuHasAvx2() && ValidatePgiIntegrity()) {
+        for (auto const &p : kPgiSlots)
+            PatchVtableSlot(p.slot, p.original, reinterpret_cast<Address>(p.replacement));
+    }
     bool const fast_math_untouched = paths.fast_syringe_hooks && Fnv1aRanges({
         {0x007C5F00u, 0x007C5F3Du}, {0x004CAC40u, 0x004CACAEu}, {0x0055A9B0u, 0x0055AA54u},
         {0x0075C7F0u, 0x0075C84Du}, {0x004AF720u, 0x004AF77Du}
@@ -1179,6 +1289,12 @@ void InstallDirectFastPaths(const RetailPaths &paths) {
         0x55, 0x8B, 0xEC, 0x83, 0xC4, 0xDC, 0x53, 0x51, 0x52, 0x56, 0x57, 0x33, 0xC0, 0x89, 0x45, 0xEC
     };
     if (paths.fast_syringe_hooks) {
+        static constexpr std::uint8_t compare_sort_y[] = {
+            0x56, 0x8B, 0xF1, 0x8B, 0x4C, 0x24, 0x08, 0x57, 0x8B, 0x01, 0xFF, 0x90, 0xB8, 0x00, 0x00, 0x00
+        };
+        if (paths.fast_sort_y && MatchesCode(0x005F6220u, compare_sort_y))
+            PatchRel32Jump(0x005F6220u, reinterpret_cast<Address>(&FastObjectCompareSortY));
+
         if (MatchesCode(0x0070E140u, get_weapon))
             g_GetWeaponDirect = PatchRel32Jump(0x0070E140u, reinterpret_cast<Address>(&FastTechnoGetWeapon));
 
@@ -1991,6 +2107,17 @@ bool TryInlineSortY(Address obj, int &out_key) {
         return true;
     }
     return false;
+}
+
+int FastSortY(Address obj) {
+    int key;
+    return TryInlineSortY(obj, key) ? key : Method<QueryInt>(obj, 0xB8u)(obj);
+}
+
+std::uint8_t __fastcall FastObjectCompareSortY(Address self, void *, Address other) {
+    int const other_y = FastSortY(other);
+    int const self_y = FastSortY(self);
+    return self_y > other_y ? 1u : 0u;
 }
 
 Address LongRouteCell(short x, short y) {
@@ -2958,13 +3085,20 @@ std::uint8_t __fastcall FastDriveStartOfMove(void *loco_ptr, void *, std::uint8_
 __declspec(noinline) int TryFastAlliedUnitEnter(Address foot, Address occ_obj, Address self_vtbl,
                                                std::uint32_t self_allies, int self_dir8, int cur_frame,
                                                int self_x, int self_y, int land, std::uint16_t passable_land_mask,
-                                               Address skip_target) {
+                                               Address skip_target, bool self_omni_crusher, bool self_has_weapon0) {
     if (occ_obj == skip_target) return -1;
     if (occ_obj == foot || Read<Address>(occ_obj, 0x30) != 0 || Read<Address>(occ_obj) != self_vtbl
         || static_cast<unsigned>(land) >= 16u) return -1;
     int const owner = FootHouseId(occ_obj);
-    if (static_cast<unsigned>(owner) >= 32u || ((self_allies >> owner) & 1u) == 0u) return -1;
+    if (static_cast<unsigned>(owner) >= 32u) return -1;
     if (((passable_land_mask >> land) & 1u) == 0) return 7;
+    if (((self_allies >> owner) & 1u) == 0u) {
+        if (Read<int>(occ_obj, 0x220u) != 2 && !self_omni_crusher) {
+            Address const occ_type = Read<Address>(occ_obj, 0x6C4u);
+            if (occ_type && Read<std::uint8_t>(occ_type, 0x22Du) == 0) return self_has_weapon0 ? 5 : 7;
+        }
+        return -1;
+    }
 
     if (!Read<Address>(occ_obj, 0x5A4) && !ReadFacingIsRotating(occ_obj + 0x388u, cur_frame)) {
         Address const loco = Read<Address>(occ_obj, 0x674);
@@ -3172,6 +3306,13 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
         }
     }
 
+    bool const self_omni_crusher = unit_type && Read<std::uint8_t>(unit_type, 0xD29u) != 0;
+    Address ws = 0;
+    if (self_simple_occ) {
+        ws = g_GetWeaponDirect ? FastTechnoGetWeapon(foot, nullptr, 0)
+                               : Method<Address (__thiscall *)(Address, int)>(foot, 0x3F8u)(foot, 0);
+    }
+    bool const self_has_weapon0 = ws && Read<Address>(ws) != 0;
     if (!g_RegularScratch.Reset(grid_cells)) return 0;
     static thread_local RetailFastSqrtLut g_RegularSqrtLut;
     auto const *sqrt_table = reinterpret_cast<const std::uint32_t *>(0x008650BCu);
@@ -3258,7 +3399,8 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
                     }
                 } else if (self_simple_occ) {
                     move = TryFastAlliedUnitEnter(foot, occ_obj, self_vtbl, self_allies, self_dir8, cur_frame,
-                                                  self_x, self_y, land, passable_land_mask, skip_target);
+                                                  self_x, self_y, land, passable_land_mask, skip_target,
+                                                  self_omni_crusher, self_has_weapon0);
                 }
             }
             if (move < 0) move = can_enter_fn(foot, ncell, face, cur_height, cur_cell, use_loco);
@@ -3975,6 +4117,8 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTAlphaShapeDraw(SyringeRegist
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTDSurfaceBlit(SyringeRegisters *r) {
+    if (g_VoxelDirty.valid && r && r->origin == dsurface_blit_hook && r->ESP)
+        InvalidateVoxelDestination(Read<Address>(r->ESP, 0x34));
     if (g_BlitQueue.HasPending() && r && r->ESP) {
         FlushIfTarget(Read<Address>(r->ESP, 0x34));
         FlushIfTarget(Read<Address>(r->ESP, 0xA4));
@@ -4007,6 +4151,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTDSurfaceBlit(SyringeRegister
     if (!locked) return 0;
     const auto &dst = dst_lock.desc;
     const auto &src = src_lock.desc;
+    g_VoxelDirty.Invalidate(static_cast<const unsigned char *>(dst.lpSurface));
     if (std::memcmp(&src.ddpfPixelFormat, &dst.ddpfPixelFormat, sizeof(DDPIXELFORMAT)) != 0) return 0;
 
     auto const dwin = Read<BoxRect>(r->ESP, 0x78);
@@ -4028,6 +4173,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTDSurfaceBlit(SyringeRegister
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTXSurfaceBlit(SyringeRegisters *r) {
+    if (r && r->origin == xsurface_blit_hook) InvalidateVoxelDestination(r->ESI);
     if (g_BlitQueue.HasPending() && r) {
         FlushIfTarget(r->ESI);
         if (r->ESP) FlushIfTarget(Read<Address>(r->ESP, 0x30));
@@ -4058,6 +4204,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTXSurfaceBlit(SyringeRegister
     if (!acquired) return 0;
     const auto &dst_view = dst_guard.view;
     const auto &src_view = src_guard.view;
+    g_VoxelDirty.Invalidate(dst_view.base);
     if (dst_view.bpp != src_view.bpp) return 0;
     if (!BlitClip(drect, {0, 0, dst_view.width, dst_view.height}, srect, {0, 0, src_view.width, src_view.height})) {
         return 0;
@@ -4074,6 +4221,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTXSurfaceBlit(SyringeRegister
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTXSurfaceFillRect(SyringeRegisters *r) {
+    if (r && g_VoxelDirty.Contains(reinterpret_cast<const unsigned char *>(r->ESI))) g_VoxelDirty.Invalidate();
     if (g_BlitQueue.HasPending() && r) {
         FlushIfTarget(r->EDI);
         FlushIfPointer(reinterpret_cast<const unsigned char *>(r->ESI));
@@ -4150,6 +4298,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTRegisterDirtyArea(SyringeReg
 namespace {
 
 unsigned RetailBlitFallback(const unsigned char *dbuffer) {
+    if (g_VoxelDirty.Contains(dbuffer)) g_VoxelDirty.Invalidate();
     FlushIfPointer(dbuffer);
     return 0;
 }
@@ -4246,8 +4395,18 @@ struct BlitRows16 {
                 }
                 if (stable_tables && off_stack(cmd.sbuffer) && off_stack(cmd.zs) && g_BlitQueue.EnqueueRle(cmd))
                     return done;
-            } else if (stable_tables && g_BlitQueue.EnqueueBit(cmd, cmd.sbuffer, cmd.sstride)) {
-                return done;
+            } else if (stable_tables) {
+                auto const &dirty = g_VoxelDirty;
+                BoxRect local_dirty;
+                const BoxRect *known_nonzero_src = nullptr;
+                if (cmd.sstride == dirty.w && dirty.Contains(cmd.sbuffer)) {
+                    auto const src_off = reinterpret_cast<Address>(cmd.sbuffer) - reinterpret_cast<Address>(dirty.buf);
+                    int const sx = int(src_off % dirty.w), sy = int(src_off / dirty.w);
+                    local_dirty = {dirty.x0 - sx, dirty.y0 - sy,
+                                   std::max(0, dirty.x1 - dirty.x0), std::max(0, dirty.y1 - dirty.y0)};
+                    known_nonzero_src = &local_dirty;
+                }
+                if (g_BlitQueue.EnqueueBit(cmd, cmd.sbuffer, cmd.sstride, known_nonzero_src)) return done;
             }
         }
         FlushIfPointer(dbuffer);
@@ -4316,6 +4475,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTRLEBlitFast(SyringeRegisters
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTVoxelCacheReset(SyringeRegisters *r) {
+    g_VoxelDirty.Invalidate();
     if (g_BlitQueue.HasPending()) FlushBlitQueue();
     const auto &features = Features();
     if (r && r->origin == voxel_reset_hook && (features.voxel_cache || features.bullet_voxel_cache)) {
@@ -4326,40 +4486,53 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTVoxelCacheReset(SyringeRegis
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTVoxelCacheBlit(SyringeRegisters *r) {
     const auto &features = Features();
-    if (!r || r->origin != voxel_blit_hook || !features.voxel_cache || MTRuntime::In_Parallel_Region()) return 0;
-    if ((Read<unsigned>(r->ESP, 0x10) & ~0x10u) != 0) return 0;
+    if (!r || r->origin != voxel_blit_hook) return 0;
+    if (!features.voxel_cache || !r->ESP || MTRuntime::In_Parallel_Region()) {
+        g_VoxelDirty.Invalidate();
+        return 0;
+    }
 
     Address const dest = Read<Address>(0x00887314);
-    if (!dest || Read<Address>(dest) != 0x7E2070 || Read<int>(dest, 0x10) != 1) return 0;
+    if (!dest || Read<Address>(dest) != 0x7E2070) {
+        InvalidateVoxelDestination(dest);
+        return 0;
+    }
     int const surf_w = Read<int>(dest, 0x04);
     int const surf_h = Read<int>(dest, 0x08);
     auto *surf_buf = Read<unsigned char *>(dest, 0x14);
-    if (surf_w <= 0 || surf_h <= 0 || !surf_buf) return 0;
+    auto fallback = [surf_buf] {
+        g_VoxelDirty.Invalidate(surf_buf);
+        return 0u;
+    };
+    if (surf_w <= 0 || surf_h <= 0 || !surf_buf || Read<int>(dest, 0x10) != 1
+        || (Read<unsigned>(r->ESP, 0x10) & ~0x10u) != 0) return fallback();
+    if (surf_buf == g_VoxelDirty.buf && (surf_w != g_VoxelDirty.w || surf_h != g_VoxelDirty.h))
+        g_VoxelDirty.Invalidate(surf_buf);
 
     Address const self = r->ECX;
-    if (!self || !RetailTechnoTable(self)) return 0;
+    if (!self || !RetailTechnoTable(self)) return fallback();
     Address const entry_addr = Read<Address>(r->ESP, 0x04);
     Address const point_addr = Read<Address>(r->ESP, 0x08);
     Address const clip_addr = Read<Address>(r->ESP, 0x0C);
-    if (!entry_addr || !point_addr || !clip_addr) return 0;
+    if (!entry_addr || !point_addr || !clip_addr) return fallback();
 
     int const ew = Read<std::uint16_t>(entry_addr, 4);
     int const eh = Read<std::uint16_t>(entry_addr, 6);
     const auto *packed = Read<const unsigned char *>(entry_addr, 8);
-    if (ew <= 0 || eh <= 0 || !packed || std::uint64_t(ew) * eh > 65536u) return 0;
+    if (ew <= 0 || eh <= 0 || !packed || std::uint64_t(ew) * eh > 65536u) return fallback();
 
     const auto *vox_buf = Read<const unsigned char *>(0x00887464);
     const auto *vox_cur = Read<const unsigned char *>(0x00887468);
-    if (!vox_buf || !vox_cur || packed < vox_buf || packed >= vox_cur) return 0;
+    if (!vox_buf || !vox_cur || packed < vox_buf || packed >= vox_cur) return fallback();
 
     int const rtti = Method<QueryInt>(self, 0x2C)(self);
     Address const converter = (rtti == 1 && Read<unsigned char>(self, 0x6D3))
         ? Read<Address>(0x00B1D140)
         : Method<QueryType>(self, 0x1E4)(self);
     if (!converter || Read<int>(converter, 0x04) != 1
-        || !Read<Address>(converter, 0x08) || !Read<Address>(converter, 0xD0)) return 0;
+        || !Read<Address>(converter, 0x08) || !Read<Address>(converter, 0xD0)) return fallback();
     const auto *translator = Read<const unsigned char *>(converter, 0x174);
-    if (!translator) return 0;
+    if (!translator) return fallback();
 
     int const dx = static_cast<int>(Read<short>(entry_addr, 0)) + Read<int>(point_addr, 0);
     int const dy = static_cast<int>(Read<short>(entry_addr, 2)) + Read<int>(point_addr, 4);
@@ -4368,9 +4541,10 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTVoxelCacheBlit(SyringeRegist
 
     static thread_local VoxelPoseCache cache;
     cache.SyncArena(vox_buf, vox_cur, g_VoxelEpoch.load(std::memory_order_relaxed));
-    if (!cache.TryBlit(surf_buf, surf_w, surf_h, surf_w, clip, dest_rect, packed, vox_cur, translator)) {
-        return 0;
-    }
+    BoxRect drawn;
+    if (!cache.TryBlit(surf_buf, surf_w, surf_h, surf_w, clip, dest_rect, packed, vox_cur, translator, &drawn))
+        return fallback();
+    g_VoxelDirty.Expand(surf_buf, surf_w, surf_h, drawn);
     if (rtti == 1) {
         Write(0x00B1CFC0, WestwoodRectUnion(Read<BoxRect>(0x00B1CFC0), dest_rect));
     }
@@ -4408,6 +4582,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTBulletCreateFast(SyringeRegi
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTBulletDrawVoxel(SyringeRegisters *r) {
+    g_VoxelDirty.Invalidate();
     if (!r || r->origin != bullet_voxel_hook || !Features().bullet_voxel_cache) return 0;
     pending.active = false;
     if (!r->ECX || !r->ESP) return 0;
@@ -4472,6 +4647,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTBulletDrawVoxel(SyringeRegis
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTBulletDrawVoxelStore(SyringeRegisters *r) {
+    g_VoxelDirty.Invalidate();
     if (!r || r->origin != bullet_voxel_store_hook || !Features().bullet_voxel_cache || !pending.active) return 0;
     pending.active = false;
     if (!r->ESP || !r->EAX || Read<Address>(r->ESP, 0x10) != pending.bullet
@@ -4554,6 +4730,12 @@ bool ObjectNeedsDetach(Address obj, Address target, unsigned rtti, bool all) {
             || matches(0x5F4) || matches(0x600) || matches(0x614)
             || vec_contains(0x66C) || vec_contains(0x684);
     default:
+        // Keep the parallel scan selective when the vtable points at one of our AVX2 wrappers.
+        auto const *self = reinterpret_cast<const void *>(obj);
+        if (detach_fn == reinterpret_cast<Address>(&FastInfantryPgi)) return FootPgiMayReference(self, target, all, 0);
+        if (detach_fn == reinterpret_cast<Address>(&FastUnitPgi)) return FootPgiMayReference(self, target, all, 1);
+        if (detach_fn == reinterpret_cast<Address>(&FastAircraftPgi)) return FootPgiMayReference(self, target, all, 2);
+        if (detach_fn == reinterpret_cast<Address>(&FastAnimPgi)) return Avx2PgiMayReferenceAnim(self, target);
         return true;
     }
 }
