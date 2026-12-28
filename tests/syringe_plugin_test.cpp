@@ -1578,6 +1578,93 @@ void InPlaceStubTests() {
 #endif
 }
 
+#ifdef _M_IX86
+struct MapCellProbe {
+    static inline const void *map;
+    static inline const short *cell;
+    static inline int calls;
+
+    static std::uint32_t __fastcall Miss(const void *self, void *, const short *xy) {
+        map = self;
+        cell = xy;
+        ++calls;
+        return 0xABCDEF01u;
+    }
+};
+#endif
+
+void MapCellStubTests() {
+    constexpr std::uint32_t site = 0x005657A0u, slow = 0x00123456u;
+    std::array<std::uint8_t, 62> code;
+    code.fill(0xA5);
+    auto const size = EmitMapCellByCellInPlace(code.data(), site, slow);
+    Require(!EmitMapCellByCellInPlace(nullptr, site, slow) && size == 48 && size <= 56 && code[size] == 0xA5,
+            "map lookup exceeded its retail span");
+    for (int pos : {21, 31, 38}) {
+        Require(code[pos] == (pos == 21 ? 0x73 : 0x74) && pos + 2 + static_cast<std::int8_t>(code[pos + 1]) == 43,
+                "map lookup missed the shared fallback");
+    }
+    std::uint32_t displacement;
+    std::memcpy(&displacement, code.data() + 44, sizeof(displacement));
+    Require(code[40] == 0xC2 && code[41] == 4 && !code[42] && code[43] == 0xE9
+            && site + 48u + displacement == slow, "map lookup return or fallback target differs");
+    code.fill(0xA5);
+    Require(!EmitObjectGetMapCoordsInPlace(nullptr) && EmitObjectGetMapCoordsInPlace(code.data()) == 57
+            && code[57] == 0xA5 && code[2] == 0x9C && code[24] == 0xA0 && code[21] == 0x50 && code[43] == 0x5A
+            && code[54] == 0xC2 && code[55] == 4 && !code[56], "map coordinate stub changed its ABI or size");
+#ifdef _M_IX86
+    auto page = AllocateTestPages(4096, PAGE_EXECUTE_READWRITE);
+    auto va = [](auto *ptr) { return reinterpret_cast<std::uint32_t>(ptr); };
+    auto *stub = page.get();
+    Require(EmitMapCellByCellInPlace(stub, va(stub), va(&MapCellProbe::Miss)) == size
+            && EmitObjectGetMapCoordsInPlace(stub + 64) == 57
+            && FlushInstructionCache(GetCurrentProcess(), stub, 128) != FALSE, "could not prepare map stubs");
+    auto const lookup = reinterpret_cast<std::uint32_t (__thiscall *)(const void *, const short *)>(stub);
+    std::array<std::uint32_t, 0x140 / 4> map{};
+    std::vector<std::uint32_t> slots(0x40000);
+    auto check = [&](short x, short y, std::uint32_t expected = 0) {
+        short const cell[] = {x, y};
+        MapCellProbe::calls = 0;
+        auto const result = lookup(map.data(), cell);
+        if (expected) {
+            Require(!MapCellProbe::calls && result == expected, "valid map cell went to the wrong slot or fallback");
+        } else {
+            Require(result == 0xABCDEF01u && MapCellProbe::calls == 1 && MapCellProbe::map == map.data()
+                    && MapCellProbe::cell == cell, "map fallback lost this or the original cell argument");
+        }
+    };
+    check(0, 0);
+    map[0x13C / 4] = va(slots.data());
+    check(17, 5);
+    slots[0] = 1;
+    slots[511] = 2;
+    slots[5 * 512 + 17] = 3;
+    slots.back() = 4;
+    check(0, 0, 1);
+    check(-1, 1, 2);
+    check(17, 5, 3);
+    check(511, 511, 4);
+    check(-1, 0);
+    check(0, -1);
+    check(0, 512);
+    check(512, 511);
+
+    auto const get_cell = reinterpret_cast<short *(__thiscall *)(const void *, short *)>(stub + 64);
+    std::array<int, 0xA4 / 4> obj{};
+    constexpr int values[] = {INT32_MIN, -65537, -257, -256, -255, -1, 0, 1, 255, 256, 257, 131071, INT32_MAX};
+    for (int x : values) {
+        for (int y : values) {
+            obj[0x9C / 4] = x;
+            obj[0xA0 / 4] = y;
+            short out[] = {123, 456, 789, 321};
+            Require(get_cell(obj.data(), out + 1) == out + 1 && out[1] == static_cast<short>(x / 256)
+                    && out[2] == static_cast<short>(y / 256) && out[0] == 123 && out[3] == 321,
+                    "map coordinates lost truncation, half-word packing, guards or result pointer");
+        }
+    }
+#endif
+}
+
 void ObjectHeightStubTest() {
     constexpr std::uint32_t site = 0x005F5F40u, slow = 0x00123456u;
     std::array<std::uint8_t, 83> code;
@@ -1742,6 +1829,7 @@ void RecruitPreFilterTests() {
 
 void Avx2AndFastPathTests() {
     InPlaceStubTests();
+    MapCellStubTests();
     ObjectHeightStubTest();
     CopyKey0SpanBitExact();
     IsAllZeroTests();
@@ -4065,8 +4153,16 @@ void BlitQueueScratchGrowth() {
     Require(queue.EnqueueBit(cmd, source.data(), 1) && queue.HasPending(), "empty sprite needed scratch at capacity");
     source[0] = 16;
     Require(!queue.EnqueueBit(cmd, source.data(), 1) && queue.HasPending(), "scratch accepted byte 16 MiB + 1");
+    auto direct = cmd;
+    direct.dbuffer += 2 * 17;
+    direct.copied_bit = true;
+    Require(queue.EnqueueDirectBit(direct, source.data(), 1) && queue.HasDirectBit(),
+            "direct source required space in a full scratch buffer");
+    source[0] = 7;
     auto serial = [](int count, auto work) { work(0, count); };
     queue.Flush(1, serial);
+    Require(pixels[17] == palette[7] && !queue.HasDirectBit(), "direct source was copied or survived flush");
+    source[0] = 16;
     for (int y = 0; y < height; ++y) {
         for (int block = 0; block < 16; ++block)
             Require(pixels[y * width + block] == palette[block + 1], "scratch growth lost earlier sprite pixels");
@@ -4428,6 +4524,12 @@ void VoxelDrawnBoundsTest() {
                               packed + sizeof(packed), palette.data(), &drawn) == success,
                 "unexpected voxel bounds draw result");
         Require(SameBox(drawn, expected), "voxel bounds included empty spans or lost a clip offset");
+        VoxelPoseView view;
+        view.decoded = packed;
+        bool const acquired = cache.TryAcquireRemapped(16, 14, clip, {dx, dy, 10, 7}, packed,
+            packed + sizeof(packed), palette.data(), 1, [] { Require(false, "unrelated pose evicted"); }, view);
+        Require(acquired == (success && palette[9] != 0) && SameBox(view.drawn_box, acquired ? expected : BoxRect{})
+                && bool(view.decoded) == (acquired && expected.Valid()), "voxel acquisition bounds or remap gate differ");
         if (!expected.Valid())
             Require(std::ranges::all_of(surface, [](auto v) { return v == 0xEE; }), "empty voxel wrote pixels");
     };
@@ -4452,6 +4554,261 @@ void VoxelDrawnBoundsTest() {
                           wide.data(), wide.data() + wide.size(), palette.data(), &drawn)
             && SameBox(drawn, {7, 3, 1, 1}) && surface[3 * 18 + 7] == 17,
             "voxel bounds lost the wrapped exclusive end of a 65536-pixel row");
+    cache.Reset();
+    palette[9] = 9;
+    VoxelPoseView view;
+    Require(cache.TryAcquireRemapped(16, 14, {2, 3, 6, 1}, {-65530, 0, 65536, 1}, wide.data(),
+                                     wide.data() + wide.size(), palette.data(), 2, [] {}, view)
+            && view.end_high == 65536 && SameBox(view.drawn_box, drawn) && view.decoded[65535] == 17,
+            "acquisition lost the wrapped row end");
+}
+
+void VoxelPinTest() {
+    VoxelPoseCache cache;
+    ParallelBlitQueue queue;
+    unsigned char packed[] = {7, 0, 11, 12, 13, 14, 15};
+    std::array<unsigned char, 256> remap{};
+    std::array<std::uint16_t, 256> palette{};
+    for (int i = 0; i < 256; ++i) {
+        remap[i] = static_cast<unsigned char>(3 * i);
+        palette[i] = static_cast<std::uint16_t>(0x7000 + i);
+    }
+    unsigned char surface[5]{};
+    std::uint16_t pixels[5]{};
+    auto *dst = reinterpret_cast<unsigned char *>(pixels);
+    constexpr BoxRect clip{0, 0, 5, 1};
+    auto const *end = packed + sizeof(packed);
+    int evictions = 0;
+    auto acquire = [&](int w) {
+        VoxelPoseView view;
+        auto evict = [&] {
+            ++evictions;
+            queue.Flush(1, [](int n, auto work) { work(0, n); });
+        };
+        Require(cache.TryAcquireRemapped(5, 1, clip, {0, 0, w, 1}, packed, end, remap.data(), queue.PassId(), evict, view)
+                && view.decoded && view.src_width == w && view.row_x0[0] == 0 && view.row_x1[0] == w,
+                "pinned voxel collision fixture failed to decode");
+        return view;
+    };
+    auto const initial = queue.PassId();
+    queue.BeginPass(dst, 1, 10);
+    auto const first = queue.PassId();
+    Require(first == initial + 1 && cache.TryBlit(surface, 5, 1, 5, clip, {0, 0, 1, 1}, packed, end, remap.data()),
+            "voxel pass did not start with an unpinned way");
+    auto two = acquire(2);
+    acquire(3);
+    Require(!evictions, "an empty or unpinned way triggered a flush");
+    queue.EndPass();
+    queue.BeginPass(dst, 1, 10);
+    auto const hit = acquire(2);
+    Require(queue.PassId() == first + 1 && hit.decoded == two.decoded && !evictions, "pose hit did not renew its pin");
+    acquire(4);
+    Require(!evictions, "a prior-pass pin triggered a flush");
+    BlitCmd cmd;
+    cmd.op = BlitOp::BitTransXlat;
+    cmd.width = 2;
+    cmd.height = 1;
+    cmd.dbuffer = dst;
+    cmd.dstride = 10;
+    cmd.xlat = palette.data();
+    Require(queue.EnqueueDirectBit(cmd, hit.decoded, hit.src_width), "pinned pose could not be queued");
+    packed[2] = 77;
+    auto const five = acquire(5);
+    Require(evictions == 1 && !queue.HasPending() && pixels[0] == palette[remap[11]] && pixels[1] == palette[remap[12]]
+            && five.decoded[0] == remap[77], "pinned pose was mutated before the eviction callback");
+    Require(acquire(5).decoded == five.decoded && evictions == 1, "a pinned hit triggered eviction");
+    queue.EndPass();
+}
+
+void VoxelSubrectClearTest() {
+    constexpr int w = 10, h = 8, tanks = 4000;
+    constexpr BoxRect full{0, 0, w, h}, cover{2, 1, 6, 5};
+    constexpr unsigned char decoded[] = {1, 2};
+    constexpr std::uint16_t x0 = 0, x1 = 2;
+    auto pose = [&](BoxRect draw) {
+        return VoxelPoseView{decoded, 2, &x0, &x1, 0, full, draw, {0, 0, 2, 1}, draw};
+    };
+    auto const first = pose({2, 1, 2, 1}), last = pose({6, 5, 2, 1});
+    std::array<unsigned char, w * h> backing{};
+    auto *buf = backing.data();
+    VoxelSurfacePendingLayers layers;
+    layers.BeginZeroBacking(buf, w, h);
+    Require(layers.CoveredBy({}) && layers.AddLayer(first) && layers.AddLayer(last)
+            && layers.CoveredBy(cover) && layers.CoveredBy({1, 0, 8, 7}), "cover missed a pending voxel layer");
+    constexpr BoxRect partial[] = {{3, 1, 5, 5}, {2, 2, 6, 4}, {2, 1, 5, 5}, {2, 1, 6, 4}};
+    for (auto const &r : partial) {
+        Require(!layers.CoveredBy(r) && !layers.TryDiscardCovered(buf, w, h, r) && layers.count == 2,
+                "partial voxel clear discarded layers needed for replay");
+    }
+    Require(!layers.TryDiscardCovered(buf + 1, w, h, full) && !layers.TryDiscardCovered(buf, w - 1, h, full)
+            && layers.count == 2, "a different surface discarded pending voxels");
+    Require(layers.TryDiscardCovered(buf, w, h, cover) && layers.active && !layers.count
+            && layers.backing_is_zero && !layers.deferred_zero, "covered clear lost the known-zero backing");
+
+    backing.fill(0xCD);
+    auto const untouched = backing;
+    layers.BeginDeferredClear(buf, w, h);
+    std::array<std::uint16_t, 256> palette{0, 0x1234, 0x5678};
+    std::vector<std::uint16_t> pixels(tanks * w * h, 0xBEEF);
+    auto *base = reinterpret_cast<unsigned char *>(pixels.data());
+    ParallelBlitQueue queue;
+    queue.BeginPass(base, tanks * h, w * 2);
+    BlitCmd cmd;
+    cmd.op = BlitOp::BitTransXlat;
+    cmd.width = cmd.sstride = w;
+    cmd.height = h;
+    cmd.dstride = w * 2;
+    cmd.sbuffer = buf;
+    cmd.xlat = palette.data();
+    for (int i = 0; i < tanks; ++i) {
+        cmd.y0 = i * h;
+        cmd.dbuffer = base + cmd.y0 * cmd.dstride;
+        Require(layers.AddLayer(first) && layers.AddLayer(last) && queue.EnqueueVoxelLayers(cmd, layers),
+                "sub-rect reuse lost direct compositing");
+        Require(layers.TryDiscardCovered(buf, w, h, cover) && !layers.count && layers.active
+                && layers.deferred_zero && !layers.backing_is_zero, "sub-rect clear lost deferred state");
+    }
+    Require(queue.HasDirectBit() && backing == untouched, "covered clears copied or cleared voxel pixels");
+    queue.Flush(1, [](int n, auto work) { work(0, n); });
+    queue.EndPass();
+    std::array<std::uint16_t, w * h> expected;
+    expected.fill(0xBEEF);
+    expected[w + 2] = expected[5 * w + 6] = palette[1];
+    expected[w + 3] = expected[5 * w + 7] = palette[2];
+    for (int i = 0; i < tanks; ++i)
+        Require(std::equal(expected.begin(), expected.end(), pixels.begin() + i * w * h),
+                "discarding pending layers changed a queued tank");
+    layers.Reset();
+    Require(!layers.active && !layers.deferred_zero && !layers.backing_is_zero && backing == untouched,
+            "pending voxel reset retained state or touched the backing");
+}
+
+void VoxelLayersBitExact() {
+    constexpr int sw = 49, sh = 28, pitch = 53, height = 32, w = 33, h = 13;
+    constexpr BoxRect clip{3, 2, 42, 23};
+    constexpr BoxRect places[] = {{-4, -2, w, h}, {9, 4, w, h}, {20, 14, w, h}};
+    std::vector<unsigned char> packed;
+    for (int y = 0; y < h; ++y) {
+        auto const start = packed.size();
+        packed.insert(packed.end(), {0, 0});
+        for (int x = 0; x < w; ++x) {
+            if (!y || y == h - 1 || y == 6 || x < 2 || x >= w - 3 || (x + y) % 5 == 0)
+                packed.insert(packed.end(), {0, 1});
+            else packed.push_back(static_cast<unsigned char>(1 + (x * 7 + y * 11) % 255));
+        }
+        packed[start] = static_cast<unsigned char>(packed.size() - start);
+    }
+    std::array<unsigned char, 256> remap{};
+    std::array<std::uint16_t, 256> lut{};
+    std::vector<std::uint16_t> palette(65536);
+    for (int i = 0; i < 256; ++i) {
+        remap[i] = static_cast<unsigned char>(5 * i);
+        lut[i] = static_cast<std::uint16_t>(i << 8);
+    }
+    for (int i = 0; i < 65536; ++i) palette[i] = static_cast<std::uint16_t>(i * 83 + 101);
+    VoxelPoseCache cache, reference;
+    VoxelSurfacePendingLayers layers;
+    static_assert(VoxelSurfacePendingLayers::MaxLayers == 8);
+    std::array<unsigned char, sw * sh> deferred{}, surface{}, replay{};
+    deferred.fill(0xCD);
+    auto const untouched = deferred;
+    Require(!layers.AddLayer({}), "inactive surface accepted a layer");
+    layers.BeginDeferredClear(deferred.data(), sw, sh);
+    Require(layers.Matches(deferred.data(), sw, sh) && !layers.Matches(deferred.data(), sw - 1, sh)
+            && !layers.Matches(surface.data(), sw, sh) && layers.Contains(&deferred.back())
+            && !layers.Contains(deferred.data() + deferred.size()) && layers.deferred_zero
+            && layers.AddLayer({}) && !layers.count, "deferred clear lost its extent or queued an empty layer");
+    std::array<std::uint16_t, pitch * height> actual{}, expected{};
+    std::array<std::uint16_t, 131> z{}, ref_z{};
+    std::array<std::uint16_t, 137> a{};
+    for (unsigned i = 0; i < a.size(); ++i) a[i] = static_cast<std::uint16_t>((i * 53) & 255);
+    auto const initial_a = a;
+    ParallelBlitQueue queue, copied;
+    auto *base = reinterpret_cast<unsigned char *>(actual.data());
+    auto *ref_base = reinterpret_cast<unsigned char *>(expected.data());
+    queue.BeginPass(base, height, pitch * 2);
+    copied.BeginPass(ref_base, height, pitch * 2);
+    BlitCmd cmd;
+    cmd.op = BlitOp::BitTransXlat;
+    cmd.y0 = 3;
+    cmd.width = 36;
+    cmd.height = 19;
+    cmd.dbuffer = base + 2 * (cmd.y0 * pitch + 7);
+    cmd.dstride = pitch * 2;
+    cmd.sbuffer = deferred.data() + 4 * sw + 6;
+    cmd.sstride = sw;
+    cmd.xlat = palette.data();
+    cmd.aLUT = lut.data();
+    cmd.zb = z.data() + 129;
+    cmd.ab = a.data() + 134;
+    cmd.z_size = sizeof(z);
+    cmd.a_size = sizeof(a);
+    cmd.z_end = reinterpret_cast<std::uintptr_t>(z.data() + z.size());
+    cmd.a_end = reinterpret_cast<std::uintptr_t>(a.data() + a.size());
+    cmd.z_pitch = 47;
+    cmd.a_pitch = 51;
+    cmd.current_z = 30000;
+    cmd.z_frac = 4;
+    cmd.z_den = 3;
+    cmd.z_num = 7;
+    cmd.z_inc = 2;
+    Require(queue.EnqueueVoxelLayers(cmd, layers) && !queue.HasPending(), "empty surface queued stale pixels");
+    auto check = [&](BlitOp op) {
+        actual.fill(0xBEEF);
+        expected = actual;
+        for (unsigned i = 0; i < z.size(); ++i) z[i] = static_cast<std::uint16_t>(29999 + (i * 7) % 23);
+        ref_z = z;
+        cmd.op = op;
+        cmd.use_z = op != BlitOp::BitTransXlat;
+        cmd.use_alpha = op >= BlitOp::BitTransXlatAlphaZRead;
+        auto ref = cmd;
+        ref.dbuffer = ref_base + (cmd.dbuffer - base);
+        ref.zb = ref_z.data() + 129;
+        ref.z_end = reinterpret_cast<std::uintptr_t>(ref_z.data() + ref_z.size());
+        auto const *src = surface.data() + (cmd.sbuffer - deferred.data());
+        Require(copied.EnqueueBit(ref, src, sw) && queue.EnqueueVoxelLayers(cmd, layers) && queue.HasDirectBit(),
+                "clipped layer batch was not borrowed directly");
+        auto serial = [](int n, auto work) { work(0, n); };
+        copied.Flush(1, serial);
+        Require(actual != expected, "layer fixture drew early or had no visible pixels");
+        queue.Flush(1, serial);
+        Require(actual == expected && z == ref_z && a == initial_a && deferred == untouched,
+                "direct layers changed compositing order, clipping, gradient, rings or source pixels");
+    };
+    for (auto const &place : places) {
+        auto const *end = packed.data() + packed.size();
+        VoxelPoseView view;
+        Require(cache.TryAcquireRemapped(sw, sh, clip, place, packed.data(), end, remap.data(), queue.PassId(),
+            [] { Require(false, "a repeated pose was evicted"); }, view) && layers.AddLayer(view),
+            "could not acquire a clipped remapped layer");
+        BoxRect drawn;
+        Require(reference.TryBlit(surface.data(), sw, sh, sw, clip, place, packed.data(), end, remap.data(), &drawn)
+                && SameBox(view.drawn_box, drawn), "direct and materialized bounds differ");
+        VoxelPoseCache::BlitView(replay.data(), sw, view);
+        Require(replay == surface, "deferred materialization lost a clipped row or transparent pixel");
+        if (layers.count == 1) {
+            Require(SameBox(view.source, {4, 2, 29, 11}) && SameBox(view.draw, {0, 0, 29, 11}),
+                    "remapped pose lost its clip origin");
+            check(BlitOp::BitTransXlatAlphaZReadWrite);
+        }
+    }
+    Require(layers.count == 3, "valid layers were discarded");
+    check(BlitOp::BitTransXlat);
+    check(BlitOp::BitTransXlatZRead);
+    check(BlitOp::BitTransXlatAlphaZRead);
+    for (auto op : {BlitOp::BitPlainXlat, BlitOp::BitTransXlatAlphaZReadWrite, BlitOp::BitTransDarken,
+                    BlitOp::BitTransLucent50AlphaZRead}) {
+        cmd.op = op;
+        Require(!queue.EnqueueVoxelLayers(cmd, layers) && !queue.HasPending(), "unsafe overlap left partial work");
+    }
+    for (int i = layers.count; i < layers.MaxLayers; ++i) Require(layers.AddLayer(layers.layers[0]), "layer cap too low");
+    Require(!layers.AddLayer(layers.layers[0]), "ninth voxel layer accepted");
+    layers.BeginDeferredClear(deferred.data(), sw, sh);
+    Require(!layers.count && layers.deferred_zero, "new clear retained old layers");
+    layers.Reset();
+    Require(!layers.active && !layers.deferred_zero && !layers.Contains(deferred.data()), "reset retained a surface");
+    queue.EndPass();
+    copied.EndPass();
 }
 
 void VoxelPoseRemapTest() {
@@ -5041,6 +5398,8 @@ void CheckPatchedRetail(const void *mapped, const IMAGE_SECTION_HEADER &section,
         unsigned const offset = va - text_va;
         return offset < code.size() ? code.data() + offset : image + (va - retail_image_base);
     };
+    auto const sort = InspectSortY([&](unsigned begin, unsigned end) { return Fnv1aSpan(bytes(begin), end - begin); });
+    Require(sort.object || sort.animation, ("No verified object or animation sort path with " + label).c_str());
     auto const paths = InspectRetail(PluginSettings{}, [&](unsigned begin, unsigned end, unsigned hash) {
         for (unsigned va = begin; va < end; ++va) hash = (hash ^ *bytes(va)) * 16777619u;
         return hash;
@@ -5293,6 +5652,20 @@ void RetailBenchmark(const fs::path &path) {
     Require(!vtable_patch.stable && vtable_patch.fast_sort_y && vtable_patch.layer_sort,
             "unrelated vtable edit changed the Sort_Y gate or bypassed the scorer guard");
     Require(!inspect_cfg(defaults, 0x5F6BD0u).fast_sort_y, "modified Sort_Y code accepted");
+    auto sort_gate = [&](unsigned changed, bool object, bool animation, bool building) {
+        auto const sort = InspectSortY([&](unsigned begin, unsigned end) {
+            return Fnv1aSpan(bytes + (begin - retail_image_base), end - begin) ^ unsigned(changed == begin);
+        });
+        Require(sort.object == object && sort.animation == animation && sort.building == building,
+                "Sort_Y validation mixed independent class implementations");
+    };
+    sort_gate(0x5F6BD0u, false, true, true);
+    sort_gate(0x422BC0u, true, false, true);
+    sort_gate(0x422BE0u, true, false, true);
+    sort_gate(0x449410u, true, true, false);
+    sort_gate(0x459EF0u, true, true, false);
+    sort_gate(0x41BE00u, false, false, true);
+    sort_gate(0x5F65A0u, false, false, true);
     Require(!inspect_cfg(defaults, bullet_create_hook + 6u).bullet_create_fast,
             "modified bullet creation code accepted");
     for (unsigned va : {bullet_voxel_hook + 6u, bullet_voxel_store_hook + 6u, 0x4AF2A0u, 0x753C70u})
@@ -5706,6 +6079,9 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         RadarDirtyCells();
         VoxelSurfaceDirtyTrackerTest();
         VoxelDrawnBoundsTest();
+        VoxelPinTest();
+        VoxelSubrectClearTest();
+        VoxelLayersBitExact();
         VoxelPoseRemapTest();
         VoxelCacheAndSort();
         BulletVoxels();

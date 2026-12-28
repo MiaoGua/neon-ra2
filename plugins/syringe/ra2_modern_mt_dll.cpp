@@ -287,6 +287,8 @@ static thread_local int g_TileCacheLastFrame = -1;
 static thread_local bool g_GroundBusy = false;
 static thread_local ParallelBlitQueue g_BlitQueue;
 static thread_local VoxelSurfaceDirtyTracker g_VoxelDirty;
+static VoxelSurfacePendingLayers g_VoxelPending;
+static bool g_SortYObjOk = false, g_SortYAnimOk = false, g_SortYBldgOk = false;
 static thread_local FxOverdrawLimiter g_FxDedup;
 static thread_local RadarDirtyDeduper g_RadarDedup;
 
@@ -299,11 +301,37 @@ void FlushBlitQueue() {
     });
 }
 
-void InvalidateVoxelDestination(Address surf) {
-    if (!g_VoxelDirty.valid || !surf) return;
-    Address const vt = Read<Address>(surf);
-    if (vt != 0x007E2070u && vt != 0x007E85D4u) return;
-    if (auto const *buf = Read<const unsigned char *>(surf, 0x14u)) g_VoxelDirty.Invalidate(buf);
+void MaterializePendingVoxels() {
+    auto &surface = g_VoxelPending;
+    if (!surface.active) return;
+    if (surface.deferred_zero && !surface.backing_is_zero) {
+        auto const bytes = std::size_t(surface.w) * surface.h;
+        if (CpuHasAvx2()) Avx2FillBytes(surface.buf, bytes, 0);
+        else std::memset(surface.buf, 0, bytes);
+    }
+    g_VoxelDirty.BeginZeroClear(surface.buf, surface.w, surface.h);
+    for (int i = 0; i < surface.count; ++i) {
+        auto const &layer = surface.layers[i];
+        VoxelPoseCache::BlitView(surface.buf, surface.w, layer);
+        g_VoxelDirty.Expand(surface.buf, surface.w, surface.h, layer.drawn_box);
+    }
+    surface.Reset();
+}
+
+void PrepareVoxelBuffers(const unsigned char *dst, const unsigned char *src = nullptr) {
+    if (g_VoxelPending.Contains(dst) || g_VoxelPending.Contains(src)) MaterializePendingVoxels();
+    if (g_VoxelDirty.Contains(dst)) g_VoxelDirty.Invalidate();
+}
+
+void PrepareVoxelSurfaces(Address dst, Address src = 0) {
+    if (!g_VoxelDirty.valid && !g_VoxelPending.active) return;
+    auto buffer = [](Address surf) -> const unsigned char * {
+        if (!surf) return nullptr;
+        Address const vt = Read<Address>(surf);
+        if (vt != 0x007E2070u && vt != 0x007E85D4u) return nullptr;
+        return Read<const unsigned char *>(surf, 0x14u);
+    };
+    PrepareVoxelBuffers(buffer(dst), g_VoxelPending.active ? buffer(src) : nullptr);
 }
 
 void FlushIfTarget(Address surf) {
@@ -569,7 +597,7 @@ std::size_t EmitAresGuard(std::uint8_t *stub, Address stub_va, Address origin, A
     return 0;
 }
 
-void InstallFastSyringeTrampolines() {
+void InstallFastSyringeTrampolines(RetailPaths &paths, bool enable_layer_sort) {
     Address cursor = 0x00010000u;
     while (cursor < 0x7FFF0000u) {
         MEMORY_BASIC_INFORMATION region{};
@@ -600,6 +628,11 @@ void InstallFastSyringeTrampolines() {
         // Leave incomplete or oversized hook chains intact.
         unsigned const stolen_offset = hook_count * syringe_block_size;
         if (page[stolen_offset] == 0x60 && page[stolen_offset + 1] == 0x9C) continue;
+
+        // Ares may own the first six bytes, but the complete original sort loop must still match.
+        if (enable_layer_sort && origin == 0x00551A30u
+            && CodeHash(origin + 6u, layer_sort_hook, Fnv1aSpan(page + stolen_offset, 6)) == layer_sort_entry_hash
+            && CodeHash(layer_sort_hook + 7u, 0x00551A85u) == layer_sort_tail_hash) paths.layer_sort = true;
 
         if (hook_count == 1 && Read<unsigned char>(hook_fns[0]) == 0xB8
             && Read<unsigned char>(hook_fns[0] + 5u) == 0xC3) {
@@ -695,30 +728,46 @@ unsigned char __fastcall FastBSurfaceFillRect(Address self, void *, const BoxRec
     using FillRectFn = unsigned char (__thiscall *)(Address, const BoxRect *, const BoxRect *, int);
     auto const retail = reinterpret_cast<FillRectFn>(0x007BB050u);
     FlushIfTarget(self);
-    if (!self || !cliprect || !fillrect || Read<Address>(self) != 0x007E2070u)
+    if (!self || !cliprect || !fillrect || Read<Address>(self) != 0x007E2070u) {
+        PrepareVoxelSurfaces(self);
         return retail(self, cliprect, fillrect, color);
+    }
 
     int const w = Read<int>(self, 4), h = Read<int>(self, 8), bpp = Read<int>(self, 0x10);
     auto *buf = Read<unsigned char *>(self, 0x14);
     FlushIfPointer(buf);
     bool const zero_clear = bpp == 1 && color == 0;
-    if (buf == g_VoxelDirty.buf && (!zero_clear || w != g_VoxelDirty.w || h != g_VoxelDirty.h))
-        g_VoxelDirty.Invalidate(buf);
-    if (bpp != 1 && bpp != 2) return retail(self, cliprect, fillrect, color);
+    if (bpp != 1 && bpp != 2) {
+        PrepareVoxelBuffers(buf);
+        return retail(self, cliprect, fillrect, color);
+    }
     BoxRect rect{};
     if (!BSurfaceFillClip(w, h, *cliprect, *fillrect, rect)) return 0;
     if (!buf || w > INT32_MAX / bpp || std::uint64_t(w) * h * bpp > UINTPTR_MAX - reinterpret_cast<Address>(buf))
         return 0;
 
     BoxRect const orig_rect = rect;
-    if (zero_clear && g_VoxelDirty.Matches(buf, w, h)
-        && rect.x <= g_VoxelDirty.x0 && rect.y <= g_VoxelDirty.y0
-        && rect.x + rect.width >= g_VoxelDirty.x1 && rect.y + rect.height >= g_VoxelDirty.y1) {
-        rect = g_VoxelDirty.DirtyBox();
-        if (!rect.Valid()) {
-            g_VoxelDirty.BeginZeroClear(buf, w, h);
-            return 1;
-        }
+    if (zero_clear && g_VoxelPending.TryDiscardCovered(buf, w, h, orig_rect)) {
+        // Outside a pass, resolve only the deferred clear, never the discarded layers.
+        if (!g_BlitQueue.Active()) MaterializePendingVoxels();
+        return 1;
+    }
+    bool const full_clear = zero_clear && orig_rect.x == 0 && orig_rect.y == 0
+        && orig_rect.width == w && orig_rect.height == h;
+    if (full_clear && g_BlitQueue.Active() && !g_VoxelDirty.Matches(buf, w, h)) {
+        if (g_VoxelPending.active && g_VoxelPending.buf != buf) MaterializePendingVoxels();
+        g_VoxelPending.BeginDeferredClear(buf, w, h);
+        g_VoxelDirty.Invalidate(buf);
+        return 1;
+    }
+    if (g_VoxelPending.Contains(buf)) MaterializePendingVoxels();
+    bool clears_dirty = false;
+    if (zero_clear && g_VoxelDirty.Matches(buf, w, h)) {
+        auto const dirty = g_VoxelDirty.DirtyBox();
+        clears_dirty = !dirty.Valid() || orig_rect.Covers(dirty);
+        if (clears_dirty) rect = dirty;
+    } else if (g_VoxelDirty.Contains(buf)) {
+        g_VoxelDirty.Invalidate();
     }
     int const pitch = w * bpp;
     auto *start = buf + std::size_t(rect.y) * pitch + std::size_t(rect.x) * bpp;
@@ -737,8 +786,13 @@ unsigned char __fastcall FastBSurfaceFillRect(Address self, void *, const BoxRec
             else FillRow16(row, static_cast<int>(pixels), value);
         }
     }
-    if (zero_clear && orig_rect.x == 0 && orig_rect.y == 0 && orig_rect.width == w && orig_rect.height == h)
+    if (clears_dirty && g_BlitQueue.Active()) {
+        if (g_VoxelPending.active) MaterializePendingVoxels();
+        g_VoxelPending.BeginZeroBacking(buf, w, h);
+        g_VoxelDirty.Invalidate(buf);
+    } else if (full_clear || clears_dirty) {
         g_VoxelDirty.BeginZeroClear(buf, w, h);
+    }
     return 1;
 }
 
@@ -888,12 +942,6 @@ static_assert(AddCellOffsetPacked(0x0001FFFF, 1u) == 0x00010000);
 static_assert(AddCellOffsetPacked(0x00010001, 0xFFFFFFFFu) == 0);
 static_assert(PackedCellIndex(0x01FF01FF) == 0x3FFFF && PackedCellIndex(0x02000000) == 0x40000);
 static_assert(PackedCellIndex(0x0000FFFF) == -1 && PackedCellIndex(0x0001FFFF) == 511);
-
-short *__fastcall FastObjectGetMapCoords(const void *obj, void *, short *out_cell) {
-    auto const packed = PackCoordsDiv256(reinterpret_cast<Address>(obj));
-    std::memcpy(out_cell, &packed, sizeof(packed));
-    return out_cell;
-}
 
 using QueryInt = int (__thiscall *)(Address);
 using CombatDamage = int (__thiscall *)(Address, int);
@@ -1267,6 +1315,10 @@ bool ValidatePgiIntegrity() {
 }
 
 void InstallDirectFastPaths(const RetailPaths &paths) {
+    auto const sort = InspectSortY([](Address begin, Address end) { return CodeHash(begin, end); });
+    g_SortYObjOk = sort.object;
+    g_SortYAnimOk = sort.animation;
+    g_SortYBldgOk = sort.building;
     if (paths.fast_syringe_hooks && CpuHasAvx2() && ValidatePgiIntegrity()) {
         for (auto const &p : kPgiSlots)
             PatchVtableSlot(p.slot, p.original, reinterpret_cast<Address>(p.replacement));
@@ -1292,7 +1344,8 @@ void InstallDirectFastPaths(const RetailPaths &paths) {
         static constexpr std::uint8_t compare_sort_y[] = {
             0x56, 0x8B, 0xF1, 0x8B, 0x4C, 0x24, 0x08, 0x57, 0x8B, 0x01, 0xFF, 0x90, 0xB8, 0x00, 0x00, 0x00
         };
-        if (paths.fast_sort_y && MatchesCode(0x005F6220u, compare_sort_y))
+        if ((paths.fast_sort_y || g_SortYObjOk || g_SortYAnimOk || g_SortYBldgOk)
+            && MatchesCode(0x005F6220u, compare_sort_y))
             PatchRel32Jump(0x005F6220u, reinterpret_cast<Address>(&FastObjectCompareSortY));
 
         if (MatchesCode(0x0070E140u, get_weapon))
@@ -1392,10 +1445,16 @@ void InstallDirectFastPaths(const RetailPaths &paths) {
         };
         if (MatchesCode(0x00565730u, map_by_coord))
             PatchRel32Jump(0x00565730u, reinterpret_cast<Address>(&FastMapCellByCoord));
-        if (MatchesCode(0x005657A0u, map_by_cell))
-            PatchRel32Jump(0x005657A0u, reinterpret_cast<Address>(&FastMapCellByCell));
-        if (fast_cell_untouched) {
-            PatchRel32Jump(0x0041BEA0u, reinterpret_cast<Address>(&FastObjectGetMapCoords));
+        if (MatchesCode(0x005657A0u, map_by_cell) && IsExecCode(0x005657A0u, 56)
+            && CodeHash(0x005657A0u, 0x005657D8u) == 0x636B2071u) {
+            std::uint8_t buf[56];
+            auto const len = EmitMapCellByCellInPlace(buf, 0x005657A0u, reinterpret_cast<Address>(&FastMapCellByCell));
+            PatchInlineCode(0x005657A0u, buf, len);
+        }
+        if (fast_cell_untouched && IsExecCode(0x0041BEA0u, 61)) {
+            std::uint8_t buf[61];
+            auto const len = EmitObjectGetMapCoordsInPlace(buf);
+            PatchInlineCode(0x0041BEA0u, buf, len);
             PatchRel32Jump(0x00703B10u, reinterpret_cast<Address>(&FastTechno703B10));
             PatchRel32Jump(0x00704240u, reinterpret_cast<Address>(&FastTechno704240));
         }
@@ -1478,7 +1537,7 @@ const RetailPaths &Features() {
                     reinterpret_cast<LPCWSTR>(&MTSyringeHooks), &pinned)) {
                 return kNoRetailPaths;
             }
-            if (paths.fast_syringe_hooks) InstallFastSyringeTrampolines();
+            if (paths.fast_syringe_hooks) InstallFastSyringeTrampolines(paths, settings.EffectiveLayerSort());
             InstallDirectFastPaths(paths);
             if (paths.smooth_path_budget) {
                 LARGE_INTEGER frequency{};
@@ -2077,12 +2136,12 @@ bool TryInlineSortY(Address obj, int &out_key) {
     Address const sort_fn = Read<Address>(vt, 0xB8);
     Address const render_fn = Read<Address>(vt, 0xAC);
     Address const center_fn = Read<Address>(vt, 0x48);
-    if (sort_fn == 0x5F6BD0 && render_fn == 0x41BE00 && center_fn == 0x5F65A0) {
+    if (g_SortYObjOk && sort_fn == 0x5F6BD0 && render_fn == 0x41BE00 && center_fn == 0x5F65A0) {
         out_key = static_cast<int>(static_cast<std::uint32_t>(Read<int>(obj, 0xA0))
             + static_cast<std::uint32_t>(Read<int>(obj, 0x9C)));
         return true;
     }
-    if (sort_fn == 0x449410 && render_fn == 0x459EF0) {
+    if (g_SortYBldgOk && sort_fn == 0x449410 && render_fn == 0x459EF0) {
         Address const btype = Read<Address>(obj, 0x520);
         if (!btype) return false;
         std::uint32_t const base = (static_cast<std::uint32_t>(Read<int>(obj, 0xA0)) - 0x80u)
@@ -2092,7 +2151,7 @@ bool TryInlineSortY(Address obj, int &out_key) {
         out_key = static_cast<int>(base + static_cast<std::uint32_t>(adj));
         return true;
     }
-    if (sort_fn == 0x422BC0 && render_fn == 0x41BE00 && center_fn == 0x422BE0) {
+    if (g_SortYAnimOk && sort_fn == 0x422BC0 && render_fn == 0x41BE00 && center_fn == 0x422BE0) {
         Address const owner = Read<Address>(obj, 0xCC);
         std::uint32_t ox = 0, oy = 0;
         if (owner) {
@@ -4117,8 +4176,8 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTAlphaShapeDraw(SyringeRegist
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTDSurfaceBlit(SyringeRegisters *r) {
-    if (g_VoxelDirty.valid && r && r->origin == dsurface_blit_hook && r->ESP)
-        InvalidateVoxelDestination(Read<Address>(r->ESP, 0x34));
+    if ((g_VoxelPending.active || g_VoxelDirty.valid) && r && r->origin == dsurface_blit_hook && r->ESP)
+        PrepareVoxelSurfaces(Read<Address>(r->ESP, 0x34), Read<Address>(r->ESP, 0xA4));
     if (g_BlitQueue.HasPending() && r && r->ESP) {
         FlushIfTarget(Read<Address>(r->ESP, 0x34));
         FlushIfTarget(Read<Address>(r->ESP, 0xA4));
@@ -4151,7 +4210,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTDSurfaceBlit(SyringeRegister
     if (!locked) return 0;
     const auto &dst = dst_lock.desc;
     const auto &src = src_lock.desc;
-    g_VoxelDirty.Invalidate(static_cast<const unsigned char *>(dst.lpSurface));
+    PrepareVoxelBuffers(static_cast<const unsigned char *>(dst.lpSurface), static_cast<const unsigned char *>(src.lpSurface));
     if (std::memcmp(&src.ddpfPixelFormat, &dst.ddpfPixelFormat, sizeof(DDPIXELFORMAT)) != 0) return 0;
 
     auto const dwin = Read<BoxRect>(r->ESP, 0x78);
@@ -4173,7 +4232,8 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTDSurfaceBlit(SyringeRegister
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTXSurfaceBlit(SyringeRegisters *r) {
-    if (r && r->origin == xsurface_blit_hook) InvalidateVoxelDestination(r->ESI);
+    if ((g_VoxelPending.active || g_VoxelDirty.valid) && r && r->origin == xsurface_blit_hook)
+        PrepareVoxelSurfaces(r->ESI, r->ESP ? Read<Address>(r->ESP, 0x30) : 0);
     if (g_BlitQueue.HasPending() && r) {
         FlushIfTarget(r->ESI);
         if (r->ESP) FlushIfTarget(Read<Address>(r->ESP, 0x30));
@@ -4204,7 +4264,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTXSurfaceBlit(SyringeRegister
     if (!acquired) return 0;
     const auto &dst_view = dst_guard.view;
     const auto &src_view = src_guard.view;
-    g_VoxelDirty.Invalidate(dst_view.base);
+    PrepareVoxelBuffers(dst_view.base, src_view.base);
     if (dst_view.bpp != src_view.bpp) return 0;
     if (!BlitClip(drect, {0, 0, dst_view.width, dst_view.height}, srect, {0, 0, src_view.width, src_view.height})) {
         return 0;
@@ -4221,7 +4281,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTXSurfaceBlit(SyringeRegister
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTXSurfaceFillRect(SyringeRegisters *r) {
-    if (r && g_VoxelDirty.Contains(reinterpret_cast<const unsigned char *>(r->ESI))) g_VoxelDirty.Invalidate();
+    if (r) PrepareVoxelBuffers(reinterpret_cast<const unsigned char *>(r->ESI));
     if (g_BlitQueue.HasPending() && r) {
         FlushIfTarget(r->EDI);
         FlushIfPointer(reinterpret_cast<const unsigned char *>(r->ESI));
@@ -4297,8 +4357,8 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTRegisterDirtyArea(SyringeReg
 
 namespace {
 
-unsigned RetailBlitFallback(const unsigned char *dbuffer) {
-    if (g_VoxelDirty.Contains(dbuffer)) g_VoxelDirty.Invalidate();
+unsigned RetailBlitFallback(const unsigned char *dbuffer, const unsigned char *sbuffer) {
+    PrepareVoxelBuffers(dbuffer, sbuffer);
     FlushIfPointer(dbuffer);
     return 0;
 }
@@ -4353,6 +4413,7 @@ struct BlitRows16 {
     Address blitter;
     int height;
     unsigned char *dbuffer;
+    const unsigned char *sbuffer;
 
     unsigned Run(BlitOp op, unsigned flags = 0) const {
         constexpr unsigned done = Rle ? 0x00437EE0u : 0x0043797Au;
@@ -4362,9 +4423,8 @@ struct BlitRows16 {
         cmd.height = height;
         cmd.width = Read<int>(stack, Rle ? 0x74 : 0x54);
         cmd.dbuffer = dbuffer;
-        cmd.sbuffer = Rle ? reinterpret_cast<const unsigned char *>(regs.EDI)
-                          : Read<const unsigned char *>(stack, 0x60);
-        if (cmd.width <= 0 || !cmd.dbuffer || !cmd.sbuffer) return RetailBlitFallback(dbuffer);
+        cmd.sbuffer = sbuffer;
+        if (cmd.width <= 0 || !cmd.dbuffer || !cmd.sbuffer) return RetailBlitFallback(dbuffer, sbuffer);
         cmd.dstride = Read<int>(stack, Rle ? 0x94 : 0x68);
         if constexpr (Rle) cmd.leadskip = Read<int>(stack, 0x98);
         else cmd.sstride = Read<int>(stack, 0x74);
@@ -4374,12 +4434,13 @@ struct BlitRows16 {
             cmd.mask = Read<std::uint16_t>(blitter, 4);
         } else {
             cmd.xlat = Read<const std::uint16_t *>(blitter, 4);
-            if (!cmd.xlat) return RetailBlitFallback(dbuffer);
+            if (!cmd.xlat) return RetailBlitFallback(dbuffer, sbuffer);
             if (flags & BlitLucent) cmd.mask = Read<std::uint16_t>(blitter, cmd.use_alpha ? 0x0C : 8);
             if (flags & BlitTint) cmd.tint = Read<std::uint16_t>(stack, Rle ? 0xB0 : 0x80);
         }
-        if (cmd.use_z && !LoadBlitDepth(cmd, regs, Rle)) return RetailBlitFallback(dbuffer);
-        if (cmd.use_alpha && !LoadBlitAlpha(cmd, stack, blitter, Rle)) return RetailBlitFallback(dbuffer);
+        if (cmd.use_z && !LoadBlitDepth(cmd, regs, Rle)) return RetailBlitFallback(dbuffer, sbuffer);
+        if (cmd.use_alpha && !LoadBlitAlpha(cmd, stack, blitter, Rle)) return RetailBlitFallback(dbuffer, sbuffer);
+        PrepareVoxelBuffers(dbuffer, Rle ? sbuffer : nullptr);
         if (g_BlitQueue.TargetContains(cmd.dbuffer, cmd.dstride, height, cmd.y0)) {
             auto off_stack = [stack](const void *ptr) {
                 auto const address = reinterpret_cast<Address>(ptr);
@@ -4396,6 +4457,10 @@ struct BlitRows16 {
                 if (stable_tables && off_stack(cmd.sbuffer) && off_stack(cmd.zs) && g_BlitQueue.EnqueueRle(cmd))
                     return done;
             } else if (stable_tables) {
+                if (g_VoxelPending.Contains(cmd.sbuffer)) {
+                    if (g_BlitQueue.EnqueueVoxelLayers(cmd, g_VoxelPending)) return done;
+                    MaterializePendingVoxels();
+                }
                 auto const &dirty = g_VoxelDirty;
                 BoxRect local_dirty;
                 const BoxRect *known_nonzero_src = nullptr;
@@ -4409,6 +4474,7 @@ struct BlitRows16 {
                 if (g_BlitQueue.EnqueueBit(cmd, cmd.sbuffer, cmd.sstride, known_nonzero_src)) return done;
             }
         }
+        if (g_VoxelPending.Contains(cmd.sbuffer)) MaterializePendingVoxels();
         FlushIfPointer(dbuffer);
         g_BlitQueue.ExecuteCmdRange(cmd, 0, height);
         return done;
@@ -4420,12 +4486,13 @@ struct BlitRows16 {
 extern "C" __declspec(dllexport) unsigned __cdecl MTBitBlitFast(SyringeRegisters *r) {
     if (!r || r->origin != bit_blit_hook || !r->ESP) return 0;
     auto *const dbuffer = Read<unsigned char *>(r->ESP, 0x14);
-    if (!Features().fast_blitters) return RetailBlitFallback(dbuffer);
+    auto const *sbuffer = Read<const unsigned char *>(r->ESP, 0x60);
+    if (!Features().fast_blitters) return RetailBlitFallback(dbuffer, sbuffer);
     int const height = static_cast<int>(r->ESI);
     if (height <= 0) return 0x0043797Au;
     Address const blitter = Read<Address>(r->ESP, 0x70);
-    if (!blitter || !Read<Address>(blitter)) return RetailBlitFallback(dbuffer);
-    BlitRows16<false> const rows{*r, blitter, height, dbuffer};
+    if (!blitter || !Read<Address>(blitter)) return RetailBlitFallback(dbuffer, sbuffer);
+    BlitRows16<false> const rows{*r, blitter, height, dbuffer, sbuffer};
     switch (Method<Address>(blitter, 4)) {
     case 0x4912B0u: return rows.Run(BlitOp::BitTransXlat);
     case 0x4924C0u: return rows.Run(BlitOp::BitPlainXlat);
@@ -4437,19 +4504,20 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTBitBlitFast(SyringeRegisters
     case 0x494F20u: return rows.Run(BlitOp::BitTransLucent75AlphaZRead, BlitZ | BlitAlpha | BlitLucent);
     case 0x4950C0u: return rows.Run(BlitOp::BitTransLucent50AlphaZRead, BlitZ | BlitAlpha | BlitLucent);
     case 0x495250u: return rows.Run(BlitOp::BitTransLucent25AlphaZRead, BlitZ | BlitAlpha | BlitLucent);
-    default: return RetailBlitFallback(dbuffer);
+    default: return RetailBlitFallback(dbuffer, sbuffer);
     }
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTRLEBlitFast(SyringeRegisters *r) {
     if (!r || r->origin != rle_blit_hook || !r->ESP) return 0;
     auto *const dbuffer = Read<unsigned char *>(r->ESP, 0x88);
-    if (!Features().fast_blitters) return RetailBlitFallback(dbuffer);
+    auto const *sbuffer = reinterpret_cast<const unsigned char *>(r->EDI);
+    if (!Features().fast_blitters) return RetailBlitFallback(dbuffer, sbuffer);
     int const height = static_cast<int>(r->EAX);
     if (height <= 0) return 0x00437EE0u;
     Address const blitter = Read<Address>(r->ESP, 0x90);
-    if (!blitter || !Read<Address>(blitter)) return RetailBlitFallback(dbuffer);
-    BlitRows16<true> const rows{*r, blitter, height, dbuffer};
+    if (!blitter || !Read<Address>(blitter)) return RetailBlitFallback(dbuffer, sbuffer);
+    BlitRows16<true> const rows{*r, blitter, height, dbuffer, sbuffer};
     switch (Method<Address>(blitter, 4)) {
     case 0x4960A0u: return rows.Run(BlitOp::RleTransXlat);
     case 0x496250u: return rows.Run(BlitOp::RleTransDarken, BlitDarken);
@@ -4470,13 +4538,14 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTRLEBlitFast(SyringeRegisters
     case 0x4984D0u: return rows.Run(BlitOp::RleTransLucent75AlphaZRead, BlitZ | BlitAlpha | BlitLucent);
     case 0x4986D0u: return rows.Run(BlitOp::RleTransLucent50AlphaZRead, BlitZ | BlitAlpha | BlitLucent);
     case 0x4988C0u: return rows.Run(BlitOp::RleTransLucent25AlphaZRead, BlitZ | BlitAlpha | BlitLucent);
-    default: return RetailBlitFallback(dbuffer);
+    default: return RetailBlitFallback(dbuffer, sbuffer);
     }
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTVoxelCacheReset(SyringeRegisters *r) {
+    FlushBlitQueue();
+    g_VoxelPending.Reset();
     g_VoxelDirty.Invalidate();
-    if (g_BlitQueue.HasPending()) FlushBlitQueue();
     const auto &features = Features();
     if (r && r->origin == voxel_reset_hook && (features.voxel_cache || features.bullet_voxel_cache)) {
         g_VoxelEpoch.fetch_add(1, std::memory_order_relaxed);
@@ -4488,20 +4557,21 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTVoxelCacheBlit(SyringeRegist
     const auto &features = Features();
     if (!r || r->origin != voxel_blit_hook) return 0;
     if (!features.voxel_cache || !r->ESP || MTRuntime::In_Parallel_Region()) {
+        MaterializePendingVoxels();
         g_VoxelDirty.Invalidate();
         return 0;
     }
 
     Address const dest = Read<Address>(0x00887314);
     if (!dest || Read<Address>(dest) != 0x7E2070) {
-        InvalidateVoxelDestination(dest);
+        PrepareVoxelSurfaces(dest);
         return 0;
     }
     int const surf_w = Read<int>(dest, 0x04);
     int const surf_h = Read<int>(dest, 0x08);
     auto *surf_buf = Read<unsigned char *>(dest, 0x14);
     auto fallback = [surf_buf] {
-        g_VoxelDirty.Invalidate(surf_buf);
+        PrepareVoxelBuffers(surf_buf);
         return 0u;
     };
     if (surf_w <= 0 || surf_h <= 0 || !surf_buf || Read<int>(dest, 0x10) != 1
@@ -4540,11 +4610,36 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTVoxelCacheBlit(SyringeRegist
     BoxRect const clip = Read<BoxRect>(clip_addr);
 
     static thread_local VoxelPoseCache cache;
+    static thread_local std::uint64_t cache_pass = 0;
+    auto evict = [] {
+        FlushBlitQueue();
+        // Layers not yet submitted to the queue also borrow the decoded pixels.
+        if (g_VoxelPending.count) MaterializePendingVoxels();
+    };
+    auto const pass_id = g_BlitQueue.PassId();
+    if (cache_pass != pass_id) {
+        // Prior-pass pins no longer protect any layers that survived the next tank's clear.
+        if (g_VoxelPending.count || g_BlitQueue.HasDirectBit()) evict();
+        cache_pass = pass_id;
+    }
     cache.SyncArena(vox_buf, vox_cur, g_VoxelEpoch.load(std::memory_order_relaxed));
-    BoxRect drawn;
-    if (!cache.TryBlit(surf_buf, surf_w, surf_h, surf_w, clip, dest_rect, packed, vox_cur, translator, &drawn))
-        return fallback();
-    g_VoxelDirty.Expand(surf_buf, surf_w, surf_h, drawn);
+    bool deferred = false;
+    if (g_BlitQueue.Active() && g_VoxelPending.Matches(surf_buf, surf_w, surf_h)
+        && g_VoxelPending.count < VoxelSurfacePendingLayers::MaxLayers) {
+        VoxelPoseView view;
+        deferred = cache.TryAcquireRemapped(surf_w, surf_h, clip, dest_rect, packed, vox_cur, translator,
+                                            pass_id, evict, view) && g_VoxelPending.AddLayer(view);
+    }
+    if (!deferred) {
+        // An unpinned decode may reuse any way, including a layer from a different surface.
+        if (g_VoxelPending.active && (g_VoxelPending.buf == surf_buf || g_VoxelPending.count))
+            MaterializePendingVoxels();
+        if (g_BlitQueue.HasDirectBit()) FlushBlitQueue();
+        BoxRect drawn;
+        if (!cache.TryBlit(surf_buf, surf_w, surf_h, surf_w, clip, dest_rect, packed, vox_cur, translator, &drawn))
+            return fallback();
+        g_VoxelDirty.Expand(surf_buf, surf_w, surf_h, drawn);
+    }
     if (rtti == 1) {
         Write(0x00B1CFC0, WestwoodRectUnion(Read<BoxRect>(0x00B1CFC0), dest_rect));
     }
@@ -4582,6 +4677,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTBulletCreateFast(SyringeRegi
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTBulletDrawVoxel(SyringeRegisters *r) {
+    MaterializePendingVoxels();
     g_VoxelDirty.Invalidate();
     if (!r || r->origin != bullet_voxel_hook || !Features().bullet_voxel_cache) return 0;
     pending.active = false;
@@ -4647,6 +4743,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTBulletDrawVoxel(SyringeRegis
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTBulletDrawVoxelStore(SyringeRegisters *r) {
+    MaterializePendingVoxels();
     g_VoxelDirty.Invalidate();
     if (!r || r->origin != bullet_voxel_store_hook || !Features().bullet_voxel_cache || !pending.active) return 0;
     pending.active = false;
@@ -5010,8 +5107,8 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTIonBlastDrawAll(SyringeRegis
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTLayerSort(SyringeRegisters *r) {
     const auto &features = Features();
-    if (!r || r->origin != layer_sort_hook || !features.layer_sort || !features.fast_sort_y
-        || r->EBX != 0 || !r->EBP) return 0;
+    if (!r || r->origin != layer_sort_hook || !features.layer_sort
+        || !(features.fast_sort_y || g_SortYObjOk || g_SortYAnimOk) || r->EBX != 0 || !r->EBP) return 0;
     int const count = Read<int>(r->EBP, 0x10);
     Address const vec_addr = Read<Address>(r->EBP, 0x04);
     if (count < 2 || !vec_addr) return 0;

@@ -348,6 +348,47 @@ inline std::size_t EmitCellGetHeightInPlace(std::uint8_t *dst, std::uint32_t sit
     return syringe_detail::EmitWithJump(dst, site_va, body, slow_va);
 }
 
+// Missing cells and invalid indices pass the original map and cell pointer to the fallback.
+inline std::size_t EmitMapCellByCellInPlace(std::uint8_t *dst, std::uint32_t site_va, std::uint32_t oob_va) {
+    if (!dst) return 0;
+    static constexpr std::uint8_t index[] = {
+        0x8B, 0x44, 0x24, 0x04, 0x0F, 0xBF, 0x50, 0x02, 0x0F, 0xBF, 0x00,
+        0xC1, 0xE2, 0x09, 0x03, 0xC2, 0x3D, 0x00, 0x00, 0x04, 0x00, 0x73, 0x00
+    };
+    static constexpr std::uint8_t array[] = {0x8B, 0x91, 0x3C, 0x01, 0x00, 0x00, 0x85, 0xD2, 0x74, 0x00};
+    static constexpr std::uint8_t cell[] = {0x8B, 0x04, 0x82, 0x85, 0xC0, 0x74, 0x00};
+    static constexpr std::uint8_t done[] = {0xC2, 0x04, 0x00};
+    constexpr auto size = sizeof(index) + sizeof(array) + sizeof(cell) + sizeof(done) + 5;
+    static_assert(size == 48 && size <= 56);
+    std::size_t pos = 0;
+    auto emit = [&]<std::size_t N>(const std::uint8_t (&bytes)[N]) {
+        std::memcpy(dst + pos, bytes, N);
+        pos += N;
+        return pos;
+    };
+    std::size_t const branches[] = {emit(index), emit(array), emit(cell)};
+    emit(done);
+    for (auto after : branches) dst[after - 1] = static_cast<std::uint8_t>(pos - after);
+    dst[pos++] = 0xE9;
+    syringe_detail::Store32(dst + pos, oob_va - (site_va + static_cast<std::uint32_t>(size)));
+    return size;
+}
+
+// Both coordinates truncate toward zero and the call returns the caller's output pointer.
+inline std::size_t EmitObjectGetMapCoordsInPlace(std::uint8_t *dst) {
+    if (!dst) return 0;
+    static constexpr std::uint8_t code[] = {
+        0x8B, 0x81, 0x9C, 0x00, 0x00, 0x00, 0x99, 0x81, 0xE2, 0xFF, 0x00, 0x00, 0x00,
+        0x03, 0xC2, 0xC1, 0xF8, 0x08, 0x0F, 0xB7, 0xC0, 0x50,
+        0x8B, 0x81, 0xA0, 0x00, 0x00, 0x00, 0x99, 0x81, 0xE2, 0xFF, 0x00, 0x00, 0x00,
+        0x03, 0xC2, 0xC1, 0xF8, 0x08, 0xC1, 0xE0, 0x10, 0x5A, 0x0B, 0xC2,
+        0x8B, 0x54, 0x24, 0x04, 0x89, 0x02, 0x8B, 0xC2, 0xC2, 0x04, 0x00
+    };
+    static_assert(sizeof(code) == 57);
+    std::memcpy(dst, code, sizeof(code));
+    return sizeof(code);
+}
+
 // Flat cells return Z minus terrain and bridge height. Every fallback receives the original this in ECX.
 inline std::size_t EmitObjectGetHeightInPlace(std::uint8_t *dst, std::uint32_t site_va, std::uint32_t slow_va) {
     if (!dst) return 0;
@@ -702,6 +743,25 @@ struct RetailPaths {
     }
 };
 
+struct SortYIntegrity {
+    bool object, animation, building;
+};
+
+template<class Span>
+SortYIntegrity InspectSortY(Span span) {
+    bool const render_41be00 = span(0x0041BE00u, 0x0041BE2Du) == 0x6E60E629u;
+    // Attached animations also read the owner's center coordinates.
+    bool const center = render_41be00 && span(0x005F65A0u, 0x005F65C1u) == 0xEBE84254u;
+    return {
+        center && span(0x005F6BD0u, 0x005F6C06u) == 0xD9916A06u,
+        center && span(0x00422BC0u, 0x00422BD2u) == 0xF24D022Fu
+            && span(0x00422BE0u, 0x00422C65u) == 0x81221A75u,
+        span(0x00449410u, 0x0044943Eu) == 0x29EBEAE9u && span(0x00459EF0u, 0x00459F1Bu) == 0x0A83266Du
+    };
+}
+
+inline constexpr std::uint32_t layer_sort_entry_hash = 0x4EB1C684u, layer_sort_tail_hash = 0x2B1BD7DEu;
+
 // Excludes patched hook spans so runtime code hashes remain stable after installation.
 template<class Hash, class Word>
 RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
@@ -746,16 +806,12 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(voxel_reset_hook + 5, 0x5F9AD2) == 0x5F29C60F;
 
     p.layer_sort = s.EffectiveLayerSort()
-        && span(0x551A30, layer_sort_hook) == 0x4EB1C684
-        && span(layer_sort_hook + 7, 0x551A85) == 0x2B1BD7DE;
-    p.fast_sort_y = p.layer_sort
-        && span(0x5F6BD0, 0x5F6C06) == 0xD9916A06
-        && span(0x422BC0, 0x422BD2) == 0xF24D022F
-        && span(0x449410, 0x44943E) == 0x29EBEAE9
-        && span(0x41BE00, 0x41BE2D) == 0x6E60E629
-        && span(0x459EF0, 0x459F1B) == 0x0A83266D
-        && span(0x5F65A0, 0x5F65C1) == 0xEBE84254
-        && span(0x422BE0, 0x422C65) == 0x81221A75;
+        && span(0x551A30, layer_sort_hook) == layer_sort_entry_hash
+        && span(layer_sort_hook + 7, 0x551A85) == layer_sort_tail_hash;
+    if (p.layer_sort) {
+        auto const sort = InspectSortY(span);
+        p.fast_sort_y = sort.object && sort.animation && sort.building;
+    }
 
     bool const map_idx_ok = span(0x5657A0, 0x5657D8) == 0x636B2071;
     p.reveal_area1 = s.EffectiveReveal() && map_idx_ok
@@ -2935,6 +2991,12 @@ int ScanGround(GroundIndex &index, Scan &scan, bool early_health, bool stable, P
 struct BoxRect {
     int x = 0, y = 0, width = 0, height = 0;
     bool Valid() const { return width > 0 && height > 0; }
+
+    bool Covers(const BoxRect &r) const noexcept {
+        return x <= r.x && y <= r.y
+            && std::int64_t(x) + width >= std::int64_t(r.x) + r.width
+            && std::int64_t(y) + height >= std::int64_t(r.y) + r.height;
+    }
 };
 
 inline BoxRect IntersectRect(const BoxRect &bound, const BoxRect &draw) {
@@ -2960,6 +3022,81 @@ inline BoxRect IntersectRect(const BoxRect &bound, const BoxRect &draw) {
     if (r.height < 1) return {};
     return r;
 }
+
+struct VoxelPoseView {
+    const unsigned char *decoded = nullptr;
+    int src_width = 0;
+    const std::uint16_t *row_x0 = nullptr, *row_x1 = nullptr;
+    int end_high = 0;
+    BoxRect clip{}, draw{}, source{}, drawn_box{};
+
+    std::pair<int, int> RowSpan(int sy) const noexcept {
+        return {std::max<int>(source.x, row_x0[sy]),
+                std::min(source.x + source.width, row_x1[sy] + end_high)};
+    }
+};
+
+struct VoxelSurfacePendingLayers {
+    static constexpr int MaxLayers = 8;
+    unsigned char *buf = nullptr;
+    int w = 0, h = 0;
+    bool active = false, deferred_zero = false;
+    bool backing_is_zero = false;
+    int count = 0;
+    std::array<VoxelPoseView, MaxLayers> layers{};
+
+    void Reset() noexcept {
+        active = deferred_zero = backing_is_zero = false;
+        count = 0;
+    }
+
+    void BeginDeferredClear(unsigned char *p, int sw, int sh) noexcept {
+        buf = p;
+        w = sw;
+        h = sh;
+        active = deferred_zero = true;
+        backing_is_zero = false;
+        count = 0;
+    }
+
+    void BeginZeroBacking(unsigned char *p, int sw, int sh) noexcept {
+        buf = p;
+        w = sw;
+        h = sh;
+        active = backing_is_zero = true;
+        deferred_zero = false;
+        count = 0;
+    }
+
+    bool Matches(const unsigned char *p, int sw, int sh) const noexcept {
+        return active && p && p == buf && w == sw && h == sh;
+    }
+
+    bool CoveredBy(const BoxRect &r) const noexcept {
+        for (int i = 0; i < count; ++i) {
+            if (!r.Covers(layers[i].drawn_box)) return false;
+        }
+        return true;
+    }
+
+    bool TryDiscardCovered(const unsigned char *p, int sw, int sh, const BoxRect &r) noexcept {
+        if (!Matches(p, sw, sh) || !CoveredBy(r)) return false;
+        count = 0;
+        return true;
+    }
+
+    bool Contains(const unsigned char *p) const noexcept {
+        auto const base = reinterpret_cast<std::uintptr_t>(buf);
+        auto const a = reinterpret_cast<std::uintptr_t>(p);
+        return active && buf && a >= base && a - base < std::size_t(w) * h;
+    }
+
+    bool AddLayer(const VoxelPoseView &v) noexcept {
+        if (!active || count >= MaxLayers) return false;
+        if (v.decoded && v.drawn_box.Valid()) layers[count++] = v;
+        return true;
+    }
+};
 
 struct VoxelSurfaceDirtyTracker {
     const unsigned char *buf = nullptr;
@@ -3941,10 +4078,12 @@ class ParallelBlitQueue {
     unsigned char *base_ = nullptr;
     std::uintptr_t target_surface_ = 0;
     int height_ = 0, stride_ = 0, min_y_ = 0, max_y_ = 0;
-    bool active_ = false;
+    bool active_ = false, has_direct_bit_ = false;
+    std::uint64_t pass_id_ = 1;
 
     void Clear() {
         cmds_.clear();
+        has_direct_bit_ = false;
         scratch_size_ = 0;
         min_y_ = height_;
         max_y_ = 0;
@@ -4028,6 +4167,7 @@ class ParallelBlitQueue {
 
 public:
     void BeginPass(unsigned char *base, int height, int stride, std::uintptr_t target_surface = 0) {
+        if (++pass_id_ == 0) ++pass_id_;
         base_ = base;
         target_surface_ = target_surface;
         height_ = height;
@@ -4042,7 +4182,9 @@ public:
         target_surface_ = 0;
     }
     bool Active() const { return active_; }
+    std::uint64_t PassId() const noexcept { return pass_id_; }
     bool HasPending() const { return !cmds_.empty(); }
+    bool HasDirectBit() const noexcept { return has_direct_bit_; }
     unsigned char *Base() const { return base_; }
     std::uintptr_t TargetSurface() const { return active_ ? target_surface_ : 0u; }
 
@@ -4065,46 +4207,108 @@ public:
         return true;
     }
 
+    // Skipped rows advance both rings and the depth gradient at the original pitch.
+    static void AdvanceBlitCmd(BlitCmd &cmd, int dx, int dy, int width, int height) {
+        for (int k = 0; k < dy; ++k) Advance(cmd);
+        cmd.y0 += dy;
+        if (dx > 0) {
+            cmd.dbuffer += std::ptrdiff_t(dx) * 2;
+            cmd.sbuffer += dx;
+            auto advance_words = [dx](blit_detail::Buffer16 ring) {
+                ring.Advance(dx);
+                return ring.ptr;
+            };
+            if (cmd.zb) cmd.zb = advance_words({cmd.zb, cmd.z_end, cmd.z_size});
+            if (cmd.ab) cmd.ab = advance_words({cmd.ab, cmd.a_end, cmd.a_size});
+        }
+        cmd.width = width;
+        cmd.height = height;
+    }
+
+private:
+    static bool CropBit(BlitCmd &cmd, const unsigned char *src, int src_stride, const BoxRect *known_nonzero_src) {
+        cmd.sbuffer = src;
+        cmd.sstride = src_stride;
+        if (cmd.op == BlitOp::BitPlainXlat) return true;
+        BoxRect crop{0, 0, cmd.width, cmd.height};
+        if (known_nonzero_src) {
+            crop = IntersectRect(crop, *known_nonzero_src);
+            if (!crop.Valid()) return false;
+        } else {
+            bool const avx2 = CpuHasAvx2();
+            int top = 0;
+            while (top < cmd.height && RowIsAllZero(src + std::ptrdiff_t(top) * src_stride, cmd.width, avx2))
+                ++top;
+            if (top == cmd.height) return false;
+            int bottom = cmd.height;
+            while (bottom > top && RowIsAllZero(src + std::ptrdiff_t(bottom - 1) * src_stride, cmd.width, avx2))
+                --bottom;
+            crop.y = top;
+            crop.height = bottom - top;
+        }
+        AdvanceBlitCmd(cmd, crop.x, crop.y, crop.width, crop.height);
+        return true;
+    }
+
+public:
+    bool EnqueueDirectBit(BlitCmd cmd, const unsigned char *src, int src_stride,
+                          const BoxRect *known_nonzero_src = nullptr) {
+        if (!src || cmd.op >= BlitOp::RleTransXlat || !FitsRow(cmd)) return false;
+        if (!CropBit(cmd, src, src_stride, known_nonzero_src)) return true;
+        cmd.copied_bit = false;
+        if (!Push(cmd)) return false;
+        has_direct_bit_ = true;
+        return true;
+    }
+
+    bool EnqueueVoxelLayers(const BlitCmd &cmd, const VoxelSurfacePendingLayers &pending) {
+        if (!pending.Contains(cmd.sbuffer) || cmd.sstride != pending.w || !FitsRow(cmd)
+            || cmd.op == BlitOp::BitPlainXlat || cmd.op >= BlitOp::RleTransXlat) return false;
+        bool const z_write = cmd.op == BlitOp::BitTransXlatAlphaZReadWrite;
+        if (pending.count > 1 && z_write) return false;
+        if (!pending.count) return true;
+        auto const off = reinterpret_cast<std::uintptr_t>(cmd.sbuffer) - reinterpret_cast<std::uintptr_t>(pending.buf);
+        int const sx = int(off % pending.w), sy = int(off / pending.w);
+        if (cmd.width > pending.w - sx || cmd.height > pending.h - sy) return false;
+        BoxRect const window{sx, sy, cmd.width, cmd.height};
+        // Overlapping shadows and translucent pixels must blend with the destination only once.
+        if (cmd.op == BlitOp::BitTransDarken || cmd.op == BlitOp::BitTransDarkenZRead
+            || cmd.op >= BlitOp::BitTransLucent75AlphaZRead) {
+            for (int i = 1; i < pending.count; ++i) {
+                auto const box = IntersectRect(window, pending.layers[i].drawn_box);
+                for (int j = 0; j < i; ++j)
+                    if (IntersectRect(box, pending.layers[j].drawn_box).Valid()) return false;
+            }
+        }
+        auto const start = cmds_.size();
+        int const old_min = min_y_, old_max = max_y_;
+        bool const had_direct = has_direct_bit_;
+        for (int i = 0; i < pending.count; ++i) {
+            auto const &layer = pending.layers[i];
+            auto const inter = IntersectRect(window, layer.drawn_box);
+            if (!inter.Valid()) continue;
+            int const lx = layer.source.x + (inter.x - (layer.clip.x + layer.draw.x));
+            int const ly = layer.source.y + (inter.y - (layer.clip.y + layer.draw.y));
+            auto const *src = layer.decoded + std::size_t(ly) * layer.src_width + lx;
+            BlitCmd sub = cmd;
+            AdvanceBlitCmd(sub, inter.x - sx, inter.y - sy, inter.width, inter.height);
+            if (!EnqueueDirectBit(sub, src, layer.src_width)) {
+                // A failed submission leaves no partial sprite ahead of the fallback.
+                cmds_.resize(start);
+                min_y_ = old_min;
+                max_y_ = old_max;
+                has_direct_bit_ = had_direct;
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool EnqueueBit(BlitCmd cmd, const unsigned char *src, int src_stride,
                     const BoxRect *known_nonzero_src = nullptr) {
         if (!src || cmd.op >= BlitOp::RleTransXlat || !FitsRow(cmd)) return false;
-        if (cmd.op != BlitOp::BitPlainXlat) {
-            BoxRect crop{0, 0, cmd.width, cmd.height};
-            if (known_nonzero_src) {
-                crop = IntersectRect(crop, *known_nonzero_src);
-                if (!crop.Valid()) return true;
-            } else {
-                bool const avx2 = CpuHasAvx2();
-                int top = 0;
-                while (top < cmd.height && RowIsAllZero(src + std::ptrdiff_t(top) * src_stride, cmd.width, avx2))
-                    ++top;
-                if (top == cmd.height) return true;
-                int bottom = cmd.height;
-                while (bottom > top && RowIsAllZero(src + std::ptrdiff_t(bottom - 1) * src_stride, cmd.width, avx2))
-                    --bottom;
-                crop.y = top;
-                crop.height = bottom - top;
-            }
-
-            // Skipped rows advance both rings and the depth gradient at the original pitch.
-            cmd.sbuffer = src;
-            cmd.sstride = src_stride;
-            for (int k = 0; k < crop.y; ++k) Advance(cmd);
-            cmd.y0 += crop.y;
-            src = cmd.sbuffer;
-            if (crop.x > 0) {
-                cmd.dbuffer += std::ptrdiff_t(crop.x) * 2;
-                src += crop.x;
-                auto advance_words = [left = crop.x](blit_detail::Buffer16 ring) {
-                    ring.Advance(left);
-                    return ring.ptr;
-                };
-                if (cmd.zb) cmd.zb = advance_words({cmd.zb, cmd.z_end, cmd.z_size});
-                if (cmd.ab) cmd.ab = advance_words({cmd.ab, cmd.a_end, cmd.a_size});
-            }
-            cmd.width = crop.width;
-            cmd.height = crop.height;
-        }
+        if (!CropBit(cmd, src, src_stride, known_nonzero_src)) return true;
+        src = cmd.sbuffer;
         auto const width = std::size_t(cmd.width);
         if (std::size_t(cmd.height) > (ScratchLimit - scratch_size_) / width) return false;
         auto const offset = scratch_size_;
@@ -4935,6 +5139,7 @@ class VoxelPoseCache {
         const unsigned char *translator = nullptr;
         int width = 0, height = 0;
         std::uint64_t epoch = 0;
+        std::uint64_t pinned_pass = 0;
         std::vector<unsigned char> decoded;
         std::vector<std::uint16_t> row_x0, row_x1;
     };
@@ -5002,8 +5207,11 @@ private:
         return true;
     }
 
+    struct NoEvict { void operator()() const noexcept {} };
+
+    template<class OnEvict = NoEvict>
     const Pose *DecodePose(const unsigned char *packed, const unsigned char *arena_end, int width, int height,
-                           const unsigned char *remap_on_decode) {
+                           const unsigned char *remap_on_decode, std::uint64_t pin_pass = 0, OnEvict &&on_evict = {}) {
         if (!packed || width <= 0 || height <= 0 || std::uint64_t(width) * height > 65536u) return nullptr;
         if (arena_end && packed >= arena_end) return nullptr;
         if (sets_.empty() || next_way_.empty()) {
@@ -5021,15 +5229,18 @@ private:
         auto &ways = sets_[set];
         unsigned way = next_way_[set];
         for (unsigned i = 0; i < 2; ++i) {
-            auto const &pose = ways[i];
+            auto &pose = ways[i];
             if (pose.epoch == generation_ && pose.packed == packed && pose.translator == remap_on_decode
                 && pose.width == width && pose.height == height && !pose.decoded.empty()) {
+                pose.pinned_pass = pin_pass;
                 next_way_[set] = i == 0;
                 return &pose;
             }
             if (pose.epoch != generation_ || pose.decoded.empty()) way = i;
         }
         Pose &pose = ways[way];
+        if (pin_pass && pose.pinned_pass == pin_pass) on_evict();
+        pose.pinned_pass = 0;
 
         auto fail = [&pose]() -> const Pose * {
             pose.packed = nullptr;
@@ -5078,7 +5289,56 @@ private:
         pose.width = width;
         pose.height = height;
         pose.epoch = generation_;
+        pose.pinned_pass = pin_pass;
         return &pose;
+    }
+
+    static bool ValidBlit(int dest_w, int dest_h, const BoxRect &clip, const BoxRect &destination,
+                          const unsigned char *packed, const unsigned char *translator) noexcept {
+        if (!translator || !packed || dest_w <= 0 || dest_h <= 0) return false;
+        if (clip.x < 0 || clip.y < 0 || !clip.Valid()
+            || clip.width > dest_w - clip.x || clip.height > dest_h - clip.y) return false;
+        return destination.Valid() && std::uint64_t(destination.width) * destination.height <= 65536u
+            && destination.x >= -1048576 && destination.x <= 1048576
+            && destination.y >= -1048576 && destination.y <= 1048576;
+    }
+
+    template<class OnEvict>
+    bool AcquireClipped(const BoxRect &clip, const BoxRect &destination, const unsigned char *packed,
+                        const unsigned char *arena_end, const unsigned char *remap, std::uint64_t pin_pass,
+                        OnEvict &&on_evict, bool need_bounds, VoxelPoseView &out) {
+        BoxRect draw = destination;
+        BoxRect const bounds{0, 0, destination.width, destination.height};
+        BoxRect source = bounds;
+        if (!BlitClip(draw, clip, source, bounds)) return true;
+        auto const *pose = DecodePose(packed, arena_end, bounds.width, bounds.height, remap, pin_pass, on_evict);
+        if (!pose) return false;
+        // Only a 65536x1 pose can wrap a nonempty exclusive end to zero.
+        int const end_high = bounds.width == 65536 && pose->decoded.back() ? 65536 : 0;
+        out = {pose->decoded.data(), bounds.width, pose->row_x0.data(), pose->row_x1.data(),
+               end_high, clip, draw, source, {}};
+        if (!need_bounds) return true;
+        int min_x = source.x + source.width, max_x = source.x;
+        int min_y = source.height, max_y = 0;
+        for (int y = 0; y < source.height; ++y) {
+            int const sy = source.y + y;
+            auto [x0, x1] = out.RowSpan(sy);
+            if (x0 >= x1) continue;
+            if (source.width != bounds.width) {
+                auto const *row = out.decoded + std::size_t(sy) * bounds.width;
+                while (x0 < x1 && !row[x0]) ++x0;
+                while (x0 < x1 && !row[x1 - 1]) --x1;
+                if (x0 == x1) continue;
+            }
+            min_x = std::min(min_x, x0);
+            max_x = std::max(max_x, x1);
+            min_y = std::min(min_y, y);
+            max_y = y + 1;
+        }
+        if (min_x >= max_x || min_y >= max_y) out = {};
+        else out.drawn_box = {clip.x + draw.x + (min_x - source.x), clip.y + draw.y + min_y,
+                              max_x - min_x, max_y - min_y};
+        return true;
     }
 
 public:
@@ -5087,67 +5347,55 @@ public:
         return pose ? pose->decoded.data() : nullptr;
     }
 
+    template<class OnEvict>
+    bool TryAcquireRemapped(int dest_w, int dest_h, const BoxRect &clip, const BoxRect &destination,
+                            const unsigned char *packed, const unsigned char *arena_end,
+                            const unsigned char *translator, std::uint64_t pass_id, OnEvict on_evict,
+                            VoxelPoseView &out) {
+        out = {};
+        if (!ValidBlit(dest_w, dest_h, clip, destination, packed, translator) || !TranslatorZeroFree(translator))
+            return false;
+        return AcquireClipped(clip, destination, packed, arena_end, translator, pass_id, on_evict, true, out);
+    }
+
     bool TryBlit(unsigned char *dest_base, int dest_w, int dest_h, int dest_stride,
                  const BoxRect &clip, const BoxRect &destination,
                  const unsigned char *packed, const unsigned char *arena_end,
                  const unsigned char *translator, BoxRect *out_drawn = nullptr) {
         if (out_drawn) *out_drawn = {};
-        if (!dest_base || !translator || !packed || dest_w <= 0 || dest_h <= 0 || dest_stride < dest_w) return false;
-        if (clip.x < 0 || clip.y < 0 || !clip.Valid()
-            || clip.width > dest_w - clip.x || clip.height > dest_h - clip.y) return false;
-        if (!destination.Valid() || std::uint64_t(destination.width) * destination.height > 65536u
-            || destination.x < -1048576 || destination.x > 1048576
-            || destination.y < -1048576 || destination.y > 1048576) return false;
-
-        BoxRect draw = destination;
-        BoxRect const bounds{0, 0, destination.width, destination.height};
-        BoxRect source = bounds;
-        if (!BlitClip(draw, clip, source, bounds)) return true;
-
+        if (!dest_base || dest_stride < dest_w || !ValidBlit(dest_w, dest_h, clip, destination, packed, translator))
+            return false;
         bool const zero_free = TranslatorZeroFree(translator);
-        auto const *pose = DecodePose(packed, arena_end, bounds.width, bounds.height, zero_free ? translator : nullptr);
-        if (!pose) return false;
+        VoxelPoseView view;
+        if (!AcquireClipped(clip, destination, packed, arena_end, zero_free ? translator : nullptr,
+                            0, NoEvict{}, out_drawn != nullptr, view)) return false;
+        if (out_drawn) *out_drawn = view.drawn_box;
+        BlitView(dest_base, dest_stride, view, zero_free ? nullptr : translator);
+        return true;
+    }
+
+    static void BlitView(unsigned char *dest_base, int dest_stride, const VoxelPoseView &view,
+                         const unsigned char *translator = nullptr) noexcept {
+        if (!view.decoded) return;
+        auto const &source = view.source;
+        auto *const first_row = dest_base + std::size_t(view.clip.y + view.draw.y) * dest_stride
+            + (view.clip.x + view.draw.x);
         bool const avx2 = CpuHasAvx2();
-        // Only a 65536x1 pose can wrap a nonempty exclusive end to zero.
-        int const end_high = bounds.width == 65536 && pose->decoded.back() ? 65536 : 0;
-        auto row_span = [&](int sy) {
-            return std::pair{std::max<int>(source.x, pose->row_x0[sy]),
-                             std::min<int>(source.x + source.width, pose->row_x1[sy] + end_high)};
-        };
-        if (out_drawn) {
-            int min_x = source.x + source.width, max_x = source.x;
-            int min_y = source.height, max_y = 0;
-            for (int y = 0; y < source.height; ++y) {
-                auto const [x0, x1] = row_span(source.y + y);
-                if (x0 >= x1) continue;
-                min_x = std::min(min_x, x0);
-                max_x = std::max(max_x, x1);
-                min_y = std::min(min_y, y);
-                max_y = y + 1;
-            }
-            if (min_x >= max_x || min_y >= max_y) return true;
-            *out_drawn = {clip.x + draw.x + (min_x - source.x), clip.y + draw.y + min_y,
-                          max_x - min_x, max_y - min_y};
-        }
-        auto *const first_row = dest_base
-            + static_cast<std::size_t>(clip.y + draw.y) * static_cast<std::size_t>(dest_stride)
-            + static_cast<std::size_t>(clip.x + draw.x);
-        if (zero_free && avx2) {
-            Avx2CopyKey0_8_Rect(first_row, dest_stride, pose->decoded.data(), bounds.width,
-                               pose->row_x0.data(), pose->row_x1.data(), source.x, source.y,
-                               source.width, source.height, end_high);
-            return true;
+        if (!translator && avx2) {
+            Avx2CopyKey0_8_Rect(first_row, dest_stride, view.decoded, view.src_width, view.row_x0, view.row_x1,
+                                source.x, source.y, source.width, source.height, view.end_high);
+            return;
         }
         for (int y = 0; y < source.height; ++y) {
             int const sy = source.y + y;
-            auto const [x0, x1] = row_span(sy);
+            auto const [x0, x1] = view.RowSpan(sy);
             if (x0 >= x1) continue;
 
             int const span_len = x1 - x0;
             auto *out = first_row + std::size_t(y) * dest_stride;
             auto *__restrict dst_row = out + (x0 - source.x);
-            auto const *__restrict src_row = pose->decoded.data() + std::size_t(sy) * bounds.width + x0;
-            if (zero_free) {
+            auto const *__restrict src_row = view.decoded + std::size_t(sy) * view.src_width + x0;
+            if (!translator) {
                 Sse2CopyKey0_8_Span(dst_row, src_row, span_len);
                 continue;
             }
@@ -5179,7 +5427,6 @@ public:
                 if (src_row[k]) dst_row[k] = translator[src_row[k]];
             }
         }
-        return true;
     }
 };
 
