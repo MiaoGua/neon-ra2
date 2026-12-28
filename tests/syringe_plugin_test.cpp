@@ -198,6 +198,7 @@ static_assert(anti_ground_threats == 0x00B8u);
 static_assert((smart_hunt_objectives & (anti_ground_threats | THREAT_CIVILIANS)) == 0);
 static_assert(smart_hunt_objectives == (unsigned(THREAT_TIBERIUM) | THREAT_CAPTURE | THREAT_FAKES | THREAT_POWER
               | THREAT_FACTORIES | THREAT_BASE_DEFENSE | THREAT_ALLIES | 0x8000u | 0x10000u));
+static_assert(RTTI_UNIT == 1 && RTTI_AIRCRAFT == 2 && RTTI_INFANTRY == 15);
 static_assert(RTTI_BULLET == 8);
 static_assert(RTTI_PARTICLESYSTEM == 24);
 static_assert(RTTI_OVERLAY == 20 && RTTI_PARTICLE == 22 && RTTI_SMUDGE == 29 && RTTI_VOXELANIM == 41);
@@ -876,10 +877,12 @@ void IsAllZeroTests() {
         for (int length = 0; length <= 97; ++length) {
             bytes.fill(0xFF);
             std::fill_n(src, length, 0);
+            Require(BytesAreAllZero(src, length), "byte zero check included row padding");
             Require(Sse2IsAllZero(src, length), "SSE2 zero check included row padding");
             if (avx2) Require(Avx2IsAllZero(src, length), "AVX2 zero check included row padding");
             for (int i = 0; i < length; ++i) {
                 src[i] = static_cast<std::uint8_t>(1u << (i & 7));
+                Require(!BytesAreAllZero(src, length), "byte zero check missed a single set bit");
                 Require(!Sse2IsAllZero(src, length), "SSE2 zero check missed a single set bit");
                 if (avx2) Require(!Avx2IsAllZero(src, length), "AVX2 zero check missed a single set bit");
                 src[i] = 0;
@@ -2186,20 +2189,26 @@ void AntiStutterBudgetAndCache() {
     top.Add(55, 20, 4);
     top.Add(66, 40, 5);
     top.Add(66, 70, 5);
-    static_assert(GroundTileCache::TopK == 12 && sizeof(GroundTileCache) == sizeof(void *));
-    for (int i = 6; i < 14; ++i) top.Add(11u * (i + 1), 10 * (i + 2), i);
-    top.Add(165, 30, 14);
-    top.Add(66, 60, 15);
-    Require(top.count == 12
-            && top.targets == std::array<std::uintptr_t, 12>{154, 143, 132, 121, 110, 99, 88, 77, 66, 22, 44, 11}
-            && top.scores == std::array<int, 12>{150, 140, 130, 120, 110, 100, 90, 80, 70, 60, 50, 30}
-            && top.indices == std::array<int, 12>{13, 12, 11, 10, 9, 8, 7, 6, 5, 1, 3, 0},
-            "ground collector lost the twelve highest distinct targets or their order");
+    static_assert(GroundTileCache::TopK == 32 && sizeof(GroundTileCache) == sizeof(void *));
+    for (int i = 6; i < 34; ++i) {
+        Require(top.Cutoff() == (i < 32 ? 0 : (i - 31) * 10), "ground cutoff advanced before eviction");
+        top.Add(11u * (i + 1), 10 * (i + 2), i);
+    }
+    top.Add(385, 30, 34);
+    top.Add(66, 60, 35);
+    Require(top.count == 32 && top.Cutoff() == 30, "ground collector lost its full-tile cutoff");
+    constexpr int tail_indices[] = {5, 1, 3, 0}, tail_scores[] = {70, 60, 50, 30};
+    for (int i = 0; i < 32; ++i) {
+        int const idx = i < 28 ? 33 - i : tail_indices[i - 28];
+        int const score = i < 28 ? 350 - 10 * i : tail_scores[i - 28];
+        Require(top.indices[i] == idx && top.targets[i] == 11u * (idx + 1) && top.scores[i] == score,
+                "ground collector lost the highest distinct targets or their order");
+    }
 
     GroundTileCache tiles;
     GroundTileCache::Key const key{1, 0x2000, 1, 32, 2, 8, 2, 2, true, false};
     tiles.Clear();
-    Require(!tiles.Find(key, frame) && tiles.TargetIndices(key) == std::array<int, 12>{},
+    Require(!tiles.Find(key, frame) && tiles.TargetIndices(key) == std::array<int, GroundTileCache::TopK>{},
             "cold ground tile cache returned targets or indices");
     constexpr int max_age = 2;
     tiles.Store(key, frame, top);
@@ -2276,6 +2285,16 @@ void SmartHuntScoringTest() {
             && score(200000, range + 20 * 256, range, 7, true) == 150000,
             "spiral applied distance decay or failed to taper after six locks");
     for (bool spiral : {false, true}) {
+        for (int weapon : {0, range, INT32_MAX}) {
+            for (int dist : {0, range + 128, range + 129, range + 256, 85 * 256, INT32_MAX}) {
+                for (int locks : {0, 4, 5, 6, 7, 1000, INT32_MAX}) {
+                    int const bound = AdjustThreatScoreUpperBound(dist, weapon, locks, spiral);
+                    Require(bound == score(250000, dist, weapon, locks, spiral), "loose threat upper bound");
+                    for (int val : {INT32_MIN, -1, 0, 1, 1000, 32768, 249999, 250000, INT32_MAX})
+                        Require(bound >= score(val, dist, weapon, locks, spiral), "threat exceeded upper bound");
+                }
+            }
+        }
         int const firing = score(1, range + 128, range, INT32_MAX, spiral);
         int const vhp = score(INT32_MAX, range + 129, range, 0, spiral);
         Require(firing == 1000001 && vhp == 250000 && firing > vhp,
@@ -2291,10 +2310,57 @@ void SmartHuntScoringTest() {
     }
 }
 
+void HuntShortlistTest() {
+    constexpr int range = 1024;
+    std::vector<HuntCandidate> cands;
+    for (int i = 127; i >= 0; --i) {
+        int const dist = i <= 64 ? range : 2 * range, locks = i == 64 ? 7 : 0;
+        cands.push_back({i, dist, locks, AdjustThreatScoreUpperBound(dist, range, locks, false)});
+    }
+    for (bool tile : {false, true}) {
+        for (bool strong_first : {false, true}) {
+            GroundTileCache::TopCollector top;
+            int best = 0, calls = 0;
+            auto cutoff = [&] { return tile ? std::min(best, top.Cutoff()) : best; };
+            Require(VisitHuntShortlist(cands, best, tile ? &top : nullptr, [&](const HuntCandidate &c) {
+                Require(c.index == calls++ && c.max_possible > cutoff(), "unexpected shortlist order or pruning");
+                int const retail = (strong_first && !c.index) || c.index == 64 ? 250000 : 1;
+                int const value = AdjustThreatScoreForCrowding(retail, c.dist_lep, range, c.locks, false);
+                best = std::max(best, value);
+                if (tile) top.Add(c.index + 1, value, c.index);
+                return true;
+            }), "valid shortlist aborted");
+            Require(best == (strong_first ? 2000000 : 1750000) && calls == (strong_first ? (tile ? 64 : 1) : 65),
+                    "shortlist skipped a winning tail entry or evaluated a dominated target");
+            if (tile) Require(top.Cutoff() == 1004000 && top.indices[0] == (strong_first ? 0 : 64)
+                              && top.indices[1] == (strong_first ? 1 : 0), "full tile lost the shortlist winner or runner-up");
+        }
+    }
+    cands.clear();
+    for (int i = 0; i <= 64; ++i) cands.push_back({i, 0, 0, 100});
+    GroundTileCache::TopCollector partial;
+    int best = 0;
+    Require(VisitHuntShortlist(cands, best, &partial, [&](const HuntCandidate &c) {
+        if (c.index < 31 || c.index == 64) {
+            best = c.max_possible;
+            partial.Add(c.index + 1, best, c.index);
+        }
+        return true;
+    }) && partial.count == GroundTileCache::TopK && partial.indices.back() == 64,
+        "settled winner prevented an incomplete tile from filling in the tail");
+
+    cands = {{1, 0, 0, 10}, {2, 0, 0, 30}, {3, 0, 0, 20}};
+    int calls = 0;
+    Require(!VisitHuntShortlist(cands, 0, nullptr, [&](const HuntCandidate &c) {
+        ++calls;
+        return c.index != 2;
+    }) && calls == 1, "small shortlist ignored descending bounds or continued after invalidation");
+}
+
 void HuntLockConcentrationTest() {
     constexpr int attackers = 48, range = 4 * 256;
     GroundTileCache::TopCollector top;
-    for (int i = 0; i < 12; ++i) top.Add(0x1000u + 16u * i, 200000 - 1000 * i, i);
+    for (int i = 0; i < int(GroundTileCache::TopK); ++i) top.Add(0x1000u + 16u * i, 200000 - 1000 * i, i);
     std::array<int, GroundTileCache::TopK> distances;
     distances.fill(8 * 256);
     auto distribute = [&](bool smart) {
@@ -2319,8 +2385,8 @@ void HuntLockConcentrationTest() {
     };
     int const baseline = std::ranges::max(distribute(false)), balanced = std::ranges::max(distribute(true));
     Require(baseline == attackers && balanced == 5, "Smart Hunt did not disperse equal-distance pursuers");
-    std::printf("Synthetic tile peak locks: v2.1.0 top-4 %d/%d, Smart Hunt top-12 %d/%d\n",
-                baseline, attackers, balanced, attackers);
+    std::printf("Synthetic tile peak locks: v2.1.0 top-4 %d/%d, Smart Hunt top-%zu %d/%d\n",
+                baseline, attackers, GroundTileCache::TopK, balanced, attackers);
 
     // Only the weakest target is within firing range of all 48 attackers.
     top.scores.back() = 1;
@@ -2686,11 +2752,13 @@ void RegularPathHeapAndScratchTest() {
 
 void FlowFieldCacheTest() {
     static_assert(sizeof(FlowFieldCache) == sizeof(void *));
-    static_assert(FlowFieldCache::Window == 128 && FlowFieldCache::Half == 64 && FlowFieldCache::Cells == 16384);
-    static_assert(FlowFieldCache::NumSlots == 64 && FlowFieldCache::Buckets == 32);
-    static_assert(FlowFieldCache::MaxDist == 360 && FlowFieldCache::MaxMoves == 48);
+    static_assert(FlowFieldCache::Window == 192 && FlowFieldCache::Half == 96 && FlowFieldCache::Cells == 36864);
+    static_assert(FlowFieldCache::NumSlots == 128 && FlowFieldCache::Buckets == 32);
+    static_assert(FlowFieldCache::MaxDist == 720 && FlowFieldCache::MaxMoves == 48);
     static_assert(FlowFieldCache::TriggerHits == 2 && FlowFieldCache::HitWindow == 24 && FlowFieldCache::TtlFrames == 28);
-    static_assert(FlowFieldKey{}.coarse_shift == 2);
+    static_assert(FlowFieldKey{}.coarse_shift == 2 && FlowFieldKey{}.mode == 0);
+    static_assert(FlowFieldKey{} != FlowFieldKey{.mode = 1});
+    static_assert(FlowFieldKey{} != FlowFieldKey{.mode = 2});
     static_assert(FlowFieldKey{} != FlowFieldKey{.coarse_shift = 3});
     FlowFieldCache cache;
     FlowFieldKey key{16, 16, 2, 0x1234u, 3u, 2};
@@ -2789,27 +2857,27 @@ void FlowFieldCacheTest() {
     Require(miss(1) && !request(1), "flow survived a frame rollback");
 
     FlowFieldCache lane;
-    FlowFieldKey const lane_key{8, 8, 2, 0x1234u, 3u, 3};
-    constexpr int start = 64 - FlowFieldCache::MaxDist / 15;
+    FlowFieldKey const lane_key{12, 8, 2, 0x1234u, 3u, 3};
+    constexpr int start = 96 - FlowFieldCache::MaxDist / 10;
     auto approach = [&](int from, int guard_x = -1) {
         moves.fill(-2);
-        return lane.TryBuildOrTrace(lane_key, epoch, 5, from, 64, 64, 64, [guard_x](int cx, int cy) {
-            if (cy != 64 || cx >= 64 || cx == guard_x) return 0;
-            return cx >= start ? 15 : 1;
+        return lane.TryBuildOrTrace(lane_key, epoch, 5, from, 64, 96, 64, [guard_x](int cx, int cy) {
+            if (cy != 64 || cx >= 96 || cx == guard_x) return 0;
+            return cx >= start ? 10 : 1;
         }, moves.data(), FlowFieldCache::MaxMoves, steps, cost, [guard_x](int cx, int) { return cx != guard_x; });
     };
     for (int hit = 1; hit < FlowFieldCache::TriggerHits; ++hit)
         Require(!approach(start), "weighted flow built before the trigger");
-    Require(approach(start + 1) && steps == 23 && moves[steps] == -2 && cost == 23 * 15
+    Require(approach(73) && steps == 23 && moves[steps] == -2 && cost == 23 * 10
             && std::all_of(moves.begin(), moves.begin() + steps, [](int dir) { return dir == 2; }),
-            "flow failed to trace 23 stationary ranks at cost 345");
-    Require(approach(start) && steps == 24 && cost == FlowFieldCache::MaxDist && moves[steps] == -2
-            && !approach(start - 1) && !steps && !cost && moves[0] == -2, "flow missed the 360/361 cost boundary");
-    Require(!approach(63), "flow ignored a blocked immediate goal");
-    for (int target : {start + 1, start + 2, 56, 64})
-        Require(!approach(start, target) && !steps && !cost && moves[0] == -2,
+            "flow failed to trace 23 stationary ranks at cost 230");
+    Require(approach(start) && steps == FlowFieldCache::MaxMoves && cost == FlowFieldCache::MaxDist && moves[steps] == -2
+            && !approach(start - 1) && !steps && !cost && moves[0] == -2, "flow missed the 720/721 cost boundary");
+    Require(!approach(95), "flow ignored a blocked immediate goal");
+    for (int target : {73, 74, 88, 96})
+        Require(!approach(72, target) && !steps && !cost && moves[0] == -2,
                 "shared flow crossed a Guard Area target or published a partial path");
-    Require(approach(start, 65) && steps == 24 && cost == 360, "unrelated Guard Area target disabled shared flow");
+    Require(approach(72, 97) && steps == 24 && cost == 240, "unrelated Guard Area target disabled shared flow");
 
     FlowFieldCache front;
     for (int hit = 1; hit <= FlowFieldCache::TriggerHits + 1; ++hit) {
@@ -2826,6 +2894,77 @@ void FlowFieldCacheTest() {
             else Require(ok && steps == 4 && cost == 4 * weight, "front lost a sector or reused another field's costs");
             if (hit > FlowFieldCache::TriggerHits) Require(evaluations == 2, "active sector was rebuilt");
         }
+    }
+}
+
+void InfantryFlowFieldTest() {
+    FlowFieldCache cache;
+    FlowFieldKey const vehicle{12, 12, 2, 0x1234u, 3u, 3};
+    auto infantry = vehicle;
+    infantry.mode = 2;
+    std::array<int, FlowFieldCache::MaxMoves + 1> moves;
+    int steps, cost;
+    auto trace = [&](const FlowFieldKey &key, int weight, int hits) {
+        moves.fill(-2);
+        return cache.TryBuildOrTrace(key, 1, 16, 11, 100, 96, 100, [weight](int x, int y) {
+            return y == 100 && x <= 96 ? weight : 0;
+        }, moves.data(), FlowFieldCache::MaxMoves, steps, cost, {}, hits);
+    };
+    Require(trace(vehicle, 1, 1) && cost == 85 && steps == 48 && moves.back() == -2,
+            "first-hit build missed an 85-cell approach");
+    Require(!trace(infantry, 2, 2) && !steps && !cost && moves.front() == -2,
+            "infantry inherited the vehicle field");
+    Require(trace(infantry, 2, 2) && cost == 170 && steps == 48 && moves.back() == -2
+            && std::all_of(moves.begin(), moves.begin() + steps, [](int d) { return d == 2; }),
+            "infantry failed to trace a long subcell lane");
+    Require(trace(vehicle, 1, 2) && cost == 85, "infantry replaced the vehicle field");
+    auto blocked = [](int, int) { return 10; };
+    Require(FlowFieldCache::OpenOrBoxedIn(11, 100, 2, blocked), "boxed-in flow rejected an allied step");
+    for (int d = 0; d < 8; ++d) {
+        auto one_open = [d](int x, int y) {
+            return x == 11 + AdjacentCellDx[d] && y == 100 + AdjacentCellDy[d] ? 1 : 2;
+        };
+        Require(FlowFieldCache::OpenOrBoxedIn(11, 100, 2, one_open) == (d == 2),
+                "avoidance missed an open neighbor or rejected the empty first step");
+    }
+}
+
+void FlowFieldSurroundedTargetTest() {
+    FlowFieldCache cache;
+    FlowFieldKey key{12, 12, 2, 0x1234u, 3u, 3};
+    // A diagonal approach reaches the exact target at the nearest corner of the 4x4 goal core.
+    constexpr int goal = 98, ranks = 42, open = 4, start = goal - ranks - open;
+    std::array<int, FlowFieldCache::MaxMoves + 1> moves;
+    int steps, cost;
+    auto terrain = [&](int x, int y) {
+        if (std::max(std::abs(x - goal), std::abs(y - goal)) > ranks) return 1;
+        return (key.mode & 1u) ? 16 : 0;
+    };
+    auto trace = [&] {
+        moves.fill(-2);
+        return cache.TryBuildOrTrace(key, 1, 16, start, start, goal, goal, terrain,
+                                     moves.data(), FlowFieldCache::MaxMoves, steps, cost);
+    };
+    auto check_path = [&](int length, int expected_cost) {
+        Require(steps == length && cost == expected_cost && moves[steps] == -2
+                && std::all_of(moves.begin(), moves.begin() + steps, [](int d) { return d == 3; }),
+                "flow missed the surrounded target or lost the enemy ranks' cost");
+    };
+    for (int mode : {1, 0, 3, 2}) {
+        key.mode = static_cast<std::uint8_t>(mode);
+        Require(!trace() && !steps && !cost && moves.front() == -2, "flow inherited another mode's field");
+        if (!(mode & 1)) {
+            Require(!trace() && !steps && !cost && moves.front() == -2, "unarmed flow crossed enemy ranks");
+            continue;
+        }
+        Require(trace(), "armed flow failed to expand beyond the surrounding enemies");
+        check_path(goal - start, ranks * 16 + open);
+        moves.fill(-2);
+        constexpr int inside = goal - ranks / 2;
+        Require(cache.TryTraceExisting(key, 1, 16, inside, inside, goal, goal, terrain,
+                                       moves.data(), FlowFieldCache::MaxMoves, steps, cost),
+                "cached armed flow failed to trace from inside the formation");
+        check_path(goal - inside, (goal - inside) * 16);
     }
 }
 
@@ -2971,7 +3110,7 @@ void FlowFieldCongestionTest() {
     FlowFieldCache cache;
     FlowFieldKey key{12, 12, 2, 0x1234u, 3u, 3};
     std::array<int, FlowFieldCache::MaxMoves + 1> moves{};
-    int steps, cost, evaluations = 0, ally_cost = 6;
+    int steps, cost, evaluations = 0, ally_cost = 4;
     std::uint64_t epoch = 7;
     constexpr std::uint16_t occupied_land = 0x4u;
     auto allied = [](int x, int y) { return x >= 88 && x <= 90 && std::abs(y - 100) <= 17; };
@@ -2995,11 +3134,11 @@ void FlowFieldCongestionTest() {
         Require(x >= 98 && x <= 101 && y >= 98 && y <= 101, "distant flow stopped outside the 4x4 core");
         return count;
     };
-    Require(!trace(1) && trace(2) && steps == 18 && cost == 33 && crossings() == 3,
+    Require(!trace(1) && trace(2) && steps == 18 && cost == 27 && crossings() == 3,
             "flow missed the cheaper route through three moving ranks");
-    Require(trace(3) && evaluations == 2 && steps == 18 && cost == 33 && crossings() == 3,
+    Require(trace(3) && evaluations == 2 && steps == 18 && cost == 27 && crossings() == 3,
             "shared congestion field was rebuilt or changed the allied cost");
-    ally_cost = 15;
+    ally_cost = 10;
     ++epoch;
     Require(!trace(4) && trace(5) && steps == 36 && cost == 36 && crossings() == 0,
             "flow pushed through stationary ranks instead of flanking");
@@ -3015,11 +3154,11 @@ void FlowFieldCongestionTest() {
         return cache.TryBuildOrTrace(key, epoch, 8, from, 100, goal, 100, [&](int x, int y) {
             ++evaluations;
             if (y != 100 || x == 96) return 0;
-            return x >= 48 && x <= 76 ? 6 : 1;
+            return x >= 48 && x <= 76 ? 4 : 1;
         }, moves.data(), FlowFieldCache::MaxMoves, steps, cost);
     };
     Require(!back_row(36, 96) && !evaluations && back_row(36, 96) && steps == FlowFieldCache::MaxMoves
-            && moves.back() == -2 && cost == 29 * 6 + 31
+            && moves.back() == -2 && cost == 29 * 4 + 31
             && std::all_of(moves.begin(), moves.begin() + steps, [](int d) { return d == 2; }),
             "60-cell back row missed the occupied outer goal or lost its full congestion cost");
     Require(back_row(125, 100) && evaluations == 2 && steps == 24 && cost == 24
@@ -3029,7 +3168,7 @@ void FlowFieldCongestionTest() {
     ++epoch;
     auto wall = [](int x, int y) {
         if (x < 70) return 0;
-        return x >= 71 && x <= 85 && std::abs(y - 100) <= 28 ? 15 : 1;
+        return x >= 71 && x <= 85 && std::abs(y - 100) <= 28 ? 10 : 1;
     };
     auto build = [&](int frame) {
         return cache.TryBuildOrTrace(key, epoch, frame, 70, 100, 100, 100, wall,
@@ -3456,7 +3595,7 @@ void FastBlittersBitExact() {
         for (int pass = 0; pass < 2; ++pass) {
             std::fill(actual.begin(), actual.end(), 0xA6);
             Require(cache->TryBlit(actual.data(), 59, height + 2, pitch, {2, 1, 55, height}, {-1, 0, width, height},
-                                  packed.data(), packed.data() + packed.size(), translator.data())
+                                  packed.data(), packed.data() + packed.size(), translator.data(), false)
                     && actual == expected, "voxel zero blocks, translated lanes, clipped tail or padding differ");
         }
     }
@@ -4521,13 +4660,13 @@ void VoxelDrawnBoundsTest() {
         BoxRect drawn{7, 8, 9, 10};
         surface.fill(0xEE);
         Require(cache.TryBlit(surface.data(), 16, 14, 18, clip, {dx, dy, 10, 7}, packed,
-                              packed + sizeof(packed), palette.data(), &drawn) == success,
+                              packed + sizeof(packed), palette.data(), false, &drawn) == success,
                 "unexpected voxel bounds draw result");
         Require(SameBox(drawn, expected), "voxel bounds included empty spans or lost a clip offset");
         VoxelPoseView view;
         view.decoded = packed;
         bool const acquired = cache.TryAcquireRemapped(16, 14, clip, {dx, dy, 10, 7}, packed,
-            packed + sizeof(packed), palette.data(), 1, [] { Require(false, "unrelated pose evicted"); }, view);
+            packed + sizeof(packed), palette.data(), 1, false, view);
         Require(acquired == (success && palette[9] != 0) && SameBox(view.drawn_box, acquired ? expected : BoxRect{})
                 && bool(view.decoded) == (acquired && expected.Valid()), "voxel acquisition bounds or remap gate differ");
         if (!expected.Valid())
@@ -4540,6 +4679,8 @@ void VoxelDrawnBoundsTest() {
         Require(surface[8 * 18 + 11] == palette[9], "voxel bounds lost a literal translated to zero");
         check({4, 3, 5, 5}, -2, -1, {5, 4, 4, 3});
         check({4, 2, 2, 2}, -2, -1, {});
+        check({1, 1, 12, 4}, 1, -2, {5, 1, 6, 4});
+        check({1, 2, 14, 10}, 3, 1, {5, 4, 8, 5});
         check({2, 2, 3, 3}, 3, 1, {});
         check({-1, 0, 10, 7}, 0, 0, {}, false);
     }
@@ -4551,73 +4692,135 @@ void VoxelDrawnBoundsTest() {
     std::memcpy(wide.data(), &bytes, sizeof(bytes));
     BoxRect drawn;
     Require(cache.TryBlit(surface.data(), 16, 14, 18, {2, 3, 6, 1}, {-65530, 0, 65536, 1},
-                          wide.data(), wide.data() + wide.size(), palette.data(), &drawn)
+                          wide.data(), wide.data() + wide.size(), palette.data(), false, &drawn)
             && SameBox(drawn, {7, 3, 1, 1}) && surface[3 * 18 + 7] == 17,
             "voxel bounds lost the wrapped exclusive end of a 65536-pixel row");
     cache.Reset();
     palette[9] = 9;
     VoxelPoseView view;
     Require(cache.TryAcquireRemapped(16, 14, {2, 3, 6, 1}, {-65530, 0, 65536, 1}, wide.data(),
-                                     wide.data() + wide.size(), palette.data(), 2, [] {}, view)
+                                     wide.data() + wide.size(), palette.data(), 2, false, view)
             && view.end_high == 65536 && SameBox(view.drawn_box, drawn) && view.decoded[65535] == 17,
             "acquisition lost the wrapped row end");
+    constexpr BoxRect full{0, 0, 65536, 1};
+    std::vector<unsigned char> row(full.width, 0xEE);
+    Require(cache.TryBlit(row.data(), full.width, 1, full.width, full, full, wide.data(), wide.data() + wide.size(),
+                          palette.data(), true, &drawn) && SameBox(drawn, {65535, 0, 1, 1})
+            && row[65534] == 0xEE && row.back() == 17
+            && cache.TryAcquireRemapped(full.width, 1, full, full, wide.data(), wide.data() + wide.size(),
+                                        palette.data(), 2, true, view)
+            && view.end_high == 65536 && SameBox(view.drawn_box, drawn), "uncropped bounds truncated the row end");
+
+    constexpr BoxRect empty_row{0, 0, 10, 1};
+    surface.fill(0xEE);
+    Require(cache.TryBlit(surface.data(), 16, 14, 18, empty_row, empty_row, packed, packed + 4, palette.data(),
+                          false, &drawn) && SameBox(drawn, {})
+            && std::ranges::all_of(surface, [](auto v) { return v == 0xEE; })
+            && cache.TryAcquireRemapped(16, 14, empty_row, empty_row, packed, packed + 4, palette.data(), 2, false, view)
+            && !view.decoded && SameBox(view.drawn_box, {}), "fully transparent pose retained nonempty bounds");
 }
 
 void VoxelPinTest() {
     VoxelPoseCache cache;
     ParallelBlitQueue queue;
-    unsigned char packed[] = {7, 0, 11, 12, 13, 14, 15};
+    // Five one-pixel rows in one aligned 16-byte block select the same set.
+    alignas(16) unsigned char packed[][3] = {{3, 0, 11}, {3, 0, 12}, {3, 0, 13}, {3, 0, 14}, {3, 0, 15}};
     std::array<unsigned char, 256> remap{};
     std::array<std::uint16_t, 256> palette{};
     for (int i = 0; i < 256; ++i) {
         remap[i] = static_cast<unsigned char>(3 * i);
         palette[i] = static_cast<std::uint16_t>(0x7000 + i);
     }
-    unsigned char surface[5]{};
-    std::uint16_t pixels[5]{};
+    std::uint16_t pixels[4]{};
     auto *dst = reinterpret_cast<unsigned char *>(pixels);
-    constexpr BoxRect clip{0, 0, 5, 1};
-    auto const *end = packed + sizeof(packed);
-    int evictions = 0;
-    auto acquire = [&](int w) {
-        VoxelPoseView view;
-        auto evict = [&] {
-            ++evictions;
-            queue.Flush(1, [](int n, auto work) { work(0, n); });
-        };
-        Require(cache.TryAcquireRemapped(5, 1, clip, {0, 0, w, 1}, packed, end, remap.data(), queue.PassId(), evict, view)
-                && view.decoded && view.src_width == w && view.row_x0[0] == 0 && view.row_x1[0] == w,
-                "pinned voxel collision fixture failed to decode");
-        return view;
+    constexpr BoxRect unit{0, 0, 1, 1};
+    auto acquire = [&](int i, bool pinned_active, VoxelPoseView &view) {
+        return cache.TryAcquireRemapped(1, 1, unit, unit, packed[i], packed[i] + 3, remap.data(),
+                                        queue.PassId(), pinned_active, view);
+    };
+    auto blit = [&](int i, bool pinned_active) {
+        unsigned char pixel = 0;
+        BoxRect drawn;
+        Require(cache.TryBlit(&pixel, 1, 1, 1, unit, unit, packed[i], packed[i] + 3, remap.data(), pinned_active, &drawn)
+                && SameBox(drawn, unit), "synchronous voxel lost its pixel bounds");
+        return pixel;
     };
     auto const initial = queue.PassId();
-    queue.BeginPass(dst, 1, 10);
+    queue.BeginPass(dst, 1, sizeof(pixels));
     auto const first = queue.PassId();
-    Require(first == initial + 1 && cache.TryBlit(surface, 5, 1, 5, clip, {0, 0, 1, 1}, packed, end, remap.data()),
-            "voxel pass did not start with an unpinned way");
-    auto two = acquire(2);
-    acquire(3);
-    Require(!evictions, "an empty or unpinned way triggered a flush");
+    VoxelPoseView prior, extra;
+    Require(first == initial + 1 && blit(0, false) == remap[11] && acquire(1, false, prior) && acquire(4, true, extra),
+            "first voxel pass failed to populate colliding ways");
     queue.EndPass();
-    queue.BeginPass(dst, 1, 10);
-    auto const hit = acquire(2);
-    Require(queue.PassId() == first + 1 && hit.decoded == two.decoded && !evictions, "pose hit did not renew its pin");
-    acquire(4);
-    Require(!evictions, "a prior-pass pin triggered a flush");
+    queue.BeginPass(dst, 1, sizeof(pixels));
     BlitCmd cmd;
     cmd.op = BlitOp::BitTransXlat;
-    cmd.width = 2;
-    cmd.height = 1;
-    cmd.dbuffer = dst;
-    cmd.dstride = 10;
+    cmd.width = cmd.height = 1;
+    cmd.dstride = sizeof(pixels);
     cmd.xlat = palette.data();
-    Require(queue.EnqueueDirectBit(cmd, hit.decoded, hit.src_width), "pinned pose could not be queued");
-    packed[2] = 77;
-    auto const five = acquire(5);
-    Require(evictions == 1 && !queue.HasPending() && pixels[0] == palette[remap[11]] && pixels[1] == palette[remap[12]]
-            && five.decoded[0] == remap[77], "pinned pose was mutated before the eviction callback");
-    Require(acquire(5).decoded == five.decoded && evictions == 1, "a pinned hit triggered eviction");
+    std::array<VoxelPoseView, 4> pinned{};
+    for (int i = 0; i < 4; ++i) {
+        auto &v = pinned[i];
+        Require(acquire(i, queue.HasDirectBit(), v) && v.decoded && v.src_width == 1 && SameBox(v.drawn_box, unit),
+                "four colliding poses could not coexist");
+        cmd.dbuffer = dst + 2 * i;
+        Require(queue.EnqueueDirectBit(cmd, v.decoded, v.src_width), "pinned pose could not be queued");
+    }
+    Require(queue.PassId() == first + 1 && pinned[1].decoded == prior.decoded, "pose hit did not renew its pin");
+    auto intact = [&] {
+        if (!queue.HasDirectBit() || !queue.HasPending()) return false;
+        for (int i = 0; i < 4; ++i) {
+            auto const &v = pinned[i];
+            if (pixels[i] || v.decoded[0] != remap[11 + i] || v.row_x0[0] != 0 || v.row_x1[0] != 1) return false;
+        }
+        return true;
+    };
+    Require(!acquire(4, true, extra) && !extra.decoded && intact(), "fifth pose displaced a live pin or drew early");
+    packed[0][2] = 77;
+    Require(blit(0, true) == remap[11] && !acquire(4, true, extra) && intact(), "synchronous hit released a pin");
+    Require(blit(4, true) == remap[15] && !acquire(4, true, extra) && intact(), "scratch blit replaced a queued pose");
+    cache.Reset();
+    Require(!acquire(0, true, extra) && blit(0, true) == remap[77] && intact(),
+            "arena reset exposed a stale but still queued way");
+    queue.Flush(1, [](int n, auto work) { work(0, n); });
+    for (int i = 0; i < 4; ++i)
+        Require(pixels[i] == palette[remap[11 + i]], "queued voxel replay read a replacement pose");
+    Require(!queue.HasDirectBit() && acquire(4, false, extra) && extra.decoded && extra.decoded[0] == remap[15],
+            "released ways could not be reused in the same pass");
     queue.EndPass();
+}
+
+void VoxelZeroBackingTest() {
+    constexpr int w = 256, h = 256;
+    constexpr BoxRect full{0, 0, w, h}, clear{97, 111, 62, 34};
+    BoxRect rect;
+    Require(BSurfaceFillClip(w, h, clear, full, rect) && SameBox(rect, clear),
+            "two-argument fill lost the requested sub-rectangle");
+    std::vector<unsigned char> backing(w * h);
+    auto *buf = backing.data();
+    VoxelSurfacePendingLayers layers;
+    auto bootstrap = [&] {
+        Require(FastFillRowsSerial(buf + rect.y * w + rect.x, w, rect.width, rect.height, 1, 0),
+                "voxel sub-rectangle did not clear");
+        if (BytesAreAllZero(buf, w * h)) layers.BeginZeroBacking(buf, w, h);
+    };
+    backing.back() = 1;
+    bootstrap();
+    Require(!layers.active && backing.back() == 1, "voxel bootstrap ignored a nonzero byte outside the clear");
+    backing.back() = 0;
+    backing[128 * w + 128] = 7;
+    bootstrap();
+    Require(layers.Matches(buf, w, h) && layers.backing_is_zero && !layers.deferred_zero && !layers.count,
+            "zero backing required a full-surface clear");
+    constexpr unsigned char pixel = 9;
+    constexpr std::uint16_t left = 0, right = 1;
+    constexpr BoxRect draw{128, 128, 1, 1};
+    Require(layers.AddLayer({&pixel, 1, &left, &right, 0, full, draw, {0, 0, 1, 1}, draw})
+            && layers.count == 1 && BytesAreAllZero(buf, w * h), "deferred hull modified the backing");
+    VoxelPoseCache::BlitView(buf, w, layers.layers[0]);
+    layers.Reset();
+    Require(!layers.active && backing[128 * w + 128] == pixel && !BytesAreAllZero(buf, w * h),
+            "materializing a cached hull lost its pixel before a turret miss");
 }
 
 void VoxelSubrectClearTest() {
@@ -4779,16 +4982,21 @@ void VoxelLayersBitExact() {
         auto const *end = packed.data() + packed.size();
         VoxelPoseView view;
         Require(cache.TryAcquireRemapped(sw, sh, clip, place, packed.data(), end, remap.data(), queue.PassId(),
-            [] { Require(false, "a repeated pose was evicted"); }, view) && layers.AddLayer(view),
+            queue.HasDirectBit() || layers.count > 0, view) && layers.AddLayer(view),
             "could not acquire a clipped remapped layer");
         BoxRect drawn;
-        Require(reference.TryBlit(surface.data(), sw, sh, sw, clip, place, packed.data(), end, remap.data(), &drawn)
+        Require(reference.TryBlit(surface.data(), sw, sh, sw, clip, place, packed.data(), end, remap.data(), false, &drawn)
                 && SameBox(view.drawn_box, drawn), "direct and materialized bounds differ");
         VoxelPoseCache::BlitView(replay.data(), sw, view);
         Require(replay == surface, "deferred materialization lost a clipped row or transparent pixel");
         if (layers.count == 1) {
             Require(SameBox(view.source, {4, 2, 29, 11}) && SameBox(view.draw, {0, 0, 29, 11}),
                     "remapped pose lost its clip origin");
+            auto blank = cmd;
+            blank.sbuffer = deferred.data() + 6 * sw + 6;
+            blank.height = 1;
+            Require(queue.EnqueueVoxelLayers(blank, layers) && !queue.HasPending() && !queue.HasDirectBit(),
+                    "window clipped to an empty interior row queued a direct layer");
             check(BlitOp::BitTransXlatAlphaZReadWrite);
         }
     }
@@ -4842,7 +5050,7 @@ void VoxelPoseRemapTest() {
             if (pixels[x]) expected[3 + x] = expected_palette[pixels[x]];
         }
         Require(cache->TryBlit(actual.data(), width + 6, 1, width + 8, {3, 0, width, 1}, {0, 0, width, 1},
-                               packed.data(), end, translator.data()) && actual == expected,
+                               packed.data(), end, translator.data(), false) && actual == expected,
                 "voxel remap changed a literal, transparent run or row guard");
     };
     auto const original = first;
@@ -4865,7 +5073,8 @@ void VoxelPoseRemapTest() {
     cache->SyncArena(packed.data(), end, 3);
     check(first, first);
 
-    unsigned char row[] = {5, 0, 11, 12, 13};
+    cache->Reset();
+    unsigned char row[] = {7, 0, 11, 12, 13, 14, 15};
     auto decode = [&](int w) {
         auto const *data = cache->Decode(row, row + sizeof(row), w, 1);
         Require(data != nullptr, "voxel collision fixture did not decode");
@@ -4875,7 +5084,12 @@ void VoxelPoseRemapTest() {
     row[2] = 22;
     Require(decode(2) == 22 && decode(1) == 11, "two voxel dimensions did not coexist");
     row[2] = 33;
-    Require(decode(3) == 33 && decode(1) == 11 && decode(2) == 33, "voxel eviction ignored the last hit");
+    Require(decode(3) == 33 && decode(2) == 22, "voxel eviction skipped an empty way");
+    row[2] = 44;
+    Require(decode(4) == 44 && decode(1) == 11, "four voxel dimensions did not coexist");
+    row[2] = 55;
+    Require(decode(5) == 55 && decode(1) == 11 && decode(3) == 33 && decode(4) == 44 && decode(2) == 55,
+            "four-way voxel eviction ignored the last hit");
 }
 
 void VoxelCacheAndSort() {
@@ -4899,7 +5113,7 @@ void VoxelCacheAndSort() {
     cache.SyncArena(arena.data(), arena.data() + arena.size(), 1);
     std::vector<unsigned char> surf(16 * 16, 0xEE);
     Require(cache.TryBlit(surf.data(), 16, 16, 16, {2, 2, 12, 12}, {1, 1, 4, 3},
-                          arena.data(), arena.data() + arena.size(), xlat.data()),
+                          arena.data(), arena.data() + arena.size(), xlat.data(), false),
             "cached voxel blit failed");
     Require(surf[3 * 16 + 3] == 0xEE && surf[3 * 16 + 5] == xlat[5] && surf[3 * 16 + 6] == xlat[6],
             "voxel row 0 transparency or translation mismatch");
@@ -4910,12 +5124,12 @@ void VoxelCacheAndSort() {
     arena[4] = 42;
     std::fill(surf.begin(), surf.end(), 0xEE);
     Require(cache.TryBlit(surf.data(), 16, 16, 16, {0, 0, 16, 16}, {0, 0, 4, 3},
-                          arena.data(), arena.data() + arena.size(), xlat.data()),
+                          arena.data(), arena.data() + arena.size(), xlat.data(), false),
             "second cached voxel blit failed");
     Require(surf[2] == xlat[5], "decoded voxel cache missed on repeat draw");
     cache.Reset();
     Require(cache.TryBlit(surf.data(), 16, 16, 16, {0, 0, 16, 16}, {0, 0, 4, 3},
-                          arena.data(), arena.data() + arena.size(), xlat.data()),
+                          arena.data(), arena.data() + arena.size(), xlat.data(), false),
             "post-reset voxel blit failed");
     Require(surf[2] == xlat[42], "voxel cache reset did not invalidate stale pose");
 
@@ -4925,18 +5139,18 @@ void VoxelCacheAndSort() {
     epoch_cache.SyncArena(arena.data(), arena.data() + arena.size(), 1);
     std::fill(surf.begin(), surf.end(), 0xEE);
     Require(epoch_cache.TryBlit(surf.data(), 16, 16, 16, {0, 0, 16, 16}, {0, 0, 4, 3},
-                                arena.data(), arena.data() + arena.size(), xlat.data())
+                                arena.data(), arena.data() + arena.size(), xlat.data(), false)
             && surf[2] == xlat[7], "initial epoch voxel blit mismatch");
     arena[4] = 99;
     epoch_cache.SyncArena(arena.data(), arena.data() + arena.size(), 2);
     std::fill(surf.begin(), surf.end(), 0xEE);
     Require(epoch_cache.TryBlit(surf.data(), 16, 16, 16, {0, 0, 16, 16}, {0, 0, 4, 3},
-                                arena.data(), arena.data() + arena.size(), xlat.data())
+                                arena.data(), arena.data() + arena.size(), xlat.data(), false)
             && surf[2] == xlat[99], "first external epoch bump collided with initial arena bind");
 
     std::vector<unsigned char> broken = {3, 0, 0};
     Require(!cache.TryBlit(surf.data(), 16, 16, 16, {0, 0, 16, 16}, {0, 0, 4, 1},
-                           broken.data(), broken.data() + broken.size(), xlat.data()),
+                           broken.data(), broken.data() + broken.size(), xlat.data(), false),
             "malformed RLE row accepted");
 
     constexpr int n = 2048;
@@ -5460,6 +5674,13 @@ void RetailBenchmark(const fs::path &path) {
         Require(bytes[va - retail_image_base] == 0xE8 && va + 5u + word(va + 1u) == target,
                 "direct fast path call has a different retail target");
     };
+    Require(word(0x007E2080u) == 0x007BB050u && word(0x007E2084u) == 0x007BB020u,
+            "retail BSurface fill slots differ");
+    Require(word(0x007EB058u + 0x1ACu) == 0x0051BF90u, "retail infantry CanEnterCell slot differs");
+    constexpr std::uint8_t render_voxel[] = {0x8B, 0x44, 0x24, 0x0C, 0x81, 0xEC, 0x2C, 0x01, 0x00, 0x00};
+    Require(std::memcmp(bytes + (0x00706ED0u - retail_image_base), render_voxel, sizeof(render_voxel)) == 0,
+            "retail voxel renderer opening bytes differ");
+    check_call(0x007068BBu, 0x00706ED0u);
     check_call(0x006E9281u, 0x006EAA90u);
     check_call(0x004B0647u, 0x004B2630u);
     check_call(0x004B0A79u, 0x004B2630u);
@@ -6054,11 +6275,14 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         AntiStutterBudgetAndCache();
         TargetLockTableTest();
         SmartHuntScoringTest();
+        HuntShortlistTest();
         HuntLockConcentrationTest();
         AIUnstuckTrackerTest();
         ThreatRegionBounds();
         RegularPathHeapAndScratchTest();
         FlowFieldCacheTest();
+        InfantryFlowFieldTest();
+        FlowFieldSurroundedTargetTest();
         FlowFieldOpenStepTest();
         FlowFieldCongestionTest();
         DriveStallTrackerTest();
@@ -6080,6 +6304,7 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         VoxelSurfaceDirtyTrackerTest();
         VoxelDrawnBoundsTest();
         VoxelPinTest();
+        VoxelZeroBackingTest();
         VoxelSubrectClearTest();
         VoxelLayersBitExact();
         VoxelPoseRemapTest();

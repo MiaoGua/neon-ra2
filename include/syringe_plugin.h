@@ -1678,14 +1678,15 @@ struct FlowFieldKey {
     std::uint16_t land_mask;
     std::uint32_t allies;
     std::uint8_t coarse_shift = 2;
+    std::uint8_t mode = 0; // Bit 0 separates armed paths; bit 1 separates infantry paths.
     bool operator==(const FlowFieldKey &) const = default;
 };
 
 class FlowFieldCache {
 public:
-    static constexpr int Window = 128, Half = Window / 2, Cells = Window * Window;
-    static constexpr int Buckets = 32, MaxDist = 360, MaxMoves = 48;
-    static constexpr int NumSlots = 64, TriggerHits = 2, HitWindow = 24, TtlFrames = 28;
+    static constexpr int Window = 192, Half = Window / 2, Cells = Window * Window;
+    static constexpr int Buckets = 32, MaxDist = 720, MaxMoves = 48;
+    static constexpr int NumSlots = 128, TriggerHits = 2, HitWindow = 24, TtlFrames = 28;
 
 private:
     struct Slot {
@@ -1808,7 +1809,8 @@ private:
     template<bool MayBuild, class EvalCost, class CheckTail>
     bool TryTrace(const FlowFieldKey &key, std::uint64_t epoch, int frame,
                   int from_x, int from_y, int to_x, int to_y, EvalCost &eval_cost,
-                  int *out_moves, int max_moves, int &out_steps, int &out_cost, CheckTail &check_tail) {
+                  int *out_moves, int max_moves, int &out_steps, int &out_cost, CheckTail &check_tail,
+                  int trigger_hits = TriggerHits) {
         out_steps = out_cost = 0;
         if (!out_moves || max_moves <= 0 || frame < 0) return false;
         if (key.coarse_shift != 2 && key.coarse_shift != 3) return false;
@@ -1820,7 +1822,7 @@ private:
             if (start < 0 || target < 0) return false;
             if constexpr (MayBuild) {
                 if (s.built_frame < 0) {
-                    if (++s.hits < TriggerHits) return false;
+                    if (++s.hits < trigger_hits) return false;
                     Build(s, target, eval_cost);
                     s.built_frame = frame;
                 }
@@ -1877,12 +1879,24 @@ private:
     }
 
 public:
+    template<class EvalCost>
+    static bool OpenOrBoxedIn(int x, int y, int first_dir, EvalCost eval_cost) {
+        if (static_cast<unsigned>(first_dir) >= 8u) return false;
+        auto open = [&](int d) { return eval_cost(x + AdjacentCellDx[d], y + AdjacentCellDy[d]) == 1; };
+        if (open(first_dir)) return true;
+        for (int d = 0; d < 8; ++d) {
+            if (d != first_dir && open(d)) return false;
+        }
+        return true;
+    }
+
     template<class EvalCost, class CheckTail = AllowAnyStep>
     bool TryBuildOrTrace(const FlowFieldKey &key, std::uint64_t epoch, int frame,
                          int from_x, int from_y, int to_x, int to_y, EvalCost eval_cost,
-                         int *out_moves, int max_moves, int &out_steps, int &out_cost, CheckTail check_tail = {}) {
+                         int *out_moves, int max_moves, int &out_steps, int &out_cost, CheckTail check_tail = {},
+                         int trigger_hits = TriggerHits) {
         return TryTrace<true>(key, epoch, frame, from_x, from_y, to_x, to_y, eval_cost,
-                              out_moves, max_moves, out_steps, out_cost, check_tail);
+                              out_moves, max_moves, out_steps, out_cost, check_tail, trigger_hits);
     }
 
     template<class EvalCost, class CheckTail = AllowAnyStep>
@@ -2698,9 +2712,14 @@ inline int AdjustThreatScoreForCrowding(int retail_val, int dist_leptons, int we
     return static_cast<int>(std::clamp<std::int64_t>(score, 1, 250000));
 }
 
+inline int AdjustThreatScoreUpperBound(int dist_leptons, int weapon_range_leptons, int lock_count,
+                                       bool spiral) noexcept {
+    return AdjustThreatScoreForCrowding(250000, dist_leptons, weapon_range_leptons, lock_count, spiral);
+}
+
 class GroundTileCache {
 public:
-    static constexpr std::size_t TopK = 12;
+    static constexpr std::size_t TopK = 32;
 
     struct Key {
         int house;
@@ -2723,6 +2742,8 @@ public:
         std::array<std::uintptr_t, TopK> targets{};
         std::array<int, TopK> scores{};
         std::array<int, TopK> indices{};
+
+        int Cutoff() const noexcept { return count < TopK ? 0 : scores.back(); }
 
         void Add(std::uintptr_t target, int score, int index = -1) {
             if (!target || (count == targets.size() && score <= scores.back())) return;
@@ -2797,6 +2818,34 @@ private:
         return (hash ^ (hash >> 16)) & 2047u;
     }
 };
+
+struct HuntCandidate {
+    int index, dist_lep, locks, max_possible;
+};
+
+template<class Visit>
+bool VisitHuntShortlist(std::vector<HuntCandidate> &cands, const int &best_score,
+                        const GroundTileCache::TopCollector *top, Visit visit) {
+    constexpr std::size_t limit = 64;
+    auto const higher = [](const HuntCandidate &a, const HuntCandidate &b) {
+        return a.max_possible != b.max_possible ? a.max_possible > b.max_possible : a.index < b.index;
+    };
+    auto cutoff = [&] { return top ? std::min(best_score, top->Cutoff()) : best_score; };
+    auto const split = cands.begin() + std::min(limit, cands.size());
+    if (split != cands.end()) std::nth_element(cands.begin(), split, cands.end(), higher);
+    std::sort(cands.begin(), split, higher);
+    for (auto it = cands.begin(); it != split; ++it) {
+        if (it->max_possible <= cutoff()) return true;
+        if (!visit(*it)) return false;
+    }
+    // A full advisory tile needs no more scores once the tail cannot win.
+    if (split == cands.end() || (best_score >= cands[limit - 1].max_possible
+        && (!top || top->count >= GroundTileCache::TopK))) return true;
+    for (auto it = split; it != cands.end(); ++it) {
+        if (it->max_possible > cutoff() && !visit(*it)) return false;
+    }
+    return true;
+}
 
 struct GroundCandidate {
     int owner;
@@ -2990,6 +3039,7 @@ int ScanGround(GroundIndex &index, Scan &scan, bool early_health, bool stable, P
 
 struct BoxRect {
     int x = 0, y = 0, width = 0, height = 0;
+    bool operator==(const BoxRect &) const = default;
     bool Valid() const { return width > 0 && height > 0; }
 
     bool Covers(const BoxRect &r) const noexcept {
@@ -4068,6 +4118,10 @@ inline bool RowIsAllZero(const std::uint8_t *src, int length, bool avx2) noexcep
     return avx2 ? Avx2IsAllZero(src, length) : Sse2IsAllZero(src, length);
 }
 
+inline bool BytesAreAllZero(const unsigned char *p, int len) noexcept {
+    return len == 0 || (p && len > 0 && RowIsAllZero(p, len, CpuHasAvx2()));
+}
+
 class ParallelBlitQueue {
     static constexpr std::size_t ScratchLimit = 16u * 1024u * 1024u;
     std::vector<BlitCmd> cmds_;
@@ -4292,7 +4346,8 @@ public:
             auto const *src = layer.decoded + std::size_t(ly) * layer.src_width + lx;
             BlitCmd sub = cmd;
             AdvanceBlitCmd(sub, inter.x - sx, inter.y - sy, inter.width, inter.height);
-            if (!EnqueueDirectBit(sub, src, layer.src_width)) {
+            BoxRect const sub_box{0, 0, sub.width, sub.height};
+            if (!EnqueueDirectBit(sub, src, layer.src_width, inter == layer.drawn_box ? &sub_box : nullptr)) {
                 // A failed submission leaves no partial sprite ahead of the fallback.
                 cmds_.resize(start);
                 min_y_ = old_min;
@@ -5134,10 +5189,13 @@ inline void Sse2CopyKey0_8_Span(std::uint8_t *dst, const std::uint8_t *src, int 
 
 // Decoded 8-bit RLE voxel poses are invalidated by epoch changes or arena rollback.
 class VoxelPoseCache {
+    static constexpr unsigned Ways = 4, Sets = 2048;
+
     struct Pose {
         const unsigned char *packed = nullptr;
         const unsigned char *translator = nullptr;
         int width = 0, height = 0;
+        int min_x = 0, min_y = 0, max_x = 0, max_y = 0;
         std::uint64_t epoch = 0;
         std::uint64_t pinned_pass = 0;
         std::vector<unsigned char> decoded;
@@ -5147,8 +5205,10 @@ class VoxelPoseCache {
         const unsigned char *translator = nullptr;
         bool zero_free = false;
     };
-    std::vector<std::array<Pose, 2>> sets_;
+    std::vector<std::array<Pose, Ways>> sets_;
     std::vector<std::uint8_t> next_way_;
+    Pose scratch_pose_;
+    std::uint64_t active_pin_pass_ = 0;
     std::array<TranslatorInfo, 16> translators_{};
     unsigned next_translator_ = 0;
     std::uint64_t generation_ = 1;
@@ -5207,17 +5267,14 @@ private:
         return true;
     }
 
-    struct NoEvict { void operator()() const noexcept {} };
-
-    template<class OnEvict = NoEvict>
     const Pose *DecodePose(const unsigned char *packed, const unsigned char *arena_end, int width, int height,
-                           const unsigned char *remap_on_decode, std::uint64_t pin_pass = 0, OnEvict &&on_evict = {}) {
+                           const unsigned char *remap_on_decode, std::uint64_t pin_pass, bool pinned_active) {
         if (!packed || width <= 0 || height <= 0 || std::uint64_t(width) * height > 65536u) return nullptr;
         if (arena_end && packed >= arena_end) return nullptr;
         if (sets_.empty() || next_way_.empty()) {
             try {
-                sets_.resize(2048);
-                next_way_.resize(2048);
+                sets_.resize(Sets);
+                next_way_.resize(Sets);
             } catch (...) {
                 return nullptr;
             }
@@ -5225,21 +5282,37 @@ private:
         auto const key = reinterpret_cast<std::uintptr_t>(packed);
         auto const palette = reinterpret_cast<std::uintptr_t>(remap_on_decode);
         auto const hash = (key >> 4) ^ (key >> 14) ^ (palette >> 8) ^ (palette >> 19);
-        auto const set = hash & 2047u;
+        auto const set = hash & (Sets - 1u);
         auto &ways = sets_[set];
-        unsigned way = next_way_[set];
-        for (unsigned i = 0; i < 2; ++i) {
+        auto use_way = [&](unsigned i) {
             auto &pose = ways[i];
-            if (pose.epoch == generation_ && pose.packed == packed && pose.translator == remap_on_decode
-                && pose.width == width && pose.height == height && !pose.decoded.empty()) {
+            if (pin_pass != 0) {
                 pose.pinned_pass = pin_pass;
-                next_way_[set] = i == 0;
-                return &pose;
+                active_pin_pass_ = pin_pass;
             }
-            if (pose.epoch != generation_ || pose.decoded.empty()) way = i;
+            next_way_[set] = static_cast<std::uint8_t>((i + 1u) & (Ways - 1u));
+            return &pose;
+        };
+        for (unsigned i = 0; i < Ways; ++i) {
+            auto const &pose = ways[i];
+            if (pose.epoch == generation_ && pose.packed == packed && pose.translator == remap_on_decode
+                && pose.width == width && pose.height == height && !pose.decoded.empty()) return use_way(i);
         }
-        Pose &pose = ways[way];
-        if (pin_pass && pose.pinned_pass == pin_pass) on_evict();
+
+        unsigned way = Ways;
+        for (unsigned offset = 0; offset < Ways; ++offset) {
+            unsigned const i = (next_way_[set] + offset) & (Ways - 1u);
+            auto const &candidate = ways[i];
+            // Queued pixels remain live across arena resets.
+            if (pinned_active && active_pin_pass_ != 0 && candidate.pinned_pass == active_pin_pass_) continue;
+            if (candidate.epoch != generation_ || candidate.decoded.empty()) {
+                way = i;
+                break;
+            }
+            if (way == Ways) way = i;
+        }
+        if (way == Ways && pin_pass != 0) return nullptr;
+        Pose &pose = way == Ways ? scratch_pose_ : ways[way];
         pose.pinned_pass = 0;
 
         auto fail = [&pose]() -> const Pose * {
@@ -5256,6 +5329,9 @@ private:
         } catch (...) {
             return fail();
         }
+        pose.min_x = width;
+        pose.min_y = height;
+        pose.max_x = pose.max_y = 0;
         unsigned char *out = pose.decoded.data();
         const unsigned char *row = packed;
         for (int y = 0; y < height; ++y) {
@@ -5278,19 +5354,23 @@ private:
                     x += std::min<int>(*in++, width - x);
                 }
             }
+            if (x0 < x1) {
+                pose.min_x = std::min(pose.min_x, x0);
+                pose.min_y = std::min(pose.min_y, y);
+                pose.max_x = std::max(pose.max_x, x1);
+                pose.max_y = y + 1;
+            }
             pose.row_x0[y] = static_cast<std::uint16_t>(x0);
             pose.row_x1[y] = static_cast<std::uint16_t>(x1);
             out += width;
             row = end;
         }
-        next_way_[set] = way == 0;
         pose.packed = packed;
         pose.translator = remap_on_decode;
         pose.width = width;
         pose.height = height;
         pose.epoch = generation_;
-        pose.pinned_pass = pin_pass;
-        return &pose;
+        return way == Ways ? &pose : use_way(way);
     }
 
     static bool ValidBlit(int dest_w, int dest_h, const BoxRect &clip, const BoxRect &destination,
@@ -5303,21 +5383,26 @@ private:
             && destination.y >= -1048576 && destination.y <= 1048576;
     }
 
-    template<class OnEvict>
     bool AcquireClipped(const BoxRect &clip, const BoxRect &destination, const unsigned char *packed,
                         const unsigned char *arena_end, const unsigned char *remap, std::uint64_t pin_pass,
-                        OnEvict &&on_evict, bool need_bounds, VoxelPoseView &out) {
+                        bool pinned_active, bool need_bounds, VoxelPoseView &out) {
         BoxRect draw = destination;
         BoxRect const bounds{0, 0, destination.width, destination.height};
         BoxRect source = bounds;
         if (!BlitClip(draw, clip, source, bounds)) return true;
-        auto const *pose = DecodePose(packed, arena_end, bounds.width, bounds.height, remap, pin_pass, on_evict);
+        auto const *pose = DecodePose(packed, arena_end, bounds.width, bounds.height, remap, pin_pass, pinned_active);
         if (!pose) return false;
+        if (!pose->max_y) return true;
         // Only a 65536x1 pose can wrap a nonempty exclusive end to zero.
-        int const end_high = bounds.width == 65536 && pose->decoded.back() ? 65536 : 0;
+        int const end_high = pose->max_x == 65536 ? 65536 : 0;
         out = {pose->decoded.data(), bounds.width, pose->row_x0.data(), pose->row_x1.data(),
                end_high, clip, draw, source, {}};
         if (!need_bounds) return true;
+        if (source == bounds) {
+            out.drawn_box = {clip.x + draw.x + pose->min_x, clip.y + draw.y + pose->min_y,
+                             pose->max_x - pose->min_x, pose->max_y - pose->min_y};
+            return true;
+        }
         int min_x = source.x + source.width, max_x = source.x;
         int min_y = source.height, max_y = 0;
         for (int y = 0; y < source.height; ++y) {
@@ -5343,32 +5428,31 @@ private:
 
 public:
     const unsigned char *Decode(const unsigned char *packed, const unsigned char *arena_end, int width, int height) {
-        auto const *pose = DecodePose(packed, arena_end, width, height, nullptr);
+        auto const *pose = DecodePose(packed, arena_end, width, height, nullptr, 0, false);
         return pose ? pose->decoded.data() : nullptr;
     }
 
-    template<class OnEvict>
     bool TryAcquireRemapped(int dest_w, int dest_h, const BoxRect &clip, const BoxRect &destination,
                             const unsigned char *packed, const unsigned char *arena_end,
-                            const unsigned char *translator, std::uint64_t pass_id, OnEvict on_evict,
+                            const unsigned char *translator, std::uint64_t pass_id, bool pinned_active,
                             VoxelPoseView &out) {
         out = {};
-        if (!ValidBlit(dest_w, dest_h, clip, destination, packed, translator) || !TranslatorZeroFree(translator))
-            return false;
-        return AcquireClipped(clip, destination, packed, arena_end, translator, pass_id, on_evict, true, out);
+        if (!pass_id || !ValidBlit(dest_w, dest_h, clip, destination, packed, translator)
+            || !TranslatorZeroFree(translator)) return false;
+        return AcquireClipped(clip, destination, packed, arena_end, translator, pass_id, pinned_active, true, out);
     }
 
     bool TryBlit(unsigned char *dest_base, int dest_w, int dest_h, int dest_stride,
                  const BoxRect &clip, const BoxRect &destination,
                  const unsigned char *packed, const unsigned char *arena_end,
-                 const unsigned char *translator, BoxRect *out_drawn = nullptr) {
+                 const unsigned char *translator, bool pinned_active, BoxRect *out_drawn = nullptr) {
         if (out_drawn) *out_drawn = {};
         if (!dest_base || dest_stride < dest_w || !ValidBlit(dest_w, dest_h, clip, destination, packed, translator))
             return false;
         bool const zero_free = TranslatorZeroFree(translator);
         VoxelPoseView view;
         if (!AcquireClipped(clip, destination, packed, arena_end, zero_free ? translator : nullptr,
-                            0, NoEvict{}, out_drawn != nullptr, view)) return false;
+                            0, pinned_active, out_drawn != nullptr, view)) return false;
         if (out_drawn) *out_drawn = view.drawn_box;
         BlitView(dest_base, dest_stride, view, zero_free ? nullptr : translator);
         return true;

@@ -288,7 +288,9 @@ static thread_local bool g_GroundBusy = false;
 static thread_local ParallelBlitQueue g_BlitQueue;
 static thread_local VoxelSurfaceDirtyTracker g_VoxelDirty;
 static VoxelSurfacePendingLayers g_VoxelPending;
+static bool g_VoxelMissGuard = false;
 static bool g_SortYObjOk = false, g_SortYAnimOk = false, g_SortYBldgOk = false;
+static bool g_SortYFastUnit = false, g_SortYFastInf = false, g_SortYFastAir = false, g_SortYFastAnim = false;
 static thread_local FxOverdrawLimiter g_FxDedup;
 static thread_local RadarDirtyDeduper g_RadarDedup;
 
@@ -316,6 +318,23 @@ void MaterializePendingVoxels() {
         g_VoxelDirty.Expand(surface.buf, surface.w, surface.h, layer.drawn_box);
     }
     surface.Reset();
+}
+
+void __cdecl FlushPendingVoxelForRender() {
+    MaterializePendingVoxels();
+    g_VoxelDirty.Invalidate();
+}
+
+__declspec(naked) void __cdecl FastRenderVoxelMissThunk() {
+    __asm {
+        push ecx
+        push edx
+        call FlushPendingVoxelForRender
+        pop edx
+        pop ecx
+        mov eax, 00706ED0h
+        jmp eax
+    }
 }
 
 void PrepareVoxelBuffers(const unsigned char *dst, const unsigned char *src = nullptr) {
@@ -441,6 +460,7 @@ std::uint32_t Fnv1aRangesMasked(std::initializer_list<std::pair<Address, Address
 
 constexpr Address kAircraftVtable = 0x007E22A4u, kBuildingVtable = 0x007E3EBCu;
 constexpr Address kInfantryVtable = 0x007EB058u, kUnitVtable = 0x007F5C70u;
+constexpr Address kAnimVtable = 0x007E3354u;
 constexpr Address kMap = 0x0087F7E8u;
 
 bool RetailTechnoVtablesIntact() {
@@ -597,7 +617,7 @@ std::size_t EmitAresGuard(std::uint8_t *stub, Address stub_va, Address origin, A
     return 0;
 }
 
-void InstallFastSyringeTrampolines(RetailPaths &paths, bool enable_layer_sort) {
+void InstallFastSyringeTrampolines() {
     Address cursor = 0x00010000u;
     while (cursor < 0x7FFF0000u) {
         MEMORY_BASIC_INFORMATION region{};
@@ -628,11 +648,6 @@ void InstallFastSyringeTrampolines(RetailPaths &paths, bool enable_layer_sort) {
         // Leave incomplete or oversized hook chains intact.
         unsigned const stolen_offset = hook_count * syringe_block_size;
         if (page[stolen_offset] == 0x60 && page[stolen_offset + 1] == 0x9C) continue;
-
-        // Ares may own the first six bytes, but the complete original sort loop must still match.
-        if (enable_layer_sort && origin == 0x00551A30u
-            && CodeHash(origin + 6u, layer_sort_hook, Fnv1aSpan(page + stolen_offset, 6)) == layer_sort_entry_hash
-            && CodeHash(layer_sort_hook + 7u, 0x00551A85u) == layer_sort_tail_hash) paths.layer_sort = true;
 
         if (hook_count == 1 && Read<unsigned char>(hook_fns[0]) == 0xB8
             && Read<unsigned char>(hook_fns[0] + 5u) == 0xC3) {
@@ -736,7 +751,8 @@ unsigned char __fastcall FastBSurfaceFillRect(Address self, void *, const BoxRec
     int const w = Read<int>(self, 4), h = Read<int>(self, 8), bpp = Read<int>(self, 0x10);
     auto *buf = Read<unsigned char *>(self, 0x14);
     FlushIfPointer(buf);
-    bool const zero_clear = bpp == 1 && color == 0;
+    // Without a verified miss guard, retail rendering always sees the physical backing.
+    bool const zero_clear = g_VoxelMissGuard && bpp == 1 && color == 0;
     if (bpp != 1 && bpp != 2) {
         PrepareVoxelBuffers(buf);
         return retail(self, cliprect, fillrect, color);
@@ -786,7 +802,10 @@ unsigned char __fastcall FastBSurfaceFillRect(Address self, void *, const BoxRec
             else FillRow16(row, static_cast<int>(pixels), value);
         }
     }
-    if (clears_dirty && g_BlitQueue.Active()) {
+    bool const bootstrap = zero_clear && !clears_dirty && !full_clear && g_BlitQueue.Active()
+        && !g_VoxelPending.active && w > 0 && h > 0 && std::uint64_t(w) * h <= 65536u
+        && BytesAreAllZero(buf, w * h);
+    if (bootstrap || (clears_dirty && g_BlitQueue.Active())) {
         if (g_VoxelPending.active) MaterializePendingVoxels();
         g_VoxelPending.BeginZeroBacking(buf, w, h);
         g_VoxelDirty.Invalidate(buf);
@@ -794,6 +813,17 @@ unsigned char __fastcall FastBSurfaceFillRect(Address self, void *, const BoxRec
         g_VoxelDirty.BeginZeroClear(buf, w, h);
     }
     return 1;
+}
+
+unsigned char __fastcall FastBSurfaceFillRect2(Address self, void *, const BoxRect *fillrect, int color) {
+    if (!self || !fillrect || Read<Address>(self) != 0x007E2070u) {
+        FlushIfTarget(self);
+        PrepareVoxelSurfaces(self);
+        using FillRectFn = unsigned char (__thiscall *)(Address, const BoxRect *, int);
+        return reinterpret_cast<FillRectFn>(0x007BB020u)(self, fillrect, color);
+    }
+    BoxRect const full{0, 0, Read<int>(self, 4), Read<int>(self, 8)};
+    return FastBSurfaceFillRect(self, nullptr, fillrect, &full, color);
 }
 
 Address __fastcall FastMapCellByCoord(Address map, void *, const std::int32_t *coord) {
@@ -1253,7 +1283,7 @@ bool FootPgiMayReference(const void *self, Address dead_ptr, std::uint8_t remove
     if (!dead_ptr) return true;
     // The invalidated object remains alive throughout the broadcast.
     Address const dead_vtbl = Read<Address>(dead_ptr);
-    if (dead_vtbl == 0x007E3354u || dead_vtbl == 0x007EFB9Cu)
+    if (dead_vtbl == kAnimVtable || dead_vtbl == 0x007EFB9Cu)
         return Avx2PgiMayReferenceFootAnim(self, dead_ptr);
     if (dead_vtbl == 0x007E46E4u) return Avx2PgiMayReferenceFootBullet(self, dead_ptr);
     return Avx2PgiMayReferenceFoot(self, dead_ptr, removed, leaf_kind);
@@ -1314,11 +1344,33 @@ bool ValidatePgiIntegrity() {
     }) == 0xC293EED3u;
 }
 
+enum class SortYKind { Unknown, Object, Animation, Building };
+
+SortYKind InspectSortYVtable(Address vt) {
+    if (vt < 0x7E1608u || vt > 0x811074u - 0xC0u) return SortYKind::Unknown;
+    Address const sort_fn = Read<Address>(vt, 0xB8u);
+    Address const render_fn = Read<Address>(vt, 0xACu);
+    Address const center_fn = Read<Address>(vt, 0x48u);
+    if (g_SortYObjOk && sort_fn == 0x5F6BD0u && render_fn == 0x41BE00u && center_fn == 0x5F65A0u)
+        return SortYKind::Object;
+    if (g_SortYAnimOk && sort_fn == 0x422BC0u && render_fn == 0x41BE00u && center_fn == 0x422BE0u)
+        return SortYKind::Animation;
+    if (g_SortYBldgOk && sort_fn == 0x449410u && render_fn == 0x459EF0u) return SortYKind::Building;
+    return SortYKind::Unknown;
+}
+
 void InstallDirectFastPaths(const RetailPaths &paths) {
     auto const sort = InspectSortY([](Address begin, Address end) { return CodeHash(begin, end); });
     g_SortYObjOk = sort.object;
     g_SortYAnimOk = sort.animation;
     g_SortYBldgOk = sort.building;
+    auto const verified = [](Address vt, SortYKind kind) {
+        return ReadableSpan(vt, 0xBCu) && InspectSortYVtable(vt) == kind;
+    };
+    g_SortYFastUnit = verified(kUnitVtable, SortYKind::Object);
+    g_SortYFastInf = verified(kInfantryVtable, SortYKind::Object);
+    g_SortYFastAir = verified(kAircraftVtable, SortYKind::Object);
+    g_SortYFastAnim = verified(kAnimVtable, SortYKind::Animation);
     if (paths.fast_syringe_hooks && CpuHasAvx2() && ValidatePgiIntegrity()) {
         for (auto const &p : kPgiSlots)
             PatchVtableSlot(p.slot, p.original, reinterpret_cast<Address>(p.replacement));
@@ -1481,8 +1533,15 @@ void InstallDirectFastPaths(const RetailPaths &paths) {
     if (paths.fast_vector_find) InstallDvcIdFastPaths();
     if ((paths.fast_blitters || paths.reveal_area1) && MatchesCode(0x006D8700u, cell_shadow))
         PatchRel32Jump(0x006D8700u, reinterpret_cast<Address>(&FastCellShadow));
-    if (paths.xsurface_fill)
+    if (paths.voxel_cache) {
+        static constexpr std::uint8_t render_voxel[] = {0x8B, 0x44, 0x24, 0x0C, 0x81, 0xEC, 0x2C, 0x01, 0x00, 0x00};
+        g_VoxelMissGuard = MatchesCode(0x00706ED0u, render_voxel)
+            && PatchCallRel32(0x007068BBu, 0x00706ED0u, reinterpret_cast<Address>(&FastRenderVoxelMissThunk));
+    }
+    if (paths.xsurface_fill) {
         PatchVtableSlot(0x007E2080u, 0x007BB050u, reinterpret_cast<Address>(&FastBSurfaceFillRect));
+        PatchVtableSlot(0x007E2084u, 0x007BB020u, reinterpret_cast<Address>(&FastBSurfaceFillRect2));
+    }
     if (paths.fast_blitters) {
         static constexpr std::uint8_t spot_light[] = {
             0x8B, 0x45, 0x14, 0xA8, 0x01, 0x0F, 0x84, 0x49, 0x01, 0x00, 0x00, 0x8B, 0x44, 0x24, 0x60, 0x89
@@ -1537,7 +1596,7 @@ const RetailPaths &Features() {
                     reinterpret_cast<LPCWSTR>(&MTSyringeHooks), &pinned)) {
                 return kNoRetailPaths;
             }
-            if (paths.fast_syringe_hooks) InstallFastSyringeTrampolines(paths, settings.EffectiveLayerSort());
+            if (paths.fast_syringe_hooks) InstallFastSyringeTrampolines();
             InstallDirectFastPaths(paths);
             if (paths.smooth_path_budget) {
                 LARGE_INTEGER frequency{};
@@ -1973,25 +2032,12 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
     int const wpn_range = smart_hunt ? AttackerWeaponRangeLeptons(scan.attacker, scan.attacker_tclass) : 0;
     bool best_in_range = false;
     int best_locks = 0;
-    auto score_candidate = [&](const GroundFrameEntry &e, GroundTileCache::TopCollector *top) {
-        int val = 0;
-        if (!scan.Evaluate(e.object, val)) return;
-        int locks = 0;
-        bool in_range = false;
-        if (smart_hunt) {
-            locks = g_TargetLocks.Count(self_house_id, e.object);
-            if (e.object == old_tar && locks > 0) --locks;
-            double const dx = double(e.x) - ax, dy = double(e.y) - ay;
-            int const dist_lep = static_cast<int>(std::min(std::sqrt(dx * dx + dy * dy), double(INT32_MAX)));
-            val = AdjustThreatScoreForCrowding(val, dist_lep, wpn_range, locks, spiral);
-            in_range = HuntTargetInRange(dist_lep, wpn_range);
-        }
-        if (val > scan.best.score) {
-            scan.best = {e.object, val};
-            best_in_range = in_range;
-            best_locks = locks;
-        }
-        if (top) top->Add(e.object, val, e.index);
+    auto estimate = [&](const GroundFrameEntry &e) {
+        double const dx = double(e.x) - ax, dy = double(e.y) - ay;
+        int const dist_lep = static_cast<int>(std::min(std::sqrt(dx * dx + dy * dy), double(INT32_MAX)));
+        int locks = g_TargetLocks.Count(self_house_id, e.object);
+        if (e.object == old_tar && locks > 0) --locks;
+        return HuntCandidate{e.index, dist_lep, locks, AdjustThreatScoreUpperBound(dist_lep, wpn_range, locks, spiral)};
     };
 
     GroundZoneView zones{};
@@ -2024,6 +2070,22 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         && !Read<unsigned char>(scan.attacker_tclass, 0x6B0) && (spiral || !scan.best.object);
     GroundTileCache::Key key{};
     GroundTileCache::TopCollector top;
+    auto cutoff = [&] { return use_tile ? std::min(scan.best.score, top.Cutoff()) : scan.best.score; };
+    auto score_candidate = [&](const GroundFrameEntry &e, const HuntCandidate &c, bool tile_hit = false) {
+        int val = 0;
+        bool const accepted = scan.Evaluate(e.object, val);
+        if ((smart_hunt || tile_hit) && !current(e)) return false;
+        if (accepted && (!smart_hunt || live(e.object))) {
+            if (smart_hunt) val = AdjustThreatScoreForCrowding(val, c.dist_lep, wpn_range, c.locks, spiral);
+            if (val > scan.best.score) {
+                scan.best = {e.object, val};
+                best_in_range = smart_hunt && HuntTargetInRange(c.dist_lep, wpn_range);
+                best_locks = c.locks;
+            }
+            if (use_tile && !tile_hit) top.Add(e.object, val, e.index);
+        }
+        return unchanged();
+    };
     if (use_tile) {
         if (static_cast<unsigned>(self_house_id) >= 32u) return 0;
         int const tile_shift = spiral ? 2 : 3;
@@ -2042,8 +2104,15 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
                     return 0;
                 }
                 if (!live(e->object)) continue;
-                score_candidate(*e, nullptr);
-                if (!current(*e)) {
+                if (best_in_range) {
+                    auto const dx = std::uint64_t(std::abs(std::int64_t(e->x) - ax));
+                    auto const dy = std::uint64_t(std::abs(std::int64_t(e->y) - ay));
+                    auto const radius = std::uint64_t(wpn_range) + 128u;
+                    if (dx > radius || dy > radius || dx * dx + dy * dy > radius * radius) continue;
+                }
+                auto const c = smart_hunt ? estimate(*e) : HuntCandidate{};
+                if (smart_hunt && c.max_possible <= scan.best.score) continue;
+                if (!score_candidate(*e, c, true)) {
                     g_GroundCache.Invalidate();
                     return 0;
                 }
@@ -2062,26 +2131,50 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         }
     }
 
+    bool const shortlist = smart_hunt && !spiral;
+    static std::vector<HuntCandidate> cands;
+    if (shortlist) {
+        cands.clear();
+        try {
+            cands.reserve(count);
+        } catch (...) {
+            return 0;
+        }
+    }
     bool mutated = false, resume_current = false;
-    int next = g_GroundCache.VisitHousesOrdered(owners, [&](const GroundFrameEntry &e) {
+    int const next = g_GroundCache.VisitHousesOrdered(owners, [&](const GroundFrameEntry &e) {
         if (!eligible(e)) return true;
         if (!current(e)) {
             mutated = resume_current = true;
             return false;
         }
         if (!live(e.object)) return true;
-        score_candidate(e, use_tile ? &top : nullptr);
-        if (!unchanged()) {
-            mutated = true;
-            return false;
+        auto const c = smart_hunt ? estimate(e) : HuntCandidate{};
+        if (shortlist) {
+            cands.push_back(c);
+            return true;
         }
-        return true;
+        if (smart_hunt && c.max_possible <= cutoff()) return true;
+        mutated = !score_candidate(e, c);
+        return !mutated;
     });
     if (next < 0) return 0;
     if (mutated || !unchanged()) {
         g_GroundCache.Invalidate();
-        if (spiral) return 0;
+        if (spiral || shortlist) return 0;
         return scan.Resume(r, next - static_cast<int>(resume_current));
+    }
+    if (shortlist) {
+        auto evaluate = [&](const HuntCandidate &c) {
+            auto const *e = g_GroundCache.EntryAt(c.index);
+            if (!e || !current(*e)) return false;
+            return !live(e->object) || score_candidate(*e, c);
+        };
+        if (!VisitHuntShortlist(cands, scan.best.score, use_tile ? &top : nullptr, evaluate)) {
+            // Reordered scoring has no contiguous prefix to resume after a vector change.
+            g_GroundCache.Invalidate();
+            return 0;
+        }
     }
     if (use_tile && top.count) g_TileCache.Store(key, frame, top);
     return finish();
@@ -2132,16 +2225,17 @@ BulletVoxelCache &BulletCache() {
 bool TryInlineSortY(Address obj, int &out_key) {
     if (!obj) return false;
     Address const vt = Read<Address>(obj);
-    if (vt < 0x7E1608 || vt > 0x811074 - 0xC0) return false;
-    Address const sort_fn = Read<Address>(vt, 0xB8);
-    Address const render_fn = Read<Address>(vt, 0xAC);
-    Address const center_fn = Read<Address>(vt, 0x48);
-    if (g_SortYObjOk && sort_fn == 0x5F6BD0 && render_fn == 0x41BE00 && center_fn == 0x5F65A0) {
+    SortYKind kind;
+    if ((g_SortYFastUnit && vt == kUnitVtable) || (g_SortYFastInf && vt == kInfantryVtable)
+        || (g_SortYFastAir && vt == kAircraftVtable)) kind = SortYKind::Object;
+    else if (g_SortYFastAnim && vt == kAnimVtable) kind = SortYKind::Animation;
+    else kind = InspectSortYVtable(vt);
+    if (kind == SortYKind::Object) {
         out_key = static_cast<int>(static_cast<std::uint32_t>(Read<int>(obj, 0xA0))
             + static_cast<std::uint32_t>(Read<int>(obj, 0x9C)));
         return true;
     }
-    if (g_SortYBldgOk && sort_fn == 0x449410 && render_fn == 0x459EF0) {
+    if (kind == SortYKind::Building) {
         Address const btype = Read<Address>(obj, 0x520);
         if (!btype) return false;
         std::uint32_t const base = (static_cast<std::uint32_t>(Read<int>(obj, 0xA0)) - 0x80u)
@@ -2151,7 +2245,7 @@ bool TryInlineSortY(Address obj, int &out_key) {
         out_key = static_cast<int>(base + static_cast<std::uint32_t>(adj));
         return true;
     }
-    if (g_SortYAnimOk && sort_fn == 0x422BC0 && render_fn == 0x41BE00 && center_fn == 0x422BE0) {
+    if (kind == SortYKind::Animation) {
         Address const owner = Read<Address>(obj, 0xCC);
         std::uint32_t ox = 0, oy = 0;
         if (owner) {
@@ -2965,39 +3059,61 @@ LocalRadarBounds PathRadarBounds(int play_w) {
                                 Read<int>(kMap, 0x104u), Read<int>(kMap, 0x108u));
 }
 
-struct UnitFlowContext {
+int FlowFieldTriggerHits(int frame) {
+    static int ff_frame = -1, ff_queries = 0;
+    if (ff_frame != frame) {
+        ff_frame = frame;
+        ff_queries = 0;
+    }
+    return ++ff_queries >= 12 ? 1 : FlowFieldCache::TriggerHits;
+}
+
+bool PathHasWeapon0(Address foot) {
+    Address const ws = g_GetWeaponDirect ? FastTechnoGetWeapon(foot, nullptr, 0)
+                                         : Method<Address (__thiscall *)(Address, int)>(foot, 0x3F8u)(foot, 0);
+    return ws && Read<Address>(ws) != 0;
+}
+
+struct GroundFlowContext {
     const Address *map_array;
     LocalRadarBounds radar_bounds;
     Address self_vtbl, skip_target;
     int cur_frame, cur_height;
     std::uint16_t passable_land_mask;
     std::uint32_t self_allies;
+    bool armed = false;
 
     FlowFieldKey Key(int dest_cx, int dest_cy, int dist_c) const {
         std::uint8_t const shift = dist_c >= 10 ? 3u : 2u;
+        auto const mode = static_cast<std::uint8_t>((self_vtbl == kInfantryVtable ? 2u : 0u) | (armed ? 1u : 0u));
         return {static_cast<std::int16_t>(dest_cx >> shift), static_cast<std::int16_t>(dest_cy >> shift),
-                static_cast<std::int16_t>(cur_height), passable_land_mask, self_allies, shift};
+                static_cast<std::int16_t>(cur_height), passable_land_mask, self_allies, shift, mode};
     }
 
-    int Cost(int x, int y) const {
+    Address PassableCell(int x, int y) const {
         Address const cell = PathCellAt(map_array, x, y);
         if (!cell || (Read<std::uint32_t>(cell, 0x140u) & 0x100u)
             || Read<signed char>(cell, 0x11Bu) != cur_height || Read<unsigned char>(cell, 0x11Cu)
             || Read<int>(cell, 0x44u) != -1 || !InLocalRadarFlat(radar_bounds, x, y, cur_height)) return 0;
         int const land = Read<int>(cell, 0xECu);
         if (static_cast<unsigned>(land) >= 16u || !(passable_land_mask & (1u << land))) return 0;
-        constexpr int moving_ally_cost = 6, stationary_ally_cost = 15;
-        Address const occ_obj = Read<Address>(cell, 0xE4u);
-        if (!occ_obj) {
-            unsigned const occ = Read<unsigned char>(cell, 0x124u) & 0x3Fu;
-            return !occ ? 1 : ((occ & 0x20u) ? moving_ally_cost : 0);
-        }
-        if (occ_obj == skip_target || Read<Address>(occ_obj) != self_vtbl || Read<Address>(occ_obj, 0x30u)) return 0;
-        int const owner = FootHouseId(occ_obj);
-        if (static_cast<unsigned>(owner) >= 32u || !(self_allies & (1u << owner))) return 0;
-        if (Read<Address>(occ_obj, 0x5A4u) || ReadFacingIsRotating(occ_obj + 0x388u, cur_frame))
-            return moving_ally_cost;
-        return stationary_ally_cost;
+        return cell;
+    }
+
+    int EnemyCellCost(Address obj) const {
+        return armed && (!obj || Read<int>(obj, 0x220u) != 2) ? 16 : 0;
+    }
+
+    int UnitCellCost(Address obj, int moving, int stationary) const {
+        if (!obj || obj == skip_target || Read<Address>(obj, 0x30u)) return 0;
+        Address const vt = Read<Address>(obj);
+        bool const infantry = vt == kInfantryVtable && self_vtbl != kInfantryVtable;
+        if (vt != kUnitVtable && !infantry) return 0;
+        int const owner = FootHouseId(obj);
+        if (static_cast<unsigned>(owner) >= 32u) return 0;
+        if (!((self_allies >> owner) & 1u)) return EnemyCellCost(obj);
+        if (infantry) return stationary;
+        return Read<Address>(obj, 0x5A4u) || ReadFacingIsRotating(obj + 0x388u, cur_frame) ? moving : stationary;
     }
 
     // A shared field may cross another unit's Guard Area target, even at the destination seed.
@@ -3005,6 +3121,37 @@ struct UnitFlowContext {
         if (!skip_target) return true;
         Address const cell = PathCellAt(map_array, x, y);
         return cell && Read<Address>(cell, 0xE4u) != skip_target;
+    }
+};
+
+struct UnitFlowContext : GroundFlowContext {
+    int Cost(int x, int y) const {
+        Address const cell = PassableCell(x, y);
+        if (!cell) return 0;
+        constexpr int moving_ally_cost = 4, stationary_ally_cost = 10;
+        Address const occ_obj = Read<Address>(cell, 0xE4u);
+        if (!occ_obj) {
+            unsigned const occ = Read<unsigned char>(cell, 0x124u) & 0x3Fu;
+            return !occ ? 1 : ((occ & 0x20u) ? moving_ally_cost : 0);
+        }
+        return UnitCellCost(occ_obj, moving_ally_cost, stationary_ally_cost);
+    }
+};
+
+struct InfantryFlowContext : GroundFlowContext {
+    int Cost(int x, int y) const {
+        Address const cell = PassableCell(x, y);
+        if (!cell) return 0;
+        Address const occ_obj = Read<Address>(cell, 0xE4u);
+        if (occ_obj && occ_obj == skip_target) return 0;
+        unsigned const flag = Read<unsigned char>(cell, 0x124u);
+        int const inf_type = Read<int>(cell, 0x54u);
+        if (!occ_obj && !(flag & 0x3Fu) && inf_type == -1) return 1;
+        if (static_cast<unsigned>(inf_type) < 32u && !(flag & 0x23u)) {
+            if ((self_allies >> inf_type) & 1u) return (flag & 0x1Cu) != 0x1Cu ? 2 : 6;
+            return EnemyCellCost(occ_obj);
+        }
+        return UnitCellCost(occ_obj, 10, 12);
     }
 };
 
@@ -3095,11 +3242,12 @@ std::uint8_t __fastcall FastDriveStartOfMove(void *loco_ptr, void *, std::uint8_
     };
     std::uint32_t const self_allies = PathAlliesMask(foot);
     unsigned const speed = Read<unsigned>(utype, 0x67Cu);
-    if (dist_c >= 3 && dist_c <= 60 && Read<unsigned char>(cur_cell, 0x11Cu) == 0
+    if (dist_c >= 3 && dist_c <= 90 && Read<unsigned char>(cur_cell, 0x11Cu) == 0
         && self_allies != 0u && speed < 9u) {
         Address const skip_target = mission == 11 ? Read<Address>(foot, 0x218u) : 0u;
-        UnitFlowContext const flow{map_array, PathRadarBounds(Read<int>(kMap, 0xF4u)), kUnitVtable,
-                                   skip_target, cur_frame, cur_h, PassableLandMask(speed), self_allies};
+        bool const armed = PathHasWeapon0(foot);
+        UnitFlowContext const flow{{map_array, PathRadarBounds(Read<int>(kMap, 0xF4u)), kUnitVtable,
+                                    skip_target, cur_frame, cur_h, PassableLandMask(speed), self_allies, armed}};
         FlowFieldKey const ff_key = flow.Key(dest_cx, dest_cy, dist_c);
         auto eval_cost = [&](int x, int y) { return flow.Cost(x, y); };
         auto check_tail = [&](int x, int y) { return flow.CheckTail(x, y); };
@@ -3108,7 +3256,8 @@ std::uint8_t __fastcall FastDriveStartOfMove(void *loco_ptr, void *, std::uint8_
         static_assert(0x5E0u + (max_dirs + 1) * sizeof(int) == 0x640u);
         int ff_moves[max_dirs], ff_steps, ff_cost;
         if (g_FlowField.TryBuildOrTrace(ff_key, epoch, cur_frame, cur_x, cur_y, dest_cx, dest_cy,
-                eval_cost, ff_moves, max_dirs, ff_steps, ff_cost, check_tail) && ff_steps >= 1 && open_step(ff_moves[0])) {
+                eval_cost, ff_moves, max_dirs, ff_steps, ff_cost, check_tail, FlowFieldTriggerHits(cur_frame))
+            && ff_steps >= 1 && open_step(ff_moves[0])) {
             int const count = std::min(ff_steps, max_dirs);
             auto *const out_path = reinterpret_cast<int *>(foot + 0x5E0u);
             std::copy_n(ff_moves, count, out_path);
@@ -3301,19 +3450,19 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
     static constexpr int offsets[8] = {-512, -511, 1, 513, 512, 511, -1, -513};
     static constexpr float facing_costs[8] = {0.001f, 0.005f, 0.002f, 0.006f, 0.003f, 0.007f, 0.004f, 0.008f};
 
-    bool fast_unit_enter = rtti == 1 && unit_type && !use_loco
+    bool const offline = OfflineAIGame();
+    unsigned const speed = Read<unsigned>(unit_type ? unit_type : ttype, 0x67Cu);
+    bool const fast_unit_enter = rtti == 1 && unit_type && !use_loco && speed < 9u
         && reinterpret_cast<Address>(can_enter_fn) == 0x0073F0A0u
         && Read<int>(unit_type, 0xDFC) == -1 && Read<int>(0x00A8E7ACu) == 0;
+    bool const fast_infantry_enter = offline && rtti == 15 && self_vtbl == kInfantryVtable && !use_loco
+        && reinterpret_cast<Address>(can_enter_fn) == 0x0051BF90u && Read<unsigned char>(foot, 0x418u) == 0
+        && Read<int>(0x00A8E7ACu) == 0 && speed < 9u;
     std::uint16_t passable_land_mask = 0;
     LocalRadarBounds radar_bounds{};
-    if (fast_unit_enter) {
-        unsigned const speed = Read<unsigned>(unit_type, 0x67Cu);
-        if (speed < 9u) {
-            passable_land_mask = PassableLandMask(speed);
-            radar_bounds = PathRadarBounds(play_w);
-        } else {
-            fast_unit_enter = false;
-        }
+    if (fast_unit_enter || fast_infantry_enter) {
+        passable_land_mask = PassableLandMask(speed);
+        radar_bounds = PathRadarBounds(play_w);
     }
 
     int const cur_frame = Read<int>(0x00A8ED84u);
@@ -3340,23 +3489,28 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
         moves[plen - 1] = -1;
     };
     int const dist_c = std::max(std::abs(dx0), std::abs(dy0));
-    bool const offline = OfflineAIGame();
-    if (fast_unit_enter && self_simple_occ && (avoidance >= 0 && avoidance <= 2)
-        && cur_height == start_height && cur_height == dest_height && dist_c >= 3 && dist_c <= 60 && offline
+    bool const infantry_flow = fast_infantry_enter && self_allies != 0u && Read<Address>(foot, 0x69Cu) == 0
+        && (self_mission == 1 || self_mission == 5 || self_mission == 11 || self_mission == 15);
+    bool const self_has_weapon0 = (self_simple_occ || infantry_flow) && PathHasWeapon0(foot);
+    if (offline && (self_simple_occ || infantry_flow) && avoidance >= 0 && avoidance <= 2
+        && cur_height == start_height && cur_height == dest_height && dist_c >= 3 && dist_c <= 90
         && Read<unsigned char>(from_cell, 0x11Cu) == 0 && !(Read<std::uint32_t>(from_cell, 0x140u) & 0x100u)) {
-        UnitFlowContext const flow{map_array, radar_bounds, self_vtbl, skip_target, cur_frame, cur_height,
-                                   passable_land_mask, self_allies};
-        FlowFieldKey const ff_key = flow.Key(to_w.x, to_w.y, dist_c);
-        auto eval_cost = [&](int x, int y) { return flow.Cost(x, y); };
-        auto check_tail = [&](int x, int y) { return flow.CheckTail(x, y); };
+        GroundFlowContext const ctx{map_array, radar_bounds, self_vtbl, skip_target, cur_frame, cur_height,
+                                    passable_land_mask, self_allies, self_has_weapon0};
+        FlowFieldKey const ff_key = ctx.Key(to_w.x, to_w.y, dist_c);
+        auto check_tail = [&](int x, int y) { return ctx.CheckTail(x, y); };
         auto const epoch = g_MapTopologyEpoch.load(std::memory_order_relaxed);
         // Keep a rejected avoidance trace out of the caller's path buffer.
         int candidate[FlowFieldCache::MaxMoves], ff_steps, ff_cost;
         int *const ff_moves = avoidance == 2 ? candidate : moves;
-        if (g_FlowField.TryBuildOrTrace(ff_key, epoch, cur_frame, from_w.x, from_w.y, to_w.x, to_w.y,
-                eval_cost, ff_moves, std::min(max_loops, FlowFieldCache::MaxMoves), ff_steps, ff_cost, check_tail)
-            && ff_steps >= 1 && (avoidance != 2 || eval_cost(from_w.x + AdjacentCellDx[ff_moves[0]],
-                                                             from_w.y + AdjacentCellDy[ff_moves[0]]) == 1)) {
+        auto trace = [&](const auto &flow) {
+            auto eval_cost = [&](int x, int y) { return flow.Cost(x, y); };
+            if (!g_FlowField.TryBuildOrTrace(ff_key, epoch, cur_frame, from_w.x, from_w.y, to_w.x, to_w.y,
+                    eval_cost, ff_moves, std::min(max_loops, FlowFieldCache::MaxMoves), ff_steps, ff_cost,
+                    check_tail, FlowFieldTriggerHits(cur_frame)) || ff_steps < 1) return false;
+            return avoidance != 2 || FlowFieldCache::OpenOrBoxedIn(from_w.x, from_w.y, ff_moves[0], eval_cost);
+        };
+        if (infantry_flow ? trace(InfantryFlowContext{ctx}) : trace(UnitFlowContext{ctx})) {
             if (avoidance == 2) std::copy_n(ff_moves, ff_steps, moves);
             prepare_path(ff_cost, ff_steps + 1);
             std::fill_n(cell_heights, ff_steps, static_cast<std::uint32_t>(cur_height));
@@ -3366,12 +3520,6 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
     }
 
     bool const self_omni_crusher = unit_type && Read<std::uint8_t>(unit_type, 0xD29u) != 0;
-    Address ws = 0;
-    if (self_simple_occ) {
-        ws = g_GetWeaponDirect ? FastTechnoGetWeapon(foot, nullptr, 0)
-                               : Method<Address (__thiscall *)(Address, int)>(foot, 0x3F8u)(foot, 0);
-    }
-    bool const self_has_weapon0 = ws && Read<Address>(ws) != 0;
     if (!g_RegularScratch.Reset(grid_cells)) return 0;
     static thread_local RetailFastSqrtLut g_RegularSqrtLut;
     auto const *sqrt_table = reinterpret_cast<const std::uint32_t *>(0x008650BCu);
@@ -3442,21 +3590,20 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
                 && !is_dest_slot && face < 8;
             if (flat_ground && g_RegularScratch.IsFlatBlocked(node_idx, cur_height)) continue;
             int move = -1;
-            if (fast_unit_enter && flat_ground && cur_height != -1 && Read<unsigned char>(ncell, 0x11C) == 0
-                && Read<int>(ncell, 0x44) == -1 && InLocalRadarFlat(radar_bounds, nw.x, nw.y, nheight)) {
-                int const land = Read<int>(ncell, 0xEC);
-                Address const occ_obj = Read<Address>(ncell, 0xE4);
-                if (occ_obj == 0) {
-                    if (static_cast<unsigned>(land) < 16u) {
-                        if (((passable_land_mask >> land) & 1u) == 0) {
-                            move = 7;
-                        } else {
-                            unsigned char const occ = Read<unsigned char>(ncell, 0x124) & 0x3Fu;
-                            if (occ == 0) move = 0;
-                            else if (occ & 0x20u) move = 2;
-                        }
-                    }
-                } else if (self_simple_occ) {
+            if ((fast_unit_enter || fast_infantry_enter) && flat_ground && cur_height != -1
+                && Read<unsigned char>(ncell, 0x11Cu) == 0 && Read<int>(ncell, 0x44u) == -1
+                && InLocalRadarFlat(radar_bounds, nw.x, nw.y, nheight)) {
+                int const land = Read<int>(ncell, 0xECu);
+                Address const occ_obj = Read<Address>(ncell, 0xE4u);
+                if (!occ_obj && static_cast<unsigned>(land) < 16u) {
+                    unsigned const occ = Read<unsigned char>(ncell, 0x124u) & 0x3Fu;
+                    bool const passable = ((passable_land_mask >> land) & 1u) != 0;
+                    if (fast_infantry_enter) {
+                        if (!occ && Read<int>(ncell, 0x54u) == -1) move = passable ? 0 : 7;
+                    } else if (!passable) move = 7;
+                    else if (!occ) move = 0;
+                    else if (occ & 0x20u) move = 2;
+                } else if (occ_obj && self_simple_occ) {
                     move = TryFastAlliedUnitEnter(foot, occ_obj, self_vtbl, self_allies, self_dir8, cur_frame,
                                                   self_x, self_y, land, passable_land_mask, skip_target,
                                                   self_omni_crusher, self_has_weapon0);
@@ -4557,8 +4704,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTVoxelCacheBlit(SyringeRegist
     const auto &features = Features();
     if (!r || r->origin != voxel_blit_hook) return 0;
     if (!features.voxel_cache || !r->ESP || MTRuntime::In_Parallel_Region()) {
-        MaterializePendingVoxels();
-        g_VoxelDirty.Invalidate();
+        FlushPendingVoxelForRender();
         return 0;
     }
 
@@ -4611,33 +4757,26 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTVoxelCacheBlit(SyringeRegist
 
     static thread_local VoxelPoseCache cache;
     static thread_local std::uint64_t cache_pass = 0;
-    auto evict = [] {
-        FlushBlitQueue();
-        // Layers not yet submitted to the queue also borrow the decoded pixels.
-        if (g_VoxelPending.count) MaterializePendingVoxels();
-    };
     auto const pass_id = g_BlitQueue.PassId();
     if (cache_pass != pass_id) {
-        // Prior-pass pins no longer protect any layers that survived the next tank's clear.
-        if (g_VoxelPending.count || g_BlitQueue.HasDirectBit()) evict();
+        if (g_BlitQueue.HasDirectBit()) FlushBlitQueue();
+        if (g_VoxelPending.count > 0) MaterializePendingVoxels();
         cache_pass = pass_id;
     }
     cache.SyncArena(vox_buf, vox_cur, g_VoxelEpoch.load(std::memory_order_relaxed));
+    bool const pinned_active = g_BlitQueue.HasDirectBit() || g_VoxelPending.count > 0;
     bool deferred = false;
     if (g_BlitQueue.Active() && g_VoxelPending.Matches(surf_buf, surf_w, surf_h)
         && g_VoxelPending.count < VoxelSurfacePendingLayers::MaxLayers) {
         VoxelPoseView view;
         deferred = cache.TryAcquireRemapped(surf_w, surf_h, clip, dest_rect, packed, vox_cur, translator,
-                                            pass_id, evict, view) && g_VoxelPending.AddLayer(view);
+                                            pass_id, pinned_active, view) && g_VoxelPending.AddLayer(view);
     }
     if (!deferred) {
-        // An unpinned decode may reuse any way, including a layer from a different surface.
-        if (g_VoxelPending.active && (g_VoxelPending.buf == surf_buf || g_VoxelPending.count))
-            MaterializePendingVoxels();
-        if (g_BlitQueue.HasDirectBit()) FlushBlitQueue();
+        if (g_VoxelPending.active && g_VoxelPending.buf == surf_buf) MaterializePendingVoxels();
         BoxRect drawn;
-        if (!cache.TryBlit(surf_buf, surf_w, surf_h, surf_w, clip, dest_rect, packed, vox_cur, translator, &drawn))
-            return fallback();
+        if (!cache.TryBlit(surf_buf, surf_w, surf_h, surf_w, clip, dest_rect, packed, vox_cur,
+                           translator, pinned_active, &drawn)) return fallback();
         g_VoxelDirty.Expand(surf_buf, surf_w, surf_h, drawn);
     }
     if (rtti == 1) {
@@ -4677,8 +4816,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTBulletCreateFast(SyringeRegi
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTBulletDrawVoxel(SyringeRegisters *r) {
-    MaterializePendingVoxels();
-    g_VoxelDirty.Invalidate();
+    FlushPendingVoxelForRender();
     if (!r || r->origin != bullet_voxel_hook || !Features().bullet_voxel_cache) return 0;
     pending.active = false;
     if (!r->ECX || !r->ESP) return 0;
@@ -4743,8 +4881,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTBulletDrawVoxel(SyringeRegis
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTBulletDrawVoxelStore(SyringeRegisters *r) {
-    MaterializePendingVoxels();
-    g_VoxelDirty.Invalidate();
+    FlushPendingVoxelForRender();
     if (!r || r->origin != bullet_voxel_store_hook || !Features().bullet_voxel_cache || !pending.active) return 0;
     pending.active = false;
     if (!r->ESP || !r->EAX || Read<Address>(r->ESP, 0x10) != pending.bullet
