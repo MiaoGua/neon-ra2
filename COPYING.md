@@ -1,6 +1,6 @@
 The game source in `src/` and `include/` is licensed under the GNU General Public License
-version 3 or later, reproduced below. The tooling and data are MIT-licensed instead: see
-`LICENSE`.
+version 3 or later, reproduced below. See [LICENSE](LICENSE) for the terms covering
+the other material in this repository.
 
 Part of the game source is derived from source code Electronic Arts Inc. released under
 that same license (Command & Conquer, Red Alert, Renegade, Generals) and from OpenTS, which is

@@ -181,7 +181,7 @@ ExtensionFuelBudget=100000
 
 ## 非 EA 官方项目（Not affiliated with EA）
 
-本项目为独立的非官方开源技术项目，与 Electronic Arts Inc.（艺电）无任何隶属、授权或支持关系。*Command & Conquer*、*Red Alert* 与 *Yuri's Revenge* 均为 Electronic Arts Inc. 的商标。
+本项目为独立的非官方技术项目，与 Electronic Arts Inc.（艺电）无任何隶属、授权或支持关系。*Command & Conquer*、*Red Alert* 与 *Yuri's Revenge* 均为 Electronic Arts Inc. 的商标。
 
 ## 上游致谢（Upstream Credits）
 
@@ -191,5 +191,6 @@ ExtensionFuelBudget=100000
 
 ## 许可证（Licence）
 
+- **MiaoGua 原创文档及独立测试**适用 [MITNC-1.1](LICENSE.MITNC)（MIT + No Capture）。在共同撰写的文档中，仅涵盖 MiaoGua 有权单独授权的原创部分。5 个适用该许可的 Python 测试列在 [LICENSE](LICENSE) 中。
 - **引擎与游戏源码**（`src/`、`include/`、`plugins/`）：遵循 **GNU GPL v3 或更高版本**（详见 `COPYING.md`）。部分源码派生自 Electronic Arts 依据 GPL 发布的开源代码（Command & Conquer、Red Alert、Renegade、Generals）及 [OpenTS](https://github.com/OpenTS-Developers)，适用 `COPYING.md` 末尾所列的 EA GPL 第 7 条附加条款。
-- **工具链与数据文件**（其余目录）：遵循 **MIT 许可证**（详见 `LICENSE`）。
+- **上游文档、工具和数据**沿用 [MIT 许可证](LICENSE)。另有许可声明的文件及第三方材料按各自条款使用。已发布版本的授权保持不变。
