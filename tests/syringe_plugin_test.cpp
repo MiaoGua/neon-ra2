@@ -2337,6 +2337,37 @@ void HuntShortlistTest() {
         }
     }
     cands.clear();
+    for (int i = 127; i >= 0; --i) {
+        int const dist = range + 129;
+        cands.push_back({i, dist, 0, AdjustThreatScoreUpperBound(dist, range, 0, false)});
+    }
+    for (bool tile : {false, true}) {
+        GroundTileCache::TopCollector top;
+        int best = 0, calls = 0;
+        Require(VisitHuntShortlist(cands, best, tile ? &top : nullptr, [&](const HuntCandidate &c) {
+            Require(c.index == calls++, "out-of-range shortlist lost tie order");
+            int const value = AdjustThreatScoreForCrowding(1, c.dist_lep, range, c.locks, false);
+            best = std::max(best, value);
+            if (tile) top.Add(c.index + 1, value, c.index);
+            return true;
+        }) && calls == 64 && cands[63].max_possible == 250000 && best == 1000
+            && (!tile || top.count == GroundTileCache::TopK), "pursuit winner did not stop the full shortlist");
+    }
+    for (int target : {64, 127}) {
+        int specialist = 0, attempts = 0;
+        Require(VisitHuntShortlist(cands, specialist, nullptr, [&](const HuntCandidate &c) {
+            Require(c.max_possible > specialist, "pursuit scored a dominated tail candidate");
+            ++attempts;
+            if (c.index == target) specialist = c.max_possible;
+            return true;
+        }) && specialist == 250000, "failed first 64 hid the only valid pursuit target");
+        // The fallback scans the tail in partition order, not sorted index order.
+        auto const hit = std::ranges::find(cands.begin() + 64, cands.end(), target, &HuntCandidate::index);
+        Require(hit != cands.end() && attempts == hit - cands.begin() + 1,
+                "pursuit did not score exactly through the winning tail candidate");
+    }
+
+    cands.clear();
     for (int i = 0; i <= 64; ++i) cands.push_back({i, 0, 0, 100});
     GroundTileCache::TopCollector partial;
     int best = 0;
@@ -2355,6 +2386,49 @@ void HuntShortlistTest() {
         ++calls;
         return c.index != 2;
     }) && calls == 1, "small shortlist ignored descending bounds or continued after invalidation");
+}
+
+void TileCacheSmartTest() {
+    constexpr int range = 1024;
+    auto candidate = [](int index, int dist, int locks) {
+        return HuntCandidate{index, dist, locks, AdjustThreatScoreUpperBound(dist, range, locks, false)};
+    };
+    std::array<HuntCandidate, GroundTileCache::TopK> pool;
+    for (int i = 1; i <= int(pool.size()); ++i) pool[pool.size() - i] = candidate(i, range + i * 256, 0);
+    pool[0] = candidate(32, range + 129, 16);
+    auto check = [&](int previous, auto retail, std::vector<int> expected, int winner, const char *message) {
+        auto cands = pool;
+        BestTarget<int> best{0, previous};
+        int best_locks = 0;
+        std::vector<int> calls;
+        Require(VisitTileCacheSmart(cands, best.score, best_locks, [&](const HuntCandidate &c) {
+            calls.push_back(c.index);
+            int const val = AdjustThreatScoreForCrowding(retail(c.index), c.dist_lep, range, c.locks, false);
+            if (val > best.score) {
+                best = {c.index, val};
+                best_locks = c.locks;
+            }
+            return true;
+        }) && calls == expected && best.object == winner, message);
+    };
+    check(0, [](int i) { return i == 4 ? 200000 : 1000; }, {1, 2, 3, 4}, 4,
+          "cached pursuit did not pick the best of four unsaturated targets");
+    check(100, [](int i) { return i <= 4 ? 0 : 50000; }, {1, 2, 3, 4, 5}, 5,
+          "cached pursuit did not stop at the fifth target after four failures");
+
+    pool[0] = candidate(32, range + 129, 7);
+    // Both bounds are 100000, so index 3 precedes index 32.
+    check(0, [](int i) { return i == 32 ? 10000 : (i == 4 ? 200000 : 0); }, {1, 2, 3, 32, 4}, 4,
+          "saturated winner stopped the cached pursuit");
+    pool[0] = candidate(32, range, 7);
+    pool[1] = candidate(31, range + 128, 0);
+    pool[2] = candidate(30, range, 8);
+    check(0, [](int i) { return i == 31 ? 1 : 250000; }, {31, 32}, 32,
+          "mixed tile scored a dominated shot or an out-of-range target");
+    int calls = 0;
+    auto abort = [&](const HuntCandidate &) { ++calls; return false; };
+    Require(VisitTileCacheSmart({}, 0, 0, abort) && !VisitTileCacheSmart(pool, 0, 0, abort) && calls == 1,
+            "smart tile read an empty span or ignored invalidation");
 }
 
 void HuntLockConcentrationTest() {
@@ -6292,6 +6366,7 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         TargetLockTableTest();
         SmartHuntScoringTest();
         HuntShortlistTest();
+        TileCacheSmartTest();
         HuntLockConcentrationTest();
         AIUnstuckTrackerTest();
         ThreatRegionBounds();

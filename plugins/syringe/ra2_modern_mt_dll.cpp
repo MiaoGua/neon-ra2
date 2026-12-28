@@ -2040,15 +2040,23 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
     bool best_in_range = false;
     int best_locks = 0;
     auto estimate = [&](const GroundFrameEntry &e) {
-        double const dx = double(e.x) - ax, dy = double(e.y) - ay;
-        int const dist_lep = static_cast<int>(std::min(std::sqrt(dx * dx + dy * dy), double(INT32_MAX)));
+        int dist_lep;
+        if (std::abs(std::int64_t(e.x) - ax) < 16777216 && std::abs(std::int64_t(e.y) - ay) < 16777216) {
+            float const dx = float(e.x - ax), dy = float(e.y - ay);
+            dist_lep = static_cast<int>(std::sqrt(dx * dx + dy * dy));
+        } else {
+            double const dx = double(e.x) - ax, dy = double(e.y) - ay;
+            dist_lep = static_cast<int>(std::min(std::sqrt(dx * dx + dy * dy), double(INT32_MAX)));
+        }
         int locks = g_TargetLocks.Count(self_house_id, e.object);
         if (e.object == old_tar && locks > 0) --locks;
         return HuntCandidate{e.index, dist_lep, locks, AdjustThreatScoreUpperBound(dist_lep, wpn_range, locks, spiral)};
     };
 
+    bool const shortlist = smart_hunt && !spiral;
     GroundZoneView zones{};
     bool const direct_zone = scan.check_zone && zones.Load(scan.attacker_mzone);
+    if (shortlist && scan.check_zone && !direct_zone) return 0;
 
     auto eligible = [&](const GroundFrameEntry &e) {
         if (e.object == scan.attacker) return false;
@@ -2093,6 +2101,11 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         }
         return unchanged();
     };
+    auto evaluate = [&](const HuntCandidate &c, bool tile_hit = false) {
+        auto const *e = g_GroundCache.EntryAt(c.index);
+        if (!e || !current(*e)) return false;
+        return !live(e->object) || score_candidate(*e, c, tile_hit);
+    };
     if (use_tile) {
         if (static_cast<unsigned>(self_house_id) >= 32u) return 0;
         int const tile_shift = spiral ? 2 : 3;
@@ -2102,27 +2115,29 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         if (hit) {
             auto const previous = scan.best;
             auto const &indices = g_TileCache.TargetIndices(key);
+            std::array<HuntCandidate, GroundTileCache::TopK> cached;
+            std::size_t n = 0;
             for (unsigned i = 0; i < hit->count; ++i) {
-                // A target must still occupy its original Technos slot before it can be read.
                 auto const *e = g_GroundCache.EntryAt(indices[i]);
                 if (!e || e->object != hit->targets[i] || !(owners & (1u << e->owner)) || !eligible(*e)) continue;
+                if (smart_hunt) {
+                    cached[n++] = estimate(*e);
+                    continue;
+                }
                 if (!current(*e)) {
                     g_GroundCache.Invalidate();
                     return 0;
                 }
                 if (!live(e->object)) continue;
-                if (best_in_range) {
-                    auto const dx = std::uint64_t(std::abs(std::int64_t(e->x) - ax));
-                    auto const dy = std::uint64_t(std::abs(std::int64_t(e->y) - ay));
-                    auto const radius = std::uint64_t(wpn_range) + 128u;
-                    if (dx > radius || dy > radius || dx * dx + dy * dy > radius * radius) continue;
-                }
-                auto const c = smart_hunt ? estimate(*e) : HuntCandidate{};
-                if (smart_hunt && c.max_possible <= scan.best.score) continue;
-                if (!score_candidate(*e, c, true)) {
+                if (!score_candidate(*e, HuntCandidate{}, true)) {
                     g_GroundCache.Invalidate();
                     return 0;
                 }
+            }
+            if (smart_hunt && !VisitTileCacheSmart(std::span(cached).first(n), scan.best.score, best_locks,
+                    [&](const HuntCandidate &c) { return evaluate(c, true); })) {
+                g_GroundCache.Invalidate();
+                return 0;
             }
             Address const tclass = scan.attacker_tclass;
             int const vhp_scan = Read<int>(tclass, 0x394);
@@ -2138,7 +2153,6 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         }
     }
 
-    bool const shortlist = smart_hunt && !spiral;
     static std::vector<HuntCandidate> cands;
     if (shortlist) {
         cands.clear();
@@ -2151,16 +2165,16 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
     bool mutated = false, resume_current = false;
     int const next = g_GroundCache.VisitHousesOrdered(owners, [&](const GroundFrameEntry &e) {
         if (!eligible(e)) return true;
+        if (shortlist) {
+            cands.push_back(estimate(e));
+            return true;
+        }
         if (!current(e)) {
             mutated = resume_current = true;
             return false;
         }
         if (!live(e.object)) return true;
         auto const c = smart_hunt ? estimate(e) : HuntCandidate{};
-        if (shortlist) {
-            cands.push_back(c);
-            return true;
-        }
         if (smart_hunt && c.max_possible <= cutoff()) return true;
         mutated = !score_candidate(e, c);
         return !mutated;
@@ -2172,11 +2186,6 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         return scan.Resume(r, next - static_cast<int>(resume_current));
     }
     if (shortlist) {
-        auto evaluate = [&](const HuntCandidate &c) {
-            auto const *e = g_GroundCache.EntryAt(c.index);
-            if (!e || !current(*e)) return false;
-            return !live(e->object) || score_candidate(*e, c);
-        };
         if (!VisitHuntShortlist(cands, scan.best.score, use_tile ? &top : nullptr, evaluate)) {
             // Reordered scoring has no contiguous prefix to resume after a vector change.
             g_GroundCache.Invalidate();
@@ -2832,6 +2841,30 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTRegSubzone(SyringeRegisters 
 
 namespace {
 
+__forceinline bool InMap512(int x, int y) {
+    return static_cast<unsigned>(x) < 512u && static_cast<unsigned>(y) < 512u;
+}
+
+__forceinline bool InMap512(CellWord w) {
+    return InMap512(w.x, w.y);
+}
+
+struct PathMapView {
+    const Address *map_array = Read<const Address *>(0x0087F924u);
+    int stride = Read<int>(0x0089C2DCu);
+    Address cell_subzones = Read<Address>(0x0087F858u);
+    int cell_zone_count = Read<int>(0x0087F854u);
+    int play_w = Read<int>(0x0087F8DCu), play_h = Read<int>(0x0087F8E0u);
+
+    bool Valid() const {
+        return map_array && Read<int>(0x0087F928u) >= 0x40000 && stride > 0 && stride <= 1024
+            && cell_subzones && cell_zone_count > 0 && unsigned(cell_zone_count) <= (UINTPTR_MAX - cell_subzones) / 10u
+            && play_w > 0 && play_w <= 512 && play_h > 0 && play_h <= 512;
+    }
+
+    bool FitsStride(CellWord w) const { return w.x < stride && w.y < stride; }
+};
+
 struct AvoidanceGuard {
     Address astar, foot;
 
@@ -3034,14 +3067,6 @@ __forceinline int Dir8FromRaw(std::uint16_t raw) {
     return static_cast<int>((((static_cast<unsigned>(raw) >> 12) + 1u) >> 1) & 7u);
 }
 
-__forceinline bool InMap512(int x, int y) {
-    return static_cast<unsigned>(x) < 512u && static_cast<unsigned>(y) < 512u;
-}
-
-__forceinline bool InMap512(CellWord w) {
-    return InMap512(w.x, w.y);
-}
-
 __forceinline Address PathCellAt(const Address *map_array, int x, int y) {
     return InMap512(x, y) ? map_array[(y << 9) | x] : 0u;
 }
@@ -3097,7 +3122,7 @@ struct GroundFlowContext {
                 static_cast<std::int16_t>(cur_height), passable_land_mask, self_allies, shift, mode};
     }
 
-    Address PassableCell(int x, int y) const {
+    __forceinline Address PassableCell(int x, int y) const {
         Address const cell = PathCellAt(map_array, x, y);
         if (!cell || (Read<std::uint32_t>(cell, 0x140u) & 0x100u)
             || Read<signed char>(cell, 0x11Bu) != cur_height || Read<unsigned char>(cell, 0x11Cu)
@@ -3107,11 +3132,11 @@ struct GroundFlowContext {
         return cell;
     }
 
-    int EnemyCellCost(Address obj) const {
+    __forceinline int EnemyCellCost(Address obj) const {
         return armed && (!obj || Read<int>(obj, 0x220u) != 2) ? 16 : 0;
     }
 
-    int UnitCellCost(Address obj, int moving, int stationary) const {
+    __forceinline int UnitCellCost(Address obj, int moving, int stationary) const {
         if (!obj || obj == skip_target || Read<Address>(obj, 0x30u)) return 0;
         Address const vt = Read<Address>(obj);
         bool const infantry = vt == kInfantryVtable && self_vtbl != kInfantryVtable;
@@ -3132,7 +3157,7 @@ struct GroundFlowContext {
 };
 
 struct UnitFlowContext : GroundFlowContext {
-    int Cost(int x, int y) const {
+    __forceinline int Cost(int x, int y) const {
         Address const cell = PassableCell(x, y);
         if (!cell) return 0;
         constexpr int moving_ally_cost = 4, stationary_ally_cost = 10;
@@ -3146,7 +3171,7 @@ struct UnitFlowContext : GroundFlowContext {
 };
 
 struct InfantryFlowContext : GroundFlowContext {
-    int Cost(int x, int y) const {
+    __forceinline int Cost(int x, int y) const {
         Address const cell = PassableCell(x, y);
         if (!cell) return 0;
         Address const occ_obj = Read<Address>(cell, 0xE4u);
@@ -3163,6 +3188,55 @@ struct InfantryFlowContext : GroundFlowContext {
 };
 
 using CanEnterCellFn = int (__thiscall *)(Address, Address, int, int, Address, bool);
+
+struct PathMover {
+    Address vtbl, type, unit_type;
+    int rtti;
+    CanEnterCellFn can_enter;
+    unsigned speed;
+    bool use_loco, fast_unit_enter, fast_infantry_enter, simple_occ;
+    std::uint32_t allies;
+    Address skip_target;
+
+    bool Load(Address astar, Address foot, int mission, bool offline) {
+        vtbl = Read<Address>(foot);
+        if (!vtbl) return false;
+        auto const query_rtti = Method<QueryInt>(foot, 0x2C);
+        auto const query_type = Method<QueryType>(foot, 0x84);
+        if (!query_rtti || !query_type) return false;
+        rtti = query_rtti(foot);
+        type = query_type(foot);
+        if (!type || Read<unsigned char>(type, 0xC94) != 0) return false;
+        can_enter = Method<CanEnterCellFn>(foot, 0x1AC);
+        if (!can_enter) return false;
+        unit_type = rtti == 1 ? Read<Address>(foot, 0x6C4) : 0;
+        speed = Read<unsigned>(unit_type ? unit_type : type, 0x67Cu);
+        use_loco = Read<unsigned char>(astar, 0x08) != 0;
+        bool loco_enter_noop = !use_loco;
+        if (!loco_enter_noop && g_LocoEnterNoopOk) {
+            Address const loco = Read<Address>(foot, 0x674u);
+            loco_enter_noop = !loco || Method<Address>(loco, 0x1Cu) == 0x0055ABF0u;
+        }
+        fast_unit_enter = rtti == 1 && unit_type && loco_enter_noop && speed < 9u
+            && reinterpret_cast<Address>(can_enter) == 0x0073F0A0u
+            && Read<int>(unit_type, 0xDFC) == -1 && Read<int>(0x00A8E7ACu) == 0;
+        // Retail infantry ignores the locomotor check flag.
+        fast_infantry_enter = offline && rtti == 15 && vtbl == kInfantryVtable
+            && reinterpret_cast<Address>(can_enter) == 0x0051BF90u && Read<unsigned char>(foot, 0x418u) == 0
+            && Read<int>(0x00A8E7ACu) == 0 && speed < 9u;
+        allies = PathAlliesMask(foot);
+        skip_target = mission == 11 ? Read<Address>(foot, 0x218u) : 0u;
+        simple_occ = fast_unit_enter && allies != 0u && mission != 7
+            && Read<Address>(foot, 0x69C) == 0 && Read<unsigned char>(unit_type, 0xE18) == 0
+            && Method<Address>(foot, 0x3C) == 0x006F9DC0u;
+        return true;
+    }
+};
+
+int PathDestinationHeight(Address cell, bool aircraft) {
+    return int(Read<signed char>(cell, 0x11B)) + ((aircraft || !(Read<std::uint32_t>(cell, 0x140) & 0x100u)) ? 0 : 4);
+}
+
 static thread_local bool in_repath = false;
 
 std::uint8_t __fastcall FastDriveStartOfMove(void *loco_ptr, void *, std::uint8_t *stop_proc,
@@ -3247,29 +3321,32 @@ std::uint8_t __fastcall FastDriveStartOfMove(void *loco_ptr, void *, std::uint8_
         SetPathDelay(foot, cur_frame, 0);
         return retail(loco_ptr, stop_proc, 0, 0);
     };
-    std::uint32_t const self_allies = PathAlliesMask(foot);
-    unsigned const speed = Read<unsigned>(utype, 0x67Cu);
-    if (dist_c >= 3 && dist_c <= 90 && Read<unsigned char>(cur_cell, 0x11Cu) == 0
-        && self_allies != 0u && speed < 9u) {
-        Address const skip_target = mission == 11 ? Read<Address>(foot, 0x218u) : 0u;
-        bool const armed = PathHasWeapon0(foot);
-        UnitFlowContext const flow{{map_array, PathRadarBounds(Read<int>(kMap, 0xF4u)), kUnitVtable,
-                                    skip_target, cur_frame, cur_h, PassableLandMask(speed), self_allies, armed}};
-        FlowFieldKey const ff_key = flow.Key(dest_cx, dest_cy, dist_c);
-        auto eval_cost = [&](int x, int y) { return flow.Cost(x, y); };
-        auto check_tail = [&](int x, int y) { return flow.CheckTail(x, y); };
-        auto const epoch = g_MapTopologyEpoch.load(std::memory_order_relaxed);
-        constexpr int max_dirs = 23;
-        static_assert(0x5E0u + (max_dirs + 1) * sizeof(int) == 0x640u);
-        int ff_moves[max_dirs], ff_steps, ff_cost;
-        if (g_FlowField.TryBuildOrTrace(ff_key, epoch, cur_frame, cur_x, cur_y, dest_cx, dest_cy,
-                eval_cost, ff_moves, max_dirs, ff_steps, ff_cost, check_tail, FlowFieldTriggerHits(cur_frame))
-            && ff_steps >= 1 && open_step(ff_moves[0])) {
-            int const count = std::min(ff_steps, max_dirs);
-            auto *const out_path = reinterpret_cast<int *>(foot + 0x5E0u);
-            std::copy_n(ff_moves, count, out_path);
-            out_path[count] = -1;
-            return start_open_path();
+
+    // At 10 frames, reuse a field built by regular pathfinding without triggering a build.
+    bool const flow_mission = mission == 1 || mission == 5 || mission == 11 || mission == 15;
+    if (flow_mission && dist_c >= 3 && dist_c <= 90 && !Read<unsigned char>(cur_cell, 0x11Cu)
+        && reinterpret_cast<Address>(can_enter_fn) == 0x0073F0A0u
+        && Read<int>(utype, 0xDFCu) == -1 && Read<int>(0x00A8E7ACu) == 0) {
+        Address const dest_cell = PathCellAt(map_array, dest_cx, dest_cy);
+        unsigned const speed = Read<unsigned>(utype, 0x67Cu);
+        auto const allies = PathAlliesMask(foot);
+        if (speed < 9u && allies && dest_cell && PathDestinationHeight(dest_cell, false) == cur_h) {
+            Address const skip_target = mission == 11 ? Read<Address>(foot, 0x218u) : 0u;
+            UnitFlowContext const ctx{{map_array, PathRadarBounds(Read<int>(kMap, 0xF4u)), kUnitVtable, skip_target,
+                                       cur_frame, cur_h, PassableLandMask(speed), allies, PathHasWeapon0(foot)}};
+            auto const ff_key = ctx.Key(dest_cx, dest_cy, dist_c);
+            auto const epoch = g_MapTopologyEpoch.load(std::memory_order_relaxed);
+            auto const eval_cost = [&](int x, int y) { return ctx.Cost(x, y); };
+            auto const check_tail = [&](int x, int y) { return ctx.CheckTail(x, y); };
+            constexpr int ff_limit = 23; // Reserve the last of the 24 direction slots for -1.
+            int ff_moves[ff_limit], steps, cost;
+            if (g_FlowField.TryTraceExisting(ff_key, epoch, cur_frame, cur_x, cur_y, dest_cx, dest_cy,
+                    eval_cost, ff_moves, ff_limit, steps, cost, check_tail) && steps > 0 && open_step(ff_moves[0])) {
+                auto *const out_path = reinterpret_cast<int *>(foot + 0x5E0u);
+                std::copy_n(ff_moves, steps, out_path);
+                out_path[steps] = -1;
+                return start_open_path();
+            }
         }
     }
 
@@ -3383,15 +3460,9 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
     bool const with_hs = Read<unsigned char>(r->ESP, 24) != 0;
     if (!from_ptr || !to_ptr || !foot || !moves) return 0;
 
-    auto const *map_array = Read<const Address *>(0x0087F924);
-    int const stride = Read<int>(0x0089C2DC);
-    Address const cell_subzones = Read<Address>(0x0087F858);
-    int const cell_zone_count = Read<int>(0x0087F854);
-    int const play_w = Read<int>(0x0087F8DC);
-    int const play_h = Read<int>(0x0087F8E0);
-    if (!map_array || Read<int>(0x0087F928) < 0x40000 || stride <= 0 || stride > 1024
-        || !cell_subzones || cell_zone_count <= 0 || unsigned(cell_zone_count) > (UINTPTR_MAX - cell_subzones) / 10u
-        || play_w <= 0 || play_w > 512 || play_h <= 0 || play_h > 512) return 0;
+    PathMapView const grid;
+    if (!grid.Valid()) return 0;
+    auto const &[map_array, stride, cell_subzones, cell_zone_count, play_w, play_h] = grid;
 
     auto const from_w = Read<CellWord>(from_ptr);
     auto const to_w = Read<CellWord>(to_ptr);
@@ -3404,90 +3475,11 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
         return 0x0042A43Bu;
     };
     if (!from_cell || !to_cell) return no_path();
-    if (from_w.x >= stride || from_w.y >= stride || to_w.x >= stride || to_w.y >= stride) return 0;
-
-    Address const self_vtbl = Read<Address>(foot);
-    if (!self_vtbl) return 0;
-    auto const query_rtti = Method<QueryInt>(foot, 0x2C);
-    auto const query_type = Method<QueryType>(foot, 0x84);
-    if (!query_rtti || !query_type) return 0;
-    int const rtti = query_rtti(foot);
-    Address const ttype = query_type(foot);
-    if (!ttype || Read<unsigned char>(ttype, 0xC94) != 0) return 0;
-
-    int const dest_height = int(Read<signed char>(to_cell, 0x11B))
-        + ((rtti == 2 || !(Read<std::uint32_t>(to_cell, 0x140) & 0x100u)) ? 0 : 4);
-    int const start_height = int(Read<signed char>(from_cell, 0x11B));
-    int cur_height = start_height + ((rtti == 2 || !Read<unsigned char>(foot, 0x8C)) ? 0 : 4);
-    Write<int>(astar, dest_height, 0x34);
-    Write<int>(astar, cur_height, 0x30);
-    Write<int>(astar, Read<int>(ttype, 0x67C), 0x2C);
-    Write<int>(astar, 0, 0x6C);
-    Write<CellWord>(astar, from_w, 0x70);
-    if (from_w.x == to_w.x && from_w.y == to_w.y && cur_height == dest_height) return no_path();
-
-    auto *const reg_vis = Read<int *>(astar, 0x18);
-    auto *const br_vis = Read<int *>(astar, 0x1C);
-    auto *const br_cost = Read<float *>(astar, 0x20);
-    auto *const reg_cost = Read<float *>(astar, 0x24);
-    int const unique_id = Read<int>(astar, 0x28);
-    auto const *fine_final_ids = Read<const int *>(astar, 0x40);
-    int const fine_count = with_hs ? Read<int>(0x0087F85C) : 0;
-    int const avoidance = Read<int>(astar, 0x3C);
-    float const move_mul = Read<float>(astar, 0x04);
-    bool const use_loco = Read<unsigned char>(astar, 0x08) != 0;
-    if (!reg_vis || !br_vis || !br_cost || !reg_cost || (with_hs && (!fine_final_ids || fine_count <= 0))) return 0;
-    int const grid_cells = stride * stride;
-    if (grid_cells <= 0 || grid_cells > 1048576) return 0;
-
-    using GetMoveCostFn = double (__thiscall *)(Address, Address, Address, bool, int, Address);
-    auto const can_enter_fn = Method<CanEnterCellFn>(foot, 0x1AC);
-    auto const get_cost_fn = reinterpret_cast<GetMoveCostFn>(0x00429830);
-    if (!can_enter_fn) return 0;
-
-    AvoidanceGuard guard(astar, foot, avoidance);
-    int const dx0 = from_w.x - to_w.x, dy0 = from_w.y - to_w.y;
-    Address const unit_type = rtti == 1 ? Read<Address>(foot, 0x6C4) : 0;
-    bool const is_passive = unit_type && Read<unsigned char>(unit_type, 0xE0C) != 0;
+    if (!grid.FitsStride(from_w) || !grid.FitsStride(to_w)) return 0;
     if (max_loops < 0) max_loops = 0xFFF7;
-    auto const facing_offsets = Read<std::array<int, 8>>(0x0089A304);
-    int const zone_stride = play_w + play_h + 1;
-    auto const *tubes = Read<const Address *>(0x008B413C);
-    auto const *hier_path0 = reinterpret_cast<const std::uint16_t *>(astar + 0xBCu);
-    static constexpr int offsets[8] = {-512, -511, 1, 513, 512, 511, -1, -513};
-    static constexpr float facing_costs[8] = {0.001f, 0.005f, 0.002f, 0.006f, 0.003f, 0.007f, 0.004f, 0.008f};
-
-    bool const offline = OfflineAIGame();
-    unsigned const speed = Read<unsigned>(unit_type ? unit_type : ttype, 0x67Cu);
-    bool loco_enter_noop = !use_loco;
-    if (!loco_enter_noop && g_LocoEnterNoopOk) {
-        Address const loco = Read<Address>(foot, 0x674u);
-        loco_enter_noop = !loco || Method<Address>(loco, 0x1Cu) == 0x0055ABF0u;
-    }
-    bool const fast_unit_enter = rtti == 1 && unit_type && loco_enter_noop && speed < 9u
-        && reinterpret_cast<Address>(can_enter_fn) == 0x0073F0A0u
-        && Read<int>(unit_type, 0xDFC) == -1 && Read<int>(0x00A8E7ACu) == 0;
-    // Retail infantry ignores the locomotor check flag.
-    bool const fast_infantry_enter = offline && rtti == 15 && self_vtbl == kInfantryVtable
-        && reinterpret_cast<Address>(can_enter_fn) == 0x0051BF90u && Read<unsigned char>(foot, 0x418u) == 0
-        && Read<int>(0x00A8E7ACu) == 0 && speed < 9u;
-    std::uint16_t passable_land_mask = 0;
-    LocalRadarBounds radar_bounds{};
-    if (fast_unit_enter || fast_infantry_enter) {
-        passable_land_mask = PassableLandMask(speed);
-        radar_bounds = PathRadarBounds(play_w);
-    }
-
+    int const ff_limit = std::min(max_loops - 1, FlowFieldCache::MaxMoves);
     int const cur_frame = Read<int>(0x00A8ED84u);
-    std::uint32_t const self_allies = PathAlliesMask(foot);
-    int const self_mission = Read<int>(foot, 0xAC);
-    Address const self_target = Read<Address>(foot, 0x218u);
-    Address const skip_target = self_mission == 11 ? self_target : 0u;
-    bool const self_simple_occ = fast_unit_enter && self_allies != 0u && self_mission != 7
-        && Read<Address>(foot, 0x69C) == 0 && Read<unsigned char>(unit_type, 0xE18) == 0
-        && Method<Address>(foot, 0x3C) == 0x006F9DC0u;
-    int const self_dir8 = self_simple_occ ? Dir8FromRaw(ReadFacingRaw(foot + 0x388u, cur_frame)) : -1;
-    int const self_x = Read<int>(foot, 0x9Cu), self_y = Read<int>(foot, 0xA0u);
+    bool const offline = OfflineAIGame();
 
     constexpr Address path = 0x0089A2D8u, heights = 0x0089A324u;
     auto *const cell_heights = reinterpret_cast<std::uint32_t *>(heights);
@@ -3501,40 +3493,94 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
         Write<CellWord>(path, CellWord{0, 0}, 24);
         moves[plen - 1] = -1;
     };
-    int const dist_c = std::max(std::abs(dx0), std::abs(dy0));
-    // Missions requiring an exact destination stay on A*.
-    bool const flow_mission = self_mission == 1 || self_mission == 5 || self_mission == 11 || self_mission == 15;
-    bool const infantry_flow = fast_infantry_enter && self_allies != 0u && Read<Address>(foot, 0x69Cu) == 0;
-    int const ff_limit = std::min(max_loops - 1, FlowFieldCache::MaxMoves);
-    bool const try_flow = offline && flow_mission && (self_simple_occ || infantry_flow) && ff_limit >= 1
-        && avoidance >= 0 && avoidance <= 2 && cur_height == start_height && cur_height == dest_height
-        && dist_c >= 3 && dist_c <= 90 && Read<unsigned char>(from_cell, 0x11Cu) == 0
-        && !(Read<std::uint32_t>(from_cell, 0x140u) & 0x100u);
-    bool const self_has_weapon0 = (self_simple_occ || try_flow) && PathHasWeapon0(foot);
-    if (try_flow) {
-        GroundFlowContext const ctx{map_array, radar_bounds, self_vtbl, skip_target, cur_frame, cur_height,
-                                    passable_land_mask, self_allies, self_has_weapon0};
+
+    int const mission = Read<int>(foot, 0xACu);
+    PathMover mover;
+    if (!mover.Load(astar, foot, mission, offline)) return 0;
+    int const dest_height = PathDestinationHeight(to_cell, mover.rtti == 2);
+    int const start_height = int(Read<signed char>(from_cell, 0x11B));
+    int const avoidance = Read<int>(astar, 0x3C);
+    int const dx0 = from_w.x - to_w.x, dy0 = from_w.y - to_w.y;
+    auto try_flow = [&](int &steps, int &cost) {
+        if (!offline || ff_limit < 1 || avoidance < 0 || avoidance > 2) return false;
+        bool const flow_mission = mission == 1 || mission == 5 || mission == 11 || mission == 15;
+        int const dist_c = std::max(std::abs(dx0), std::abs(dy0));
+        if (!flow_mission || dist_c < 3 || dist_c > 90 || start_height != dest_height) return false;
+        if (Read<unsigned char>(foot, 0x8Cu) || Read<unsigned char>(from_cell, 0x11Cu)
+            || (Read<std::uint32_t>(from_cell, 0x140u) & 0x100u)) return false;
+        bool const infantry_flow = mover.fast_infantry_enter && mover.allies != 0u && Read<Address>(foot, 0x69Cu) == 0;
+        if (!mover.simple_occ && !infantry_flow) return false;
+
+        AvoidanceGuard guard(astar, foot, avoidance);
+        GroundFlowContext const ctx{grid.map_array, PathRadarBounds(grid.play_w), mover.vtbl, mover.skip_target,
+                                    cur_frame, start_height, PassableLandMask(mover.speed), mover.allies, PathHasWeapon0(foot)};
         FlowFieldKey const ff_key = ctx.Key(to_w.x, to_w.y, dist_c);
         auto check_tail = [&](int x, int y) { return ctx.CheckTail(x, y); };
         auto const epoch = g_MapTopologyEpoch.load(std::memory_order_relaxed);
-        // Keep a rejected avoidance trace out of the caller's path buffer.
-        int candidate[FlowFieldCache::MaxMoves], ff_steps, ff_cost;
+        // A rejected avoidance trace must not change the caller's moves.
+        int candidate[FlowFieldCache::MaxMoves];
         int *const ff_moves = avoidance == 2 ? candidate : moves;
         auto trace = [&](const auto &flow) {
             auto eval_cost = [&](int x, int y) { return flow.Cost(x, y); };
             if (!g_FlowField.TryBuildOrTrace(ff_key, epoch, cur_frame, from_w.x, from_w.y, to_w.x, to_w.y,
-                    eval_cost, ff_moves, ff_limit, ff_steps, ff_cost,
-                    check_tail, FlowFieldTriggerHits(cur_frame)) || ff_steps < 1) return false;
+                    eval_cost, ff_moves, ff_limit, steps, cost, check_tail, FlowFieldTriggerHits(cur_frame))
+                || steps < 1) return false;
             return avoidance != 2 || FlowFieldCache::OpenOrBoxedIn(from_w.x, from_w.y, ff_moves[0], eval_cost);
         };
-        if (infantry_flow ? trace(InfantryFlowContext{ctx}) : trace(UnitFlowContext{ctx})) {
-            if (avoidance == 2) std::copy_n(ff_moves, ff_steps, moves);
-            prepare_path(ff_cost, ff_steps + 1);
-            std::fill_n(cell_heights, ff_steps + 1, static_cast<std::uint32_t>(cur_height));
-            r->EAX = path;
-            return 0x0042A43Bu;
-        }
+        if (!(infantry_flow ? trace(InfantryFlowContext{ctx}) : trace(UnitFlowContext{ctx}))) return false;
+        if (avoidance == 2) std::copy_n(ff_moves, steps, moves);
+        return true;
+    };
+    int ff_steps, ff_cost;
+    if (try_flow(ff_steps, ff_cost)) {
+        prepare_path(ff_cost, ff_steps + 1);
+        std::fill_n(cell_heights, ff_steps + 1, static_cast<std::uint32_t>(start_height));
+        r->EAX = path;
+        return 0x0042A43Bu;
     }
+
+    int cur_height = start_height + ((mover.rtti == 2 || !Read<unsigned char>(foot, 0x8C)) ? 0 : 4);
+    Write<int>(astar, dest_height, 0x34);
+    Write<int>(astar, cur_height, 0x30);
+    Write<int>(astar, Read<int>(mover.type, 0x67C), 0x2C);
+    Write<int>(astar, 0, 0x6C);
+    Write<CellWord>(astar, from_w, 0x70);
+    if (from_w.x == to_w.x && from_w.y == to_w.y && cur_height == dest_height) return no_path();
+
+    auto *const reg_vis = Read<int *>(astar, 0x18);
+    auto *const br_vis = Read<int *>(astar, 0x1C);
+    auto *const br_cost = Read<float *>(astar, 0x20);
+    auto *const reg_cost = Read<float *>(astar, 0x24);
+    int const unique_id = Read<int>(astar, 0x28);
+    auto const *fine_final_ids = Read<const int *>(astar, 0x40);
+    int const fine_count = with_hs ? Read<int>(0x0087F85C) : 0;
+    float const move_mul = Read<float>(astar, 0x04);
+    if (!reg_vis || !br_vis || !br_cost || !reg_cost || (with_hs && (!fine_final_ids || fine_count <= 0))) return 0;
+    int const grid_cells = stride * stride;
+    if (grid_cells <= 0 || grid_cells > 1048576) return 0;
+
+    using GetMoveCostFn = double (__thiscall *)(Address, Address, Address, bool, int, Address);
+    auto const get_cost_fn = reinterpret_cast<GetMoveCostFn>(0x00429830);
+
+    AvoidanceGuard guard(astar, foot, avoidance);
+    Address const unit_type = mover.unit_type;
+    bool const is_passive = unit_type && Read<unsigned char>(unit_type, 0xE0C) != 0;
+    auto const facing_offsets = Read<std::array<int, 8>>(0x0089A304);
+    int const zone_stride = play_w + play_h + 1;
+    auto const *tubes = Read<const Address *>(0x008B413C);
+    auto const *hier_path0 = reinterpret_cast<const std::uint16_t *>(astar + 0xBCu);
+    static constexpr int offsets[8] = {-512, -511, 1, 513, 512, 511, -1, -513};
+    static constexpr float facing_costs[8] = {0.001f, 0.005f, 0.002f, 0.006f, 0.003f, 0.007f, 0.004f, 0.008f};
+
+    std::uint16_t passable_land_mask = 0;
+    LocalRadarBounds radar_bounds{};
+    if (mover.fast_unit_enter || mover.fast_infantry_enter) {
+        passable_land_mask = PassableLandMask(mover.speed);
+        radar_bounds = PathRadarBounds(play_w);
+    }
+    int const self_dir8 = mover.simple_occ ? Dir8FromRaw(ReadFacingRaw(foot + 0x388u, cur_frame)) : -1;
+    int const self_x = Read<int>(foot, 0x9Cu), self_y = Read<int>(foot, 0xA0u);
+    bool const self_has_weapon0 = mover.simple_occ && PathHasWeapon0(foot);
 
     bool const self_omni_crusher = unit_type && Read<std::uint8_t>(unit_type, 0xD29u) != 0;
     if (!g_RegularScratch.Reset(grid_cells)) return 0;
@@ -3607,7 +3653,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
                 && !is_dest_slot && face < 8;
             if (flat_ground && g_RegularScratch.IsFlatBlocked(node_idx, cur_height)) continue;
             int move = -1;
-            if ((fast_unit_enter || fast_infantry_enter) && flat_ground && cur_height != -1
+            if ((mover.fast_unit_enter || mover.fast_infantry_enter) && flat_ground && cur_height != -1
                 && Read<unsigned char>(ncell, 0x11Cu) == 0 && Read<int>(ncell, 0x44u) == -1
                 && InLocalRadarFlat(radar_bounds, nw.x, nw.y, nheight)) {
                 int const land = Read<int>(ncell, 0xECu);
@@ -3615,18 +3661,18 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
                 if (!occ_obj && static_cast<unsigned>(land) < 16u) {
                     unsigned const occ = Read<unsigned char>(ncell, 0x124u) & 0x3Fu;
                     bool const passable = ((passable_land_mask >> land) & 1u) != 0;
-                    if (fast_infantry_enter) {
+                    if (mover.fast_infantry_enter) {
                         if (!occ && Read<int>(ncell, 0x54u) == -1) move = passable ? 0 : 7;
                     } else if (!passable) move = 7;
                     else if (!occ) move = 0;
                     else if (occ & 0x20u) move = 2;
-                } else if (occ_obj && self_simple_occ) {
-                    move = TryFastAlliedUnitEnter(foot, occ_obj, self_vtbl, self_allies, self_dir8, cur_frame,
-                                                  self_x, self_y, land, passable_land_mask, skip_target,
+                } else if (occ_obj && mover.simple_occ) {
+                    move = TryFastAlliedUnitEnter(foot, occ_obj, mover.vtbl, mover.allies, self_dir8, cur_frame,
+                                                  self_x, self_y, land, passable_land_mask, mover.skip_target,
                                                   self_omni_crusher, self_has_weapon0);
                 }
             }
-            if (move < 0) move = can_enter_fn(foot, ncell, face, cur_height, cur_cell, use_loco);
+            if (move < 0) move = mover.can_enter(foot, ncell, face, cur_height, cur_cell, mover.use_loco);
             if (move >= 7) {
                 if (flat_ground) g_RegularScratch.MarkFlatBlocked(node_idx, cur_height);
                 else if (is_dest_slot && !is_passive && std::abs(cur_height - dest_height) <= 1) goto breakout;
@@ -3643,7 +3689,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTFastFindPathRegular(SyringeR
                 if (move == 2) {
                     if (avoidance == 2) {
                         raw_cost = 1000.0f;
-                    } else if (avoidance != 0 || !EvalMovingChainClear(ncell, self_vtbl, cur_frame, map_array)) {
+                    } else if (avoidance != 0 || !EvalMovingChainClear(ncell, mover.vtbl, cur_frame, map_array)) {
                         raw_cost = 4.0f;
                     }
                 } else if (offline && avoidance == 2 && move == 6) {

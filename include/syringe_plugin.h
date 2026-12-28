@@ -21,6 +21,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -2823,24 +2824,41 @@ struct HuntCandidate {
     int index, dist_lep, locks, max_possible;
 };
 
+inline constexpr auto higher_hunt_bound = [](const HuntCandidate &a, const HuntCandidate &b) {
+    return a.max_possible != b.max_possible ? a.max_possible > b.max_possible : a.index < b.index;
+};
+
+template<class Visit>
+bool VisitTileCacheSmart(std::span<HuntCandidate> cands, const int &best_score, const int &best_locks, Visit visit) {
+    if (cands.empty()) return true;
+    int const previous_score = best_score;
+    std::sort(cands.begin(), cands.end(), higher_hunt_bound);
+    bool const in_range = cands.front().max_possible > 1000000;
+    for (std::size_t i = 0; i < cands.size(); ++i) {
+        if (in_range && cands[i].max_possible <= best_score) break;
+        if (!visit(cands[i])) return false;
+        if (!in_range && i + 1 >= 4 && best_score > previous_score && best_locks <= 6) break;
+    }
+    return true;
+}
+
 template<class Visit>
 bool VisitHuntShortlist(std::vector<HuntCandidate> &cands, const int &best_score,
                         const GroundTileCache::TopCollector *top, Visit visit) {
     constexpr std::size_t limit = 64;
-    auto const higher = [](const HuntCandidate &a, const HuntCandidate &b) {
-        return a.max_possible != b.max_possible ? a.max_possible > b.max_possible : a.index < b.index;
-    };
     auto cutoff = [&] { return top ? std::min(best_score, top->Cutoff()) : best_score; };
     auto const split = cands.begin() + std::min(limit, cands.size());
-    if (split != cands.end()) std::nth_element(cands.begin(), split, cands.end(), higher);
-    std::sort(cands.begin(), split, higher);
+    if (split != cands.end()) std::nth_element(cands.begin(), split, cands.end(), higher_hunt_bound);
+    std::sort(cands.begin(), split, higher_hunt_bound);
     for (auto it = cands.begin(); it != split; ++it) {
         if (it->max_possible <= cutoff()) return true;
         if (!visit(*it)) return false;
     }
-    // A full advisory tile needs no more scores once the tail cannot win.
-    if (split == cands.end() || (best_score >= cands[limit - 1].max_possible
-        && (!top || top->count >= GroundTileCache::TopK))) return true;
+    if (split == cands.end()) return true;
+    // A full tile can settle for the shortlist winner when only pursuit targets remain.
+    int const tail_bound = cands[limit - 1].max_possible;
+    if ((!top || top->count >= GroundTileCache::TopK)
+        && (best_score >= tail_bound || (tail_bound <= 250000 && best_score > 0))) return true;
     for (auto it = split; it != cands.end(); ++it) {
         if (it->max_possible > cutoff() && !visit(*it)) return false;
     }
