@@ -2053,7 +2053,7 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         return HuntCandidate{e.index, dist_lep, locks, AdjustThreatScoreUpperBound(dist_lep, wpn_range, locks, spiral)};
     };
 
-    bool const shortlist = smart_hunt && !spiral;
+    bool const shortlist = smart_hunt;
     GroundZoneView zones{};
     bool const direct_zone = scan.check_zone && zones.Load(scan.attacker_mzone);
     if (shortlist && scan.check_zone && !direct_zone) return 0;
@@ -2085,7 +2085,6 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         && !Read<unsigned char>(scan.attacker_tclass, 0x6B0) && (spiral || !scan.best.object);
     GroundTileCache::Key key{};
     GroundTileCache::TopCollector top;
-    auto cutoff = [&] { return use_tile ? std::min(scan.best.score, top.Cutoff()) : scan.best.score; };
     auto score_candidate = [&](const GroundFrameEntry &e, const HuntCandidate &c, bool tile_hit = false) {
         int val = 0;
         bool const accepted = scan.Evaluate(e.object, val);
@@ -2153,43 +2152,49 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         }
     }
 
-    static std::vector<HuntCandidate> cands;
     if (shortlist) {
+        static thread_local std::vector<HuntCandidate> cands;
         cands.clear();
         try {
             cands.reserve(count);
         } catch (...) {
             return 0;
         }
-    }
-    bool mutated = false, resume_current = false;
-    int const next = g_GroundCache.VisitHousesOrdered(owners, [&](const GroundFrameEntry &e) {
-        if (!eligible(e)) return true;
-        if (shortlist) {
-            cands.push_back(estimate(e));
+        auto collect = [&](const GroundFrameEntry &e) {
+            if (eligible(e)) cands.push_back(estimate(e));
             return true;
+        };
+        if (spiral) {
+            if (!g_GroundCache.VisitCellBox(owners, cx, cy, pad_radius, collect)) return 0;
+        } else if (g_GroundCache.VisitHousesOrdered(owners, collect) < 0) return 0;
+        if (!unchanged()) {
+            g_GroundCache.Invalidate();
+            return 0;
         }
-        if (!current(e)) {
-            mutated = resume_current = true;
-            return false;
-        }
-        if (!live(e.object)) return true;
-        auto const c = smart_hunt ? estimate(e) : HuntCandidate{};
-        if (smart_hunt && c.max_possible <= cutoff()) return true;
-        mutated = !score_candidate(e, c);
-        return !mutated;
-    });
-    if (next < 0) return 0;
-    if (mutated || !unchanged()) {
-        g_GroundCache.Invalidate();
-        if (spiral || shortlist) return 0;
-        return scan.Resume(r, next - static_cast<int>(resume_current));
-    }
-    if (shortlist) {
-        if (!VisitHuntShortlist(cands, scan.best.score, use_tile ? &top : nullptr, evaluate)) {
+        if (cands.empty()) return finish();
+        if (!VisitHuntShortlist(cands, scan.best.score, use_tile ? &top : nullptr, evaluate,
+                                spiral ? 32u : 64u, spiral)) {
             // Reordered scoring has no contiguous prefix to resume after a vector change.
             g_GroundCache.Invalidate();
             return 0;
+        }
+    } else {
+        bool mutated = false, resume_current = false;
+        int const next = g_GroundCache.VisitHousesOrdered(owners, [&](const GroundFrameEntry &e) {
+            if (!eligible(e)) return true;
+            if (!current(e)) {
+                mutated = resume_current = true;
+                return false;
+            }
+            if (!live(e.object)) return true;
+            mutated = !score_candidate(e, HuntCandidate{});
+            return !mutated;
+        });
+        if (next < 0) return 0;
+        if (mutated || !unchanged()) {
+            g_GroundCache.Invalidate();
+            if (spiral) return 0;
+            return scan.Resume(r, next - static_cast<int>(resume_current));
         }
     }
     if (use_tile && top.count) g_TileCache.Store(key, frame, top);
@@ -3097,7 +3102,7 @@ int FlowFieldTriggerHits(int frame) {
         ff_frame = frame;
         ff_queries = 0;
     }
-    return ++ff_queries >= 12 ? 1 : FlowFieldCache::TriggerHits;
+    return ++ff_queries >= 96 ? 1 : FlowFieldCache::TriggerHits;
 }
 
 bool PathHasWeapon0(Address foot) {
@@ -3123,10 +3128,11 @@ struct GroundFlowContext {
     }
 
     __forceinline Address PassableCell(int x, int y) const {
+        if (!InLocalRadarFlat(radar_bounds, x, y, cur_height)) return 0;
         Address const cell = PathCellAt(map_array, x, y);
         if (!cell || (Read<std::uint32_t>(cell, 0x140u) & 0x100u)
             || Read<signed char>(cell, 0x11Bu) != cur_height || Read<unsigned char>(cell, 0x11Cu)
-            || Read<int>(cell, 0x44u) != -1 || !InLocalRadarFlat(radar_bounds, x, y, cur_height)) return 0;
+            || Read<int>(cell, 0x44u) != -1) return 0;
         int const land = Read<int>(cell, 0xECu);
         if (static_cast<unsigned>(land) >= 16u || !(passable_land_mask & (1u << land))) return 0;
         return cell;
@@ -3136,7 +3142,7 @@ struct GroundFlowContext {
         return armed && (!obj || Read<int>(obj, 0x220u) != 2) ? 16 : 0;
     }
 
-    __forceinline int UnitCellCost(Address obj, int moving, int stationary) const {
+    __declspec(noinline) int UnitCellCost(Address obj, int moving, int stationary) const {
         if (!obj || obj == skip_target || Read<Address>(obj, 0x30u)) return 0;
         Address const vt = Read<Address>(obj);
         bool const infantry = vt == kInfantryVtable && self_vtbl != kInfantryVtable;
@@ -4171,7 +4177,9 @@ void TryRetargetHuntInRange(Address self) {
     if (wpn_range <= 0) return;
     int const cur_frame = Read<int>(0x00A8ED84u);
     std::uint32_t const allies = PathAlliesMask(self);
-    if (allies != 0u && g_GroundCache.ValidForFrame(cur_frame)) {
+    if (allies != 0u && (g_GroundCache.ValidForFrame(cur_frame)
+        || EnsureGroundFrameCache(cur_frame, GroundScan::Count(),
+                                  MTRuntime::Is_Combat_Enabled() ? MTRuntime::Worker_Count() : 1))) {
         int const cur_cx = Read<int>(self, 0x9Cu) >> 8, cur_cy = Read<int>(self, 0xA0u) >> 8;
         int const pad = (wpn_range >> 8) + 2;
         if (!g_GroundCache.HasAnyInCellBox(~allies, cur_cx, cur_cy, pad)) return;

@@ -2224,6 +2224,60 @@ void AntiStutterBudgetAndCache() {
     Require(!tiles.Find(key, frame + 3, max_age), "ground tile cache retained targets after clear");
 }
 
+void GroundFrameCacheSpatialTest() {
+    static_assert(sizeof(GroundFrameCache) < 4096);
+    GroundFrameCache cache;
+    constexpr GroundFrameEntry entries[] = {
+        {0, 0x1000, 16 * 256, 8 * 256, 1, 1, 0},
+        {1, 0x1010, 8 * 256, 7 * 256, 31, 1, 0},
+        {2, 0x1020, 16 * 256 - 1, 16 * 256 - 1, 5, 15, 0},
+        {3, 0x1030, 8 * 256, 8 * 256, 31, 1, 0},
+        {-1, 0x1040, 9 * 256, 9 * 256, 1, 1, 0},
+        {5, 0x1050, 8 * 256, 16 * 256, 5, 1, 0},
+        {6, 0x1060, 9 * 256, 14 * 256, 1, 1, 0},
+        {7, 0x1070, -256, -512, 5, 1, 0},
+        {8, 0x1080, 300 * 256, 500 * 256, 31, 1, 0},
+        {9, 0x1090, 17 * 256, 15 * 256, 5, 1, 0},
+        {10, 0x10A0, 24 * 256, 16 * 256, 1, 1, 0}
+    };
+    auto build = [&](int frame, int count) {
+        return cache.Build(frame, count, reinterpret_cast<std::uintptr_t>(entries), entries[0].object,
+            entries[count / 2].object, entries[count - 1].object, [&](int i) { return entries[i]; },
+            [](int n, auto work) { work(n / 2, n); work(0, n / 2); });
+    };
+    auto box = [&](std::uint32_t owners, int cx, int cy, int pad) {
+        std::vector<int> visited;
+        Require(cache.VisitCellBox(owners, cx, cy, pad, [&](const GroundFrameEntry &e) {
+            visited.push_back(e.index);
+            return true;
+        }), "valid spatial query aborted");
+        Require(cache.HasAnyInCellBox(owners, cx, cy, pad) == !visited.empty(), "ground box filters disagree");
+        return visited;
+    };
+    auto reject = [](const GroundFrameEntry &) { return false; };
+    Require(!cache.VisitCellBox(0, 0, 0, -1, reject), "unbuilt spatial cache accepted a query");
+    Require(build(1, static_cast<int>(std::size(entries))), "spatial cache build failed");
+    constexpr unsigned mask = (1u << 1) | (1u << 5);
+    Require(box(~0u, 8, 8, 0) == std::vector<int>{2, 3, 6}, "single tile lost its edges or Technos order");
+    Require(box(mask, 15, 15, 1) == std::vector<int>{2, 6, 0, 9, 5},
+            "multi-house box missed a tile, included another owner or reordered entries");
+    Require(box(1u << 31, 8, 8, 1) == std::vector<int>{1, 3}, "paired rows lost the high house bit");
+    Require(box(~0u, 100, 100, 2).empty() && box(0, 8, 8, 0).empty() && box(mask, 8, 8, -1).empty(),
+            "empty spatial query visited a target");
+    Require(box(~0u, INT32_MIN, -8, 2) == std::vector<int>{7}
+            && box(~0u, 400, INT32_MAX, 2) == std::vector<int>{8}, "spatial coordinates did not clamp to edge tiles");
+    Require(box(~0u, 128, 128, 128) == std::vector<int>{7, 1, 2, 3, 6, 0, 9, 5, 10, 8},
+            "full-width box lost a row or visited an invalid entry");
+    std::vector<int> stopped;
+    Require(!cache.VisitCellBox(mask, 15, 15, 1, [&](const GroundFrameEntry &e) {
+        stopped.push_back(e.index);
+        return stopped.size() < 3;
+    }) && stopped == std::vector<int>{2, 6, 0}, "spatial query ignored early abort");
+    Require(build(2, 1) && box(~0u, 128, 128, 128) == std::vector<int>{0}, "spatial cache retained stale tiles");
+    cache.Invalidate();
+    Require(!cache.VisitCellBox(mask, 16, 8, 0, reject), "invalidated spatial cache accepted a query");
+}
+
 void TargetLockTableTest() {
     static_assert(TargetLockTable::NumSlots == 8192 && sizeof(TargetLockTable) == sizeof(void *));
     TargetLockTable locks;
@@ -2368,6 +2422,30 @@ void HuntShortlistTest() {
     }
 
     cands.clear();
+    for (int i = 0; i <= 32; ++i) {
+        int const dist = range - i;
+        cands.push_back({i, dist, 0, AdjustThreatScoreUpperBound(dist, range, 0, true)});
+    }
+    for (bool tile : {false, true}) {
+        for (int rejected : {0, 1, 32}) {
+            GroundTileCache::TopCollector top;
+            int best = 0, calls = 0;
+            Require(VisitHuntShortlist(cands, best, tile ? &top : nullptr, [&](const HuntCandidate &c) {
+                Require(c.index == 32 - calls, "spiral shortlist did not prefer the closest equal bound");
+                if (++calls <= rejected) return true;
+                int const value = AdjustThreatScoreForCrowding(c.index ? 1 : 250000, c.dist_lep, range, c.locks, true);
+                best = std::max(best, value);
+                if (tile) top.Add(c.index + 1, value, c.index);
+                return true;
+            }, 32u, true), "spiral shortlist aborted");
+            bool const need_tail = rejected == 32 || (tile && rejected != 0);
+            Require(calls == (need_tail ? 33 : 32) && best == (need_tail ? 2000000 : 1004000)
+                    && (!tile || top.count == calls - rejected),
+                    "spiral cap lost a fallback target, left a tile unfilled or scored beyond 32");
+        }
+    }
+
+    cands.clear();
     for (int i = 0; i <= 64; ++i) cands.push_back({i, 0, 0, 100});
     GroundTileCache::TopCollector partial;
     int best = 0;
@@ -2386,6 +2464,11 @@ void HuntShortlistTest() {
         ++calls;
         return c.index != 2;
     }) && calls == 1, "small shortlist ignored descending bounds or continued after invalidation");
+    calls = 0;
+    Require(VisitHuntShortlist(cands, 0, nullptr, [&](const HuntCandidate &) {
+        ++calls;
+        return true;
+    }, 0u, true) && calls == 3, "zero shortlist limit skipped the fallback scan");
 }
 
 void TileCacheSmartTest() {
@@ -2417,14 +2500,24 @@ void TileCacheSmartTest() {
           "cached pursuit did not stop at the fifth target after four failures");
 
     pool[0] = candidate(32, range + 129, 7);
-    // Both bounds are 100000, so index 3 precedes index 32.
-    check(0, [](int i) { return i == 32 ? 10000 : (i == 4 ? 200000 : 0); }, {1, 2, 3, 32, 4}, 4,
-          "saturated winner stopped the cached pursuit");
+    // At the same 100000 bound, the closer target 32 precedes target 3.
+    check(0, [](int i) { return i == 32 ? 10000 : (i == 4 ? 200000 : 0); }, {1, 2, 32, 3, 4}, 4,
+          "cached pursuit ignored distance or stopped at a saturated winner");
     pool[0] = candidate(32, range, 7);
     pool[1] = candidate(31, range + 128, 0);
     pool[2] = candidate(30, range, 8);
     check(0, [](int i) { return i == 31 ? 1 : 250000; }, {31, 32}, 32,
           "mixed tile scored a dominated shot or an out-of-range target");
+
+    for (int i = 1; i <= int(pool.size()); ++i) pool[i - 1] = candidate(i, range - i, 6);
+    pool.back() = candidate(32, range - 31, 6);
+    check(0, [](int i) { return i == 25 ? 50000 : (i == 24 ? 250000 : 1); },
+          {31, 32, 30, 29, 28, 27, 26, 25}, 25, "cached shots did not stop at eight in distance and index order");
+    check(1004000, [](int i) { return i == 24 ? 50000 : 1; },
+          {31, 32, 30, 29, 28, 27, 26, 25, 24}, 24, "cached shots stopped without improving the previous score");
+    for (int i = 1; i <= int(pool.size()); ++i) pool[i - 1] = candidate(i, range - i, 7);
+    check(0, [](int i) { return i == 24 ? 250000 : 1; },
+          {32, 31, 30, 29, 28, 27, 26, 25, 24}, 24, "a saturated shot triggered the eight-target cap");
     int calls = 0;
     auto abort = [&](const HuntCandidate &) { ++calls; return false; };
     Require(VisitTileCacheSmart({}, 0, 0, abort) && !VisitTileCacheSmart(pool, 0, 0, abort) && calls == 1,
@@ -2829,7 +2922,7 @@ void FlowFieldCacheTest() {
     static_assert(FlowFieldCache::Window == 192 && FlowFieldCache::Half == 96 && FlowFieldCache::Cells == 36864);
     static_assert(FlowFieldCache::NumSlots == 128 && FlowFieldCache::Buckets == 32);
     static_assert(FlowFieldCache::MaxDist == 720 && FlowFieldCache::MaxMoves == 48);
-    static_assert(FlowFieldCache::TriggerHits == 2 && FlowFieldCache::HitWindow == 24 && FlowFieldCache::TtlFrames == 28);
+    static_assert(FlowFieldCache::TriggerHits == 2 && FlowFieldCache::HitWindow == 24 && FlowFieldCache::TtlFrames == 40);
     static_assert(FlowFieldKey{}.coarse_shift == 2 && FlowFieldKey{}.mode == 0);
     static_assert(FlowFieldKey{} != FlowFieldKey{.mode = 1});
     static_assert(FlowFieldKey{} != FlowFieldKey{.mode = 2});
@@ -2881,6 +2974,7 @@ void FlowFieldCacheTest() {
     constexpr int built = 12;
     Require(request(built) && steps == 24 && cost == 24 && moves[steps] == -2,
             "triggering block hit missed the shortest open flank");
+    Require(terrain(52, 63) == 0 && calls[index(52, 63)] == 1, "flow did not evaluate a blocked neighbor exactly once");
     int x = 40, y = 64;
     std::vector<bool> seen(FlowFieldCache::Cells);
     seen[index(x, y)] = true;
@@ -2921,7 +3015,12 @@ void FlowFieldCacheTest() {
     constexpr int last = built + FlowFieldCache::TtlFrames;
     Require(existing(last) && moves == built_moves && request(last, 40, 3, 67) && steps == 3 && moves[3] == -2
             && miss(last + 1) && cold_hits(last + 1), "flow ignored its construction TTL or exceeded a caller limit");
+    blocked_x = 60;
+    blocked_y = 64;
     Require(request(last + 2), "expired field did not retrigger");
+    Require(!request(last + 2, 60) && !steps && !cost && moves[0] == -2,
+            "rebuilt flow followed a stale direction from a blocked start");
+    blocked_x = blocked_y = origin - 1;
     ++epoch;
     Require(miss(last + 3) && cold_hits(last + 3) && request(last + 4), "flow survived a topology change");
     ++key.allies;
@@ -6363,6 +6462,7 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         FastVectorFind();
         FastBuildingAnimFind();
         AntiStutterBudgetAndCache();
+        GroundFrameCacheSpatialTest();
         TargetLockTableTest();
         SmartHuntScoringTest();
         HuntShortlistTest();

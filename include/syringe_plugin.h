@@ -1687,9 +1687,14 @@ class FlowFieldCache {
 public:
     static constexpr int Window = 192, Half = Window / 2, Cells = Window * Window;
     static constexpr int Buckets = 32, MaxDist = 720, MaxMoves = 48;
-    static constexpr int NumSlots = 128, TriggerHits = 2, HitWindow = 24, TtlFrames = 28;
+    static constexpr int NumSlots = 128, TriggerHits = 2, HitWindow = 24, TtlFrames = 40;
 
 private:
+    static constexpr std::uint16_t Unvisited = 0xFFFFu, Blocked = 0xFFFEu;
+    static constexpr int FirstSeedRow = (Half - 2) * Window;
+    static constexpr int NeighborDelta[8] = {-Window, -Window + 1, 1, Window + 1, Window, Window - 1, -1, -Window - 1};
+    static_assert(Window <= 256 && Cells <= 65536 && MaxDist < Blocked);
+
     struct Slot {
         FlowFieldKey key{};
         std::uint64_t epoch = 0;
@@ -1707,8 +1712,7 @@ private:
     };
     struct Storage {
         std::array<Slot, NumSlots> slots;
-        std::vector<std::uint8_t> cost_cache_;
-        std::array<std::vector<int>, Buckets> buckets_;
+        std::array<std::vector<std::uint32_t>, Buckets> buckets_;
     };
     std::unique_ptr<Storage> storage_;
 
@@ -1748,52 +1752,54 @@ private:
     }
 
     template<class EvalCost>
-    void Build(Slot &s, int target, EvalCost &eval_cost) {
-        s.dist.assign(Cells, 0xFFFFu);
-        s.next_dir.assign(Cells, 0xFFu);
-        auto &cost_cache = storage_->cost_cache_;
-        cost_cache.assign(Cells, 0xFFu);
-        auto cost = [&](int i, int x, int y) {
-            auto &c = cost_cache[i];
-            if (c == 0xFFu) {
-                int const value = eval_cost(s.origin_x + x, s.origin_y + y);
-                c = static_cast<std::uint8_t>(value > 0 && value < Buckets ? value : 0);
-            }
-            return int(c);
-        };
+    void Build(Slot &s, int target, int target_x, int target_y, EvalCost &eval_cost) {
+        s.dist.assign(Cells, Unvisited);
+        if (s.next_dir.size() != Cells) s.next_dir.resize(Cells);
         auto &buckets = storage_->buckets_;
         for (auto &bucket : buckets) {
             bucket.clear();
             bucket.reserve(512);
         }
         int queued = 0;
-        auto enqueue = [&](int i, int d) {
+        auto enqueue = [&](int i, int x, int y, int d) {
             s.dist[i] = static_cast<std::uint16_t>(d);
-            buckets[d & (Buckets - 1)].push_back(i);
+            auto const packed = (std::uint32_t(y) << 24) | (std::uint32_t(x) << 16) | std::uint32_t(i);
+            buckets[d & (Buckets - 1)].push_back(packed);
             ++queued;
         };
+        auto seed = [&](int i, int x, int y) {
+            s.next_dir[i] = 0xFFu;
+            enqueue(i, x, y, 0);
+        };
         // The exact destination always attracts paths; both block sizes share only the passable 4x4 core.
-        enqueue(target, 0);
-        for (int y = Half - 2; y < Half + 2; ++y) {
+        seed(target, target_x, target_y);
+        for (int y = Half - 2, row = FirstSeedRow; y < Half + 2; ++y, row += Window) {
             for (int x = Half - 2; x < Half + 2; ++x) {
-                int const i = y * Window + x;
-                if (i != target && cost(i, x, y) > 0) enqueue(i, 0);
+                int const i = row + x;
+                if (i == target) continue;
+                int const c = eval_cost(s.origin_x + x, s.origin_y + y);
+                if (c <= 0 || c >= Buckets) s.dist[i] = Blocked;
+                else seed(i, x, y);
             }
         }
         for (int d = 0; d <= MaxDist; ++d) {
             auto &bucket = buckets[d & (Buckets - 1)];
-            for (int const u : bucket) {
-                int const ux = u % Window, uy = u / Window;
+            for (auto const packed : bucket) {
+                int const u = packed & 0xFFFFu, ux = (packed >> 16) & 0xFFu, uy = packed >> 24;
+                bool const interior = ux > 0 && ux < Window - 1 && uy > 0 && uy < Window - 1;
                 for (int face = 0; face < 8; ++face) {
                     int const vx = ux + AdjacentCellDx[face], vy = uy + AdjacentCellDy[face];
-                    if (static_cast<unsigned>(vx) >= Window || static_cast<unsigned>(vy) >= Window) continue;
-                    int const v = vy * Window + vx;
-                    // With a fixed cost per cell and ascending distances, the first queued distance is final.
-                    if (s.dist[v] != 0xFFFFu) continue;
-                    int const c = cost(v, vx, vy);
-                    int const nd = d + c;
-                    if (!c || nd > MaxDist) continue;
-                    enqueue(v, nd);
+                    if (!interior && (static_cast<unsigned>(vx) >= Window || static_cast<unsigned>(vy) >= Window))
+                        continue;
+                    int const v = u + NeighborDelta[face];
+                    if (s.dist[v] != Unvisited) continue;
+                    int const c = eval_cost(s.origin_x + vx, s.origin_y + vy);
+                    // Later arrivals cannot bring an over-budget cell back within reach.
+                    if (c <= 0 || c >= Buckets || d + c > MaxDist) {
+                        s.dist[v] = Blocked;
+                        continue;
+                    }
+                    enqueue(v, vx, vy, d + c);
                     s.next_dir[v] = static_cast<std::uint8_t>((face + 4) & 7);
                 }
             }
@@ -1824,12 +1830,13 @@ private:
             if constexpr (MayBuild) {
                 if (s.built_frame < 0) {
                     if (++s.hits < trigger_hits) return false;
-                    Build(s, target, eval_cost);
+                    Build(s, target, to_x - s.origin_x, to_y - s.origin_y, eval_cost);
                     s.built_frame = frame;
                 }
             }
+            if (start == target || s.dist[start] >= Blocked) return false;
             int const first_dir = s.next_dir[start];
-            if (start == target || s.dist[start] == 0xFFFFu || first_dir >= 8) return false;
+            if (first_dir >= 8) return false;
             int const nx0 = from_x + AdjacentCellDx[first_dir], ny0 = from_y + AdjacentCellDy[first_dir];
             int best_v = s.Index(nx0, ny0);
             if (best_v < 0 || s.dist[best_v] >= s.dist[start]) return false;
@@ -1841,7 +1848,7 @@ private:
                 for (int d = 0; d < 8; ++d) {
                     int const vx = from_x + AdjacentCellDx[d], vy = from_y + AdjacentCellDy[d];
                     int const v = s.Index(vx, vy);
-                    if (v < 0 || s.dist[v] == 0xFFFFu || s.dist[v] > best_dist) continue;
+                    if (v < 0 || s.dist[v] >= Blocked || s.dist[v] > best_dist) continue;
                     int const turn = Dir8TurnDistance(d, first_dir);
                     if (s.dist[v] == best_dist && turn >= best_turn) continue;
                     if ((d == first_dir ? c0 : eval_cost(vx, vy)) != 1) continue;
@@ -2496,9 +2503,33 @@ class GroundFrameCache {
     bool valid_ = false;
     std::array<std::vector<GroundFrameEntry>, 32> by_house_;
     std::vector<GroundFrameEntry> scratch_;
-    std::array<std::array<std::uint64_t, 16>, 32> tile_mask_{};
+    struct TileGrid {
+        std::array<std::array<std::uint64_t, 16>, 32> tile_mask_{};
+        std::array<std::uint32_t, 1025> tile_offsets_{};
+        std::vector<GroundFrameEntry> by_tile_;
+        std::uint32_t active_owners = 0;
+    };
+    std::unique_ptr<TileGrid> grid_;
     mutable std::array<std::vector<std::int16_t>, 12> zone_cache_;
     mutable std::uint16_t zone_ready_mask_ = 0;
+
+    static int TileId(const GroundFrameEntry &entry) {
+        int const tx = std::clamp(entry.x >> 11, 0, 31);
+        int const ty = std::clamp(entry.y >> 11, 0, 31);
+        return (ty << 5) | tx;
+    }
+
+    struct TileWindow {
+        int ty0, ty1;
+        std::uint64_t row_mask;
+    };
+
+    static TileWindow CellBoxWindow(int cx, int cy, std::int64_t pad_radius) {
+        auto tile = [](std::int64_t cell) { return std::clamp(static_cast<int>(cell >> 3), 0, 31); };
+        int const tx0 = tile(cx - pad_radius), tx1 = tile(cx + pad_radius);
+        int const ty0 = tile(cy - pad_radius), ty1 = tile(cy + pad_radius);
+        return {ty0, ty1, ((UINT64_C(1) << (tx1 - tx0 + 1)) - 1) << tx0};
+    }
 
 public:
     bool ValidForFrame(int frame) const noexcept { return valid_ && cached_frame_ == frame; }
@@ -2548,14 +2579,25 @@ public:
 
             // Scattering after the workers finish keeps each house in Technos order.
             for (auto &house : by_house_) house.clear();
-            tile_mask_.fill({});
+            if (!grid_) grid_ = std::make_unique<TileGrid>();
+            auto &grid = *grid_;
+            auto &offsets = grid.tile_offsets_;
+            grid.tile_mask_.fill({});
+            grid.active_owners = 0;
+            offsets.fill(0);
             for (auto const &entry : scratch_) {
                 if (entry.index < 0) continue;
                 by_house_[entry.owner].push_back(entry);
-                int const tx = std::clamp(entry.x >> 11, 0, 31);
-                int const ty = std::clamp(entry.y >> 11, 0, 31);
-                int const bit = (ty << 5) | tx;
-                tile_mask_[entry.owner][bit >> 6] |= UINT64_C(1) << (bit & 63);
+                int const tile = TileId(entry);
+                grid.active_owners |= 1u << entry.owner;
+                grid.tile_mask_[entry.owner][tile >> 6] |= UINT64_C(1) << (tile & 63);
+                ++offsets[tile];
+            }
+            for (std::size_t i = 1; i < offsets.size(); ++i) offsets[i] += offsets[i - 1];
+            grid.by_tile_.resize(offsets.back());
+            // Filling from each tile's end preserves Technos order and leaves its start offset.
+            for (auto it = scratch_.rbegin(); it != scratch_.rend(); ++it) {
+                if (it->index >= 0) grid.by_tile_[--offsets[TileId(*it)]] = *it;
             }
         } catch (...) {
             return false;
@@ -2572,18 +2614,41 @@ public:
 
     bool HasAnyInCellBox(std::uint32_t owner_mask, int cx, int cy, int pad_radius) const {
         if (!valid_ || !owner_mask || pad_radius < 0) return false;
-        int const tx0 = std::clamp((cx - pad_radius) >> 3, 0, 31);
-        int const tx1 = std::clamp((cx + pad_radius) >> 3, 0, 31);
-        int const ty0 = std::clamp((cy - pad_radius) >> 3, 0, 31);
-        int const ty1 = std::clamp((cy + pad_radius) >> 3, 0, 31);
-        auto const row_mask = ((UINT64_C(1) << (tx1 - tx0 + 1)) - 1) << tx0;
-        for (; owner_mask; owner_mask &= owner_mask - 1) {
-            auto const &tiles = tile_mask_[std::countr_zero(owner_mask)];
+        auto const &grid = *grid_;
+        auto const [ty0, ty1, row_mask] = CellBoxWindow(cx, cy, pad_radius);
+        for (owner_mask &= grid.active_owners; owner_mask; owner_mask &= owner_mask - 1) {
+            auto const &tiles = grid.tile_mask_[std::countr_zero(owner_mask)];
             for (int ty = ty0; ty <= ty1; ++ty) {
                 if (tiles[ty >> 1] & (row_mask << ((ty & 1) * 32))) return true;
             }
         }
         return false;
+    }
+
+    template<class Visit>
+    bool VisitCellBox(std::uint32_t owner_mask, int cx, int cy, int pad_radius, Visit visit) const {
+        if (!valid_) return false;
+        auto const &grid = *grid_;
+        owner_mask &= grid.active_owners;
+        if (!owner_mask || pad_radius < 0) return true;
+        auto const [ty0, ty1, row_mask] = CellBoxWindow(cx, cy, pad_radius);
+        std::array<std::uint64_t, 16> combined{};
+        for (auto houses = owner_mask; houses; houses &= houses - 1) {
+            auto const &tiles = grid.tile_mask_[std::countr_zero(houses)];
+            for (std::size_t i = 0; i < combined.size(); ++i) combined[i] |= tiles[i];
+        }
+        auto const &offsets = grid.tile_offsets_;
+        for (int ty = ty0; ty <= ty1; ++ty) {
+            auto bits = combined[ty >> 1] & (row_mask << ((ty & 1) * 32));
+            for (; bits; bits &= bits - 1) {
+                int const tid = ((ty >> 1) << 6) + std::countr_zero(bits);
+                for (auto i = offsets[tid]; i < offsets[tid + 1]; ++i) {
+                    auto const &e = grid.by_tile_[i];
+                    if (((owner_mask >> e.owner) & 1u) && !visit(e)) return false;
+                }
+            }
+        }
+        return true;
     }
 
     template<class Query>
@@ -2825,7 +2890,9 @@ struct HuntCandidate {
 };
 
 inline constexpr auto higher_hunt_bound = [](const HuntCandidate &a, const HuntCandidate &b) {
-    return a.max_possible != b.max_possible ? a.max_possible > b.max_possible : a.index < b.index;
+    if (a.max_possible != b.max_possible) return a.max_possible > b.max_possible;
+    if (a.dist_lep != b.dist_lep) return a.dist_lep < b.dist_lep;
+    return a.index < b.index;
 };
 
 template<class Visit>
@@ -2834,31 +2901,33 @@ bool VisitTileCacheSmart(std::span<HuntCandidate> cands, const int &best_score, 
     int const previous_score = best_score;
     std::sort(cands.begin(), cands.end(), higher_hunt_bound);
     bool const in_range = cands.front().max_possible > 1000000;
+    std::size_t const limit = in_range ? 8u : 4u;
     for (std::size_t i = 0; i < cands.size(); ++i) {
         if (in_range && cands[i].max_possible <= best_score) break;
         if (!visit(cands[i])) return false;
-        if (!in_range && i + 1 >= 4 && best_score > previous_score && best_locks <= 6) break;
+        if (i + 1 >= limit && best_score > previous_score && best_locks <= 6) break;
     }
     return true;
 }
 
 template<class Visit>
 bool VisitHuntShortlist(std::vector<HuntCandidate> &cands, const int &best_score,
-                        const GroundTileCache::TopCollector *top, Visit visit) {
-    constexpr std::size_t limit = 64;
+                        const GroundTileCache::TopCollector *top, Visit visit,
+                        std::size_t limit = 64, bool cap_in_range_tail = false) {
     auto cutoff = [&] { return top ? std::min(best_score, top->Cutoff()) : best_score; };
     auto const split = cands.begin() + std::min(limit, cands.size());
-    if (split != cands.end()) std::nth_element(cands.begin(), split, cands.end(), higher_hunt_bound);
+    if (limit && split != cands.end()) std::nth_element(cands.begin(), split, cands.end(), higher_hunt_bound);
     std::sort(cands.begin(), split, higher_hunt_bound);
     for (auto it = cands.begin(); it != split; ++it) {
         if (it->max_possible <= cutoff()) return true;
         if (!visit(*it)) return false;
     }
     if (split == cands.end()) return true;
-    // A full tile can settle for the shortlist winner when only pursuit targets remain.
-    int const tail_bound = cands[limit - 1].max_possible;
-    if ((!top || top->count >= GroundTileCache::TopK)
-        && (best_score >= tail_bound || (tail_bound <= 250000 && best_score > 0))) return true;
+    if (limit && (!top || top->count >= GroundTileCache::TopK)) {
+        int const tail_bound = cands[limit - 1].max_possible;
+        if (best_score >= tail_bound || (tail_bound <= 250000 && best_score > 0)
+            || (cap_in_range_tail && best_score > 1000000)) return true;
+    }
     for (auto it = split; it != cands.end(); ++it) {
         if (it->max_possible > cutoff() && !visit(*it)) return false;
     }
