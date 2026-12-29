@@ -214,7 +214,10 @@ PluginSettings ReadSettings() {
         s.workers = static_cast<int>(GetPrivateProfileIntW(section, L"WorkerThreads", s.workers, file));
         s.path_budget_us = static_cast<int>(GetPrivateProfileIntW(section, L"SmoothPathBudgetUs", s.path_budget_us, file));
         s.path_min_quota = static_cast<int>(GetPrivateProfileIntW(section, L"SmoothPathMinQuota", s.path_min_quota, file));
+        s.wake_throttle = static_cast<int>(GetPrivateProfileIntW(section, L"WakeThrottle", s.wake_throttle, file));
     }
+    s.wake_throttle = std::clamp(static_cast<int>(GetPrivateProfileIntW(
+        L"RA2ModernMT", L"WakeThrottle", s.wake_throttle, mt)), 0, 2);
     s.path_budget_us = std::clamp(s.path_budget_us, 500, 50000);
     s.path_min_quota = std::clamp(s.path_min_quota, 1, 1024);
     return s;
@@ -246,7 +249,7 @@ bool ValidMappedPe(Address mapped_base, std::uint64_t disk_size, bool allow_unkn
         nt.FileHeader.TimeDateStamp, disk_size, allow_unknown);
 }
 
-constexpr RetailPaths kNoRetailPaths{.smart_hunt_targeting = false};
+constexpr RetailPaths kNoRetailPaths{.smart_hunt_targeting = false, .wake_throttle = 0};
 
 RetailPaths InspectMappedModule(Address mapped_base, std::uint64_t disk_size, const PluginSettings &settings) {
     if (!ValidMappedPe(mapped_base, disk_size, settings.allow_unknown)) return kNoRetailPaths;
@@ -271,6 +274,7 @@ RetailPaths InspectMappedModule(Address mapped_base, std::uint64_t disk_size, co
 
 static std::atomic<bool> g_AutoMultiCore{true};
 static PathBudgetTracker g_PathBudget;
+static WakeThrottleTable g_WakeThrottle;
 static std::atomic<std::uint64_t> g_MapTopologyEpoch{1};
 static thread_local HierPathCache g_HierCache;
 static thread_local HierMinHeap g_HierHeap;
@@ -619,7 +623,9 @@ std::size_t EmitAresGuard(std::uint8_t *stub, Address stub_va, Address origin, A
     return 0;
 }
 
-void InstallFastSyringeTrampolines() {
+void InstallWakeThrottlePatches();
+
+void InstallFastSyringeTrampolines(const RetailPaths &paths) {
     Address cursor = 0x00010000u;
     while (cursor < 0x7FFF0000u) {
         MEMORY_BASIC_INFORMATION region{};
@@ -685,6 +691,7 @@ void InstallFastSyringeTrampolines() {
         if (change_prot) VirtualProtect(stub, 0x600u, old_prot, &ignored);
         if (written && FlushInstructionCache(GetCurrentProcess(), stub, written)) PatchOriginRel32(origin, stub_va);
     }
+    if (paths.wake_throttle != 0) InstallWakeThrottlePatches();
 }
 
 using QueryType = Address (__thiscall *)(Address);
@@ -1604,7 +1611,7 @@ const RetailPaths &Features() {
                     reinterpret_cast<LPCWSTR>(&MTSyringeHooks), &pinned)) {
                 return kNoRetailPaths;
             }
-            if (paths.fast_syringe_hooks) InstallFastSyringeTrampolines();
+            if (paths.fast_syringe_hooks) InstallFastSyringeTrampolines(paths);
             InstallDirectFastPaths(paths);
             if (paths.smooth_path_budget) {
                 LARGE_INTEGER frequency{};
@@ -1638,6 +1645,59 @@ bool OfflineAIGame() {
 
 bool SkirmishAIGame() {
     return Read<int>(0x00A8B238) == 5;
+}
+
+void __stdcall FastTrySpawnWake(int interval, Address loco) {
+    int const frame = Read<int>(0x00A8ED84u);
+    Address const foot = loco ? Read<Address>(loco, 0x08u) : 0;
+    if (!foot) return;
+    int const mode = OfflineAIGame() ? Features().wake_throttle : 0;
+    if (mode == 0) {
+        if ((frame % interval) != 0) return;
+    } else if (mode >= 2) {
+        return;
+    } else {
+        int const active_anims = Read<int>(0x00A8E9B8u);
+        int const eff = WakeEffectiveInterval(interval, active_anims);
+        if (!WakePhaseDue(frame, static_cast<std::uint32_t>(foot), eff)) return;
+    }
+
+    if (interval == 8) {
+        Address const ttype = Method<QueryType>(foot, 0x84u)(foot);
+        if (!ttype || Read<std::uint8_t>(ttype, 0xD69u)) return;
+    }
+    if (Read<std::uint8_t>(foot, 0x8Cu)) return;
+    Address const rule = Read<Address>(0x008871E0u);
+    Address const wake = rule ? Read<Address>(rule, 0x94u) : 0;
+    if (!wake) return;
+    std::int32_t coord[3] = {Read<int>(foot, 0x9Cu), Read<int>(foot, 0xA0u), Read<int>(foot, 0xA4u)};
+    if (mode == 1) {
+        Address const tac = Read<Address>(0x00887324u);
+        if (tac && !WakeCoordOnScreen(coord[0], coord[1], coord[2], Read<int>(tac, 0xB0u), Read<int>(tac, 0xB4u),
+                                      Read<int>(0x00B0CE30u), Read<int>(0x00B0CE34u))) return;
+    }
+    Address const cell = Method<Address (__thiscall *)(Address)>(foot, 0x1BCu)(foot);
+    if (!cell || Read<int>(cell, 0xECu) != 2) return;
+    if (mode == 1) {
+        int const active_anims = Read<int>(0x00A8E9B8u);
+        if (!g_WakeThrottle.TryClaim(frame, coord[0] >> 8, coord[1] >> 8, active_anims)) return;
+    }
+    Address const mem = reinterpret_cast<Address (__cdecl *)(std::size_t)>(0x007C8E17u)(0x1C8u);
+    if (!mem) return;
+    reinterpret_cast<Address (__thiscall *)(Address, Address, const std::int32_t *, int, int, int, int, int)>(
+        0x00421EA0u)(mem, wake, coord, 0, 1, 0x600, 0, 0);
+}
+
+void PatchWakeBlock(Address start, Address end, std::uint32_t expected_hash, std::uint8_t interval) {
+    if (end <= start || !IsExecCode(start, end - start) || Fnv1aRanges({{start, end}}) != expected_hash) return;
+    auto const code = WakeTrampoline(start, end, reinterpret_cast<Address>(&FastTrySpawnWake), interval);
+    if (code.size() <= end - start) PatchInlineCode(start, code.data(), code.size());
+}
+
+void InstallWakeThrottlePatches() {
+    PatchWakeBlock(0x004B079Du, 0x004B0828u, 0x8A20FDABu, 10u);
+    PatchWakeBlock(0x00514A32u, 0x00514AC8u, 0x0CAD85FFu, 10u);
+    PatchWakeBlock(0x0069FE4Au, 0x0069FEF0u, 0x93391B8Du, 8u);
 }
 
 bool IsHumanHouse(Address house) {
@@ -1839,7 +1899,10 @@ void ParallelGround(int count, int workers, Work work) {
 }
 
 Address EnsureGroundFrameCache(int frame, int count, int workers) {
-    if (frame < g_TileCacheLastFrame) g_TileCache.Clear();
+    if (frame < g_TileCacheLastFrame) {
+        g_TileCache.Clear();
+        if (OfflineAIGame() && frame < g_WakeThrottle.LastFrame()) g_WakeThrottle.Reset();
+    }
     g_TileCacheLastFrame = frame;
     Address const vec = Read<Address>(technos, 4);
     if (!vec || count <= 0 || Read<int>(technos, 0x10) != count) {
@@ -2056,8 +2119,12 @@ struct GroundScan {
                                    (method & 0x4000) != 0, enemy_only, Read<int>(house, 0x5600));
     }
 
+    bool EvaluateWithZone(Address object, int &val, int use_zone) const {
+        return reinterpret_cast<CanTarget>(0x006F7CA0u)(attacker, method, mask, range, object, val, use_zone, coord);
+    }
+
     bool Evaluate(Address object, int &val) const {
-        return reinterpret_cast<CanTarget>(0x6F7CA0)(attacker, method, mask, range, object, val, zone, coord);
+        return EvaluateWithZone(object, val, zone);
     }
 
     void Score(Address object) {
@@ -2112,11 +2179,11 @@ unsigned ScanGroundFrameImpl(SyringeRegisters &r, GroundScan &scan, Address vec,
         if constexpr (Spiral) return scan.Finish();
         else return scan.Resume(r, count);
     };
-    [[maybe_unused]] int safe_range = 0, box_radius = 0;
+    bool const check_buildings = (scan.mask & (1 << 6)) != 0 && (owners & g_GroundCache.BuildingOwners()) != 0;
+    int safe_range = 0, box_radius = 0;
     if constexpr (Spiral) {
         if (scan.range > 0 && (attacker_rtti == 1 || attacker_rtti == 15)) safe_range = scan.range;
         else if (scan.range == 0) safe_range = SafeSpiralRangeLeptons(scan.attacker, scan.attacker_tclass, attacker_rtti);
-        bool const check_buildings = (scan.mask & (1 << 6)) != 0 && (owners & g_GroundCache.BuildingOwners()) != 0;
         int const unit_radius = safe_range > 0 ? std::min(spiral_crange - 1, (safe_range >> 8) + 1) : spiral_crange - 1;
         box_radius = check_buildings ? spiral_crange + 6 : unit_radius;
         if (!g_GroundCache.HasAnyInCellBox(owners, cx, cy, box_radius)) return finish();
@@ -2125,9 +2192,27 @@ unsigned ScanGroundFrameImpl(SyringeRegisters &r, GroundScan &scan, Address vec,
     bool has_dual_ranges = false;
     int const wpn_range = smart_hunt
         ? AttackerWeaponRangeLeptons(scan.attacker, scan.attacker_tclass, &has_dual_ranges) : 0;
+    bool const allow_cross_zone = smart_hunt && scan.check_zone && wpn_range > 0;
+    // Without a spiral bound, allow three cells for elevation before checking exact reach.
+    int const cross_2d_range = allow_cross_zone
+        ? (safe_range > 0 ? safe_range : std::min(wpn_range, INT32_MAX - 768) + 768) : 0;
+    int const building_range = std::min(cross_2d_range, INT32_MAX - 6 * 256) + 6 * 256;
+    auto within_cross_range = [&](const GroundFrameEntry &e) {
+        return !IsOutOfRange2DSafe(e.x, e.y, ax, ay, e.rtti == 6 ? building_range : cross_2d_range);
+    };
+    GroundZoneView zones{};
+    bool const direct_zone = scan.check_zone && zones.Load(scan.attacker_mzone);
+    if (smart_hunt && scan.check_zone && !direct_zone) return 0;
+    auto same_zone = [&](const GroundFrameEntry &e) -> bool {
+        if (!scan.check_zone) return true;
+        if (e.flags & 1u) return scan.QueryRetailZone(e.x, e.y) == scan.zone;
+        if (direct_zone) return zones.Lookup(e.x, e.y) == scan.zone;
+        return g_GroundCache.CachedZone(scan.attacker_mzone, e.index, e.x, e.y,
+            [&](int x, int y) { return scan.QueryRetailZone(x, y); }) == scan.zone;
+    };
     bool best_in_range = false;
     int best_locks = 0;
-    auto estimate = [&](const GroundFrameEntry &e) {
+    auto estimate = [&](const GroundFrameEntry &e, bool cross = false) {
         int dist_lep;
         if (std::abs(std::int64_t(e.x) - ax) < 16777216 && std::abs(std::int64_t(e.y) - ay) < 16777216) {
             float const dx = float(e.x - ax), dy = float(e.y - ay);
@@ -2138,15 +2223,15 @@ unsigned ScanGroundFrameImpl(SyringeRegisters &r, GroundScan &scan, Address vec,
         }
         int locks = g_TargetLocks.Count(self_house_id, e.object);
         if (e.object == old_tar && locks > 0) --locks;
-        return HuntCandidate{e.index, dist_lep, locks, AdjustThreatScoreUpperBound(dist_lep, wpn_range, locks, Spiral)};
+        // Elevation and building footprints can put a shot beyond nominal center-to-center range.
+        int const bound_range = cross ? std::max(wpn_range, dist_lep) : wpn_range;
+        return HuntCandidate{e.index, dist_lep, locks, AdjustThreatScoreUpperBound(dist_lep, bound_range, locks, Spiral)};
     };
 
     bool const shortlist = smart_hunt;
-    GroundZoneView zones{};
-    bool const direct_zone = scan.check_zone && zones.Load(scan.attacker_mzone);
-    if (shortlist && scan.check_zone && !direct_zone) return 0;
 
-    auto eligible = [&](const GroundFrameEntry &e) {
+    auto eligible = [&](const GroundFrameEntry &e, bool *out_cross = nullptr) {
+        if (out_cross) *out_cross = false;
         if (e.object == scan.attacker) return false;
         if constexpr (Spiral) {
             int const dx = std::abs((e.x >> 8) - cx), dy = std::abs((e.y >> 8) - cy);
@@ -2161,9 +2246,11 @@ unsigned ScanGroundFrameImpl(SyringeRegisters &r, GroundScan &scan, Address vec,
             if ((scan.method & 0x9000) != 0 && e.rtti != 6) return false;
         }
         if (scan.check_zone && (e.rtti == 1 || e.rtti == 15) && (e.flags & 1u) == 0) {
-            if (direct_zone) return zones.Lookup(e.x, e.y) == scan.zone;
-            return g_GroundCache.CachedZone(scan.attacker_mzone, e.index, e.x, e.y,
-                [&](int x, int y) { return scan.QueryRetailZone(x, y); }) == scan.zone;
+            if (same_zone(e)) return true;
+            if (!allow_cross_zone || !within_cross_range(e)) return false;
+            if (out_cross) *out_cross = true;
+        } else if (out_cross && e.rtti == 6 && allow_cross_zone && within_cross_range(e) && !same_zone(e)) {
+            *out_cross = true;
         }
         return true;
     };
@@ -2180,14 +2267,24 @@ unsigned ScanGroundFrameImpl(SyringeRegisters &r, GroundScan &scan, Address vec,
     GroundTileCache::Key key{};
     GroundTileCache::TopCollector top;
     auto score_candidate = [&](const GroundFrameEntry &e, const HuntCandidate &c, bool tile_hit = false) {
+        int eval_zone = scan.zone;
+        if (allow_cross_zone && !same_zone(e)) {
+            bool const can_reach = within_cross_range(e)
+                && Method<bool (__thiscall *)(Address, Address)>(scan.attacker, 0x3ACu)(scan.attacker, e.object);
+            if (!current(e)) return false;
+            if (can_reach) eval_zone = -1;
+            else if (e.rtti != 6 && (e.flags & 1u) == 0) return unchanged();
+        }
         int val = 0;
-        bool const accepted = scan.Evaluate(e.object, val);
+        bool const accepted = scan.EvaluateWithZone(e.object, val, eval_zone);
         if ((smart_hunt || tile_hit) && !current(e)) return false;
         if (accepted && (!smart_hunt || live(e.object))) {
             int target_wpn_range = wpn_range;
             if (smart_hunt) {
-                // The shortlist uses maximum reach, but each target must be in reach of its selected weapon.
-                if (has_dual_ranges) {
+                // A confirmed cross-shore shot always outranks pursuit.
+                if (eval_zone != scan.zone) {
+                    target_wpn_range = std::max(wpn_range, c.dist_lep);
+                } else if (has_dual_ranges) {
                     int const which = reinterpret_cast<int (__thiscall *)(Address, Address)>(0x006F3330u)(
                         scan.attacker, e.object);
                     Address const weapon = AttackerWeaponType(scan.attacker, which, g_GetWeaponDirect);
@@ -2223,9 +2320,11 @@ unsigned ScanGroundFrameImpl(SyringeRegisters &r, GroundScan &scan, Address vec,
             std::size_t n = 0;
             for (unsigned i = 0; i < hit->count; ++i) {
                 auto const *e = g_GroundCache.EntryAt(indices[i]);
-                if (!e || e->object != hit->targets[i] || !(owners & (1u << e->owner)) || !eligible(*e)) continue;
+                bool cross = false;
+                if (!e || e->object != hit->targets[i] || !(owners & (1u << e->owner))
+                    || !eligible(*e, &cross)) continue;
                 if (smart_hunt) {
-                    cached[n++] = estimate(*e);
+                    cached[n++] = estimate(*e, cross);
                     continue;
                 }
                 if (!current(*e)) {
@@ -2266,7 +2365,8 @@ unsigned ScanGroundFrameImpl(SyringeRegisters &r, GroundScan &scan, Address vec,
             return 0;
         }
         auto collect = [&](const GroundFrameEntry &e) {
-            if (eligible(e)) cands.push_back(estimate(e));
+            bool cross = false;
+            if (eligible(e, &cross)) cands.push_back(estimate(e, cross));
             return true;
         };
         if constexpr (Spiral) {

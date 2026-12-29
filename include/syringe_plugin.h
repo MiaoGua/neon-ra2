@@ -495,6 +495,14 @@ inline std::size_t EmitSpotLightTrampoline(std::uint8_t *dst, std::uint32_t dst_
     return 14;
 }
 
+inline std::array<std::uint8_t, 13> WakeTrampoline(std::uint32_t start, std::uint32_t end,
+                                                   std::uint32_t spawn, std::uint8_t interval) noexcept {
+    std::array<std::uint8_t, 13> code{0x56, 0x6A, interval, 0xE8, 0, 0, 0, 0, 0xE9};
+    syringe_detail::Store32(code.data() + 4, spawn - (start + 8u));
+    syringe_detail::Store32(code.data() + 9, end - (start + 13u));
+    return code;
+}
+
 inline std::int32_t ClampDist2DSq(std::int32_t dx, std::int32_t dy) noexcept {
     std::uint64_t const u = static_cast<std::uint64_t>(std::int64_t(dx) * dx)
         + static_cast<std::uint64_t>(std::int64_t(dy) * dy);
@@ -632,6 +640,7 @@ struct PluginSettings {
     bool enable_ai_unstuck_fix = false;
     bool enable_hunt_retention_fix = true;
     bool smart_hunt_targeting = true;
+    int wake_throttle = 1;
 
     bool EffectiveTargeting() const { return enable_combat && targeting; }
     bool EffectiveOwnerCheck() const { return EffectiveTargeting() && owner_check; }
@@ -710,6 +719,7 @@ struct RetailPaths {
     bool ai_unstuck_fix = false;
     bool hunt_retention_fix = false;
     bool smart_hunt_targeting = true;
+    int wake_throttle = 1;
 
     bool AnyParallel() const {
         return whole_loop || sidebar || dsurface_blit || xsurface_blit || xsurface_fill
@@ -740,7 +750,8 @@ struct RetailPaths {
             | (std::uint64_t(long_route_cache) << 40) | (std::uint64_t(threat_bounds_fix) << 41)
             | (std::uint64_t(fast_syringe_hooks) << 42) | (std::uint64_t(fast_regular_path) << 43)
             | (std::uint64_t(ai_unstuck_fix) << 44) | (std::uint64_t(hunt_retention_fix) << 45)
-            | (std::uint64_t(smart_hunt_targeting && ground_frame_cache) << 46);
+            | (std::uint64_t(smart_hunt_targeting && ground_frame_cache) << 46)
+            | (std::uint64_t(fast_syringe_hooks ? wake_throttle : 0) << 47);
     }
 };
 
@@ -949,6 +960,7 @@ RetailPaths InspectRetail(const PluginSettings &s, Hash hash, Word word) {
         && span(0x4FA2E7u, adjust_threat_hook) == 0xF7E21837u
         && span(adjust_threat_hook + 6, 0x4FA34Au) == 0xF2823C4Fu;
     p.fast_syringe_hooks = s.EffectiveFastSyringeHooks();
+    p.wake_throttle = p.fast_syringe_hooks ? std::clamp(s.wake_throttle, 0, 2) : 0;
     p.fast_regular_path = s.EffectiveFastRegularPath()
         && span(find_path_regular_hook + 7, 0x42A45Eu) == 0x883C7D39u
         && span(0x429830u, 0x429A8Au) == 0x4DF5A2EAu
@@ -4762,6 +4774,66 @@ public:
             }
         });
     }
+};
+
+inline int WakeEffectiveInterval(int base_interval, int active_anims) noexcept {
+    if (base_interval <= 0) return 1;
+    int const scale = active_anims < 256 ? 1 : active_anims < 512 ? 2 : active_anims < 1024 ? 3 : 4;
+    return static_cast<int>(std::min<std::int64_t>(std::int64_t(base_interval) * scale, INT32_MAX));
+}
+
+inline bool WakePhaseDue(int frame, std::uint32_t unit_key, int eff_interval) noexcept {
+    std::uint32_t const phase = (unit_key >> 4) * 2654435761u;
+    return (static_cast<std::uint32_t>(frame) + phase) % static_cast<std::uint32_t>(std::max(1, eff_interval)) == 0u;
+}
+
+inline bool WakeCoordOnScreen(int x, int y, int z, int tac_x, int tac_y, int view_w, int view_h) noexcept {
+    if (view_w <= 0 || view_h <= 0) return true;
+    auto const px = ((std::int64_t(x) - y) * 30) / 256 - tac_x;
+    auto const z_px = z > 0 ? (std::int64_t(z) * 105) / 1024 : 0;
+    auto const py = ((std::int64_t(x) + y) * 15) / 256 - z_px - tac_y;
+    return px >= -120 && px <= std::int64_t(view_w) + 120 && py >= -90 && py <= std::int64_t(view_h) + 90;
+}
+
+class WakeThrottleTable {
+public:
+    static constexpr unsigned Slots = 4096;
+    static constexpr int MaxSpawnsPerFrame = 24, CellCooldownFrames = 16, CoarseAnimThreshold = 384;
+
+    int LastFrame() const noexcept { return last_frame_; }
+
+    void Reset() noexcept {
+        if (entries_) std::fill_n(entries_.get(), Slots, Entry{});
+        last_frame_ = -1;
+        frame_spawns_ = 0;
+    }
+
+    bool TryClaim(int frame, int cell_x, int cell_y, int active_anims) noexcept {
+        if (frame != last_frame_) {
+            if (frame < last_frame_) Reset();
+            last_frame_ = frame;
+            frame_spawns_ = 0;
+        }
+        if (frame_spawns_ >= MaxSpawnsPerFrame) return false;
+        if (!entries_) {
+            entries_.reset(new (std::nothrow) Entry[Slots]);
+            if (!entries_) return false;
+        }
+        int const shift = active_anims >= CoarseAnimThreshold ? 1 : 0;
+        std::uint32_t const gx = static_cast<std::uint32_t>(cell_x >> shift) & 0x7FFFu;
+        std::uint32_t const gy = static_cast<std::uint32_t>(cell_y >> shift) & 0xFFFFu;
+        std::uint32_t const key = (gx << 16) | gy | (shift ? 0x80000000u : 0u);
+        auto &entry = entries_[((key * 2654435761u) >> 20) & (Slots - 1u)];
+        if (entry.key == key && std::int64_t(frame) - entry.frame < CellCooldownFrames) return false;
+        entry = {key, frame};
+        ++frame_spawns_;
+        return true;
+    }
+
+private:
+    struct Entry { std::uint32_t key = 0; int frame = -10000; };
+    std::unique_ptr<Entry[]> entries_;
+    int last_frame_ = -1, frame_spawns_ = 0;
 };
 
 class FxOverdrawLimiter {

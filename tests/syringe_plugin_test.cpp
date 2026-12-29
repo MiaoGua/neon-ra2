@@ -4508,6 +4508,73 @@ void BlitQueueTrimAndBands(bool known_bounds) {
     queue.EndPass();
 }
 
+void WakeThrottleTest() {
+    Require(PluginSettings{}.wake_throttle == 1 && RetailPaths{}.wake_throttle == 1, "smart wakes not the default");
+    Require(WakeEffectiveInterval(0, 1024) == 1 && WakeEffectiveInterval(-8, 256) == 1
+            && WakePhaseDue(17, 0x20u, 0), "invalid wake interval did not fall back to one frame");
+    for (int base : {8, 10}) {
+        Require(WakeEffectiveInterval(base, 0) == base && WakeEffectiveInterval(base, 255) == base
+                && WakeEffectiveInterval(base, 256) == base * 2 && WakeEffectiveInterval(base, 511) == base * 2
+                && WakeEffectiveInterval(base, 512) == base * 3 && WakeEffectiveInterval(base, 1023) == base * 3
+                && WakeEffectiveInterval(base, 1024) == base * 4 && WakeEffectiveInterval(base, 8192) == base * 4,
+                "wake density interval boundary changed");
+    }
+    Require(WakePhaseDue(39, 16u, 40) && !WakePhaseDue(0, 16u, 40) && WakePhaseDue(14, 32u, 40),
+            "wake phase lost unit alignment or 32-bit wrap");
+    for (int interval : {8, 10, 40}) {
+        std::array<int, 40> due{};
+        for (unsigned unit = 1; unit <= 2000; ++unit) {
+            int appearances = 0;
+            for (int frame = 0; frame < 40; ++frame) {
+                if (!WakePhaseDue(frame, unit * 16u, interval)) continue;
+                ++due[frame];
+                ++appearances;
+            }
+            Require(appearances == 40 / interval, "staggering changed the per-unit wake rate");
+        }
+        Require(std::ranges::min(due) >= 1600 / interval && std::ranges::max(due) <= 2400 / interval,
+                "wake phases left a gap or synchronized burst");
+    }
+    auto visible = [](int tx, int ty, int z = 0) {
+        return WakeCoordOnScreen(10 * 256, 2 * 256, z, tx, ty, 320, 200);
+    };
+    Require(visible(80, 80) && visible(360, 270) && visible(-200, -110), "padded viewport excluded a visible wake");
+    Require(!visible(361, 270) && !visible(360, 271) && !visible(-201, -110) && !visible(-200, -111),
+            "wake survived beyond the padded viewport");
+    Require(visible(0, 165, 1024) && !visible(0, 166, 1024) && visible(0, -215, 1024)
+            && !visible(0, -215, 0) && visible(0, -110, -1024), "wake height projection differs");
+    Require(WakeCoordOnScreen(0, 0, 0, 4000, 4000, 0, 480) && WakeCoordOnScreen(0, 0, 0, 4000, 4000, 640, -1),
+            "uninitialized viewport suppressed a wake");
+
+    static_assert(WakeThrottleTable::Slots == 4096 && sizeof(WakeThrottleTable) <= 32);
+    WakeThrottleTable table;
+    Require(table.TryClaim(100, 10, 12, 383) && !table.TryClaim(100, 10, 12, 0)
+            && table.TryClaim(100, 11, 13, 383) && !table.TryClaim(115, 10, 12, 383)
+            && table.TryClaim(116, 10, 12, 383), "wake cooldown did not expire at 16 frames");
+    Require(table.TryClaim(116, 20, 24, 384) && !table.TryClaim(116, 21, 25, 384)
+            && !table.TryClaim(117, 20, 25, 512) && !table.TryClaim(117, 21, 24, 1024)
+            && table.TryClaim(117, 22, 24, 384) && table.TryClaim(117, 20, 26, 384),
+            "coarse wake cooldown lost a 2x2 cell or crossed its edge");
+    Require(table.TryClaim(118, 0x8005, 7, 0) && table.TryClaim(118, 10, 14, 384),
+            "fine cell X collided with the coarse wake bit");
+    for (int i = 0; i < 24; ++i) Require(table.TryClaim(200, i, 0, 0), "wake cap applied before 24 spawns");
+    Require(!table.TryClaim(200, 24, 0, 0) && table.TryClaim(201, 24, 0, 0), "wake cap missed a frame boundary");
+    Require(table.TryClaim(1, 24, 0, 0) && table.TryClaim(1, 0, 0, 0), "frame rollback retained wake claims");
+    table.Reset();
+    Require(table.TryClaim(1, 24, 0, 0) && !table.TryClaim(1, 24, 0, 0), "reset retained or disabled wake cooldown");
+
+    constexpr std::uint32_t site = 0x0069FE4Au, resume = 0x0069FEF0u, target = 0x00123456u;
+    for (std::uint8_t interval : {8u, 10u}) {
+        auto const code = WakeTrampoline(site, resume, target, interval);
+        std::uint32_t call_disp, jump_disp;
+        std::memcpy(&call_disp, code.data() + 4, 4);
+        std::memcpy(&jump_disp, code.data() + 9, 4);
+        Require(code.size() == 13 && code[0] == 0x56 && code[1] == 0x6A && code[2] == interval
+                && code[3] == 0xE8 && site + 8u + call_disp == target && code[8] == 0xE9
+                && site + 13u + jump_disp == resume, "wake trampoline changed arguments or control flow");
+    }
+}
+
 void FxOverdrawLimits() {
     FxOverdrawLimiter limiter;
     limiter.BeginFrame();
@@ -5668,6 +5735,23 @@ constexpr Signature signatures[] = {
 };
 static_assert(std::size(signatures) == 75);
 
+constexpr std::uint64_t smart_wake_mask = 1ull << 47;
+struct WakeBlock { unsigned begin, end, hash; };
+constexpr WakeBlock wake_blocks[] = {
+    {0x004B079Du, 0x004B0828u, 0x8A20FDABu},
+    {0x00514A32u, 0x00514AC8u, 0x0CAD85FFu},
+    {0x0069FE4Au, 0x0069FEF0u, 0x93391B8Du}
+};
+
+void CheckWakeOverlap(unsigned addr, unsigned size, const char *label) {
+    for (auto const &block : wake_blocks) {
+        if (!size || addr >= block.end || std::uint64_t(addr) + size <= block.begin) continue;
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "%s at 0x%08X overlaps wake block 0x%08X", label, addr, block.begin);
+        throw std::runtime_error(msg);
+    }
+}
+
 struct Interval { unsigned begin, end; };
 constexpr Interval protected_sites[] = {
     {0x40F271, 0x40F276}, {0x429E9B, 0x42A460},
@@ -5707,15 +5791,27 @@ std::vector<unsigned> CheckExternalHookSection(const std::vector<char> &file, co
     std::vector<unsigned> addresses;
     for (unsigned n = 0; n < pe.FileHeader.NumberOfSections; ++n) {
         auto s = FileRecord<IMAGE_SECTION_HEADER>(file, table + n * sizeof(IMAGE_SECTION_HEADER));
-        if (std::memcmp(s.Name, ".syhks00", 8) != 0) continue;
+        bool const patches = std::memcmp(s.Name, ".patch", 6) == 0;
+        if (!patches && std::memcmp(s.Name, ".syhks00", 8) != 0) continue;
         unsigned const limit = std::min<unsigned>(s.Misc.VirtualSize, s.SizeOfRawData);
         Require(s.PointerToRawData <= file.size() && limit <= file.size() - s.PointerToRawData,
-                "truncated external .syhks00 section");
+                "truncated external hook or patch section");
+        if (patches) {
+            // Direct patch records carry a destination and byte count, with optional alignment between records.
+            for (unsigned off = 0; off + 8 <= limit; off += 4) {
+                auto const addr = FileRecord<std::uint32_t>(file, s.PointerToRawData + off);
+                if (addr < retail_image_base || addr >= retail_image_base + retail_min_image_size) continue;
+                auto const size = FileRecord<std::uint32_t>(file, s.PointerToRawData + off + 4);
+                CheckWakeOverlap(addr, size, label);
+            }
+            continue;
+        }
         for (unsigned off = 0; off + 16 <= limit; off += 16) {
             auto const addr = FileRecord<std::uint32_t>(file, s.PointerToRawData + off);
             auto const raw_size = FileRecord<std::uint32_t>(file, s.PointerToRawData + off + 4);
             if (!addr && !raw_size) continue;
             unsigned const span = std::max<unsigned>(raw_size, 5u);
+            CheckWakeOverlap(addr, span, label);
             for (const auto &our : signatures) {
                 if (our.address < addr + span && addr < our.address + our.size) {
                     char msg[160];
@@ -5766,7 +5862,13 @@ void VerifyExternalHookBufferSelfTest() {
     Require(CheckExternalHookSection(mock, "mock-adjacent").size() == 2, "adjacent infantry hooks collided");
     write_rec(0, 0x6D9427u, 9);
     Require(CheckExternalHookSection(mock, "mock-layer").size() == 2, "adjacent Ares object hook collided");
-    for (unsigned addr : {dsurface_blit_hook + 4u, infantry_draw_hook - 4u, infantry_draw_hook + 5u,
+    for (const auto &block : wake_blocks) {
+        write_rec(0, block.begin - 5, 5);
+        write_rec(1, block.end, 5);
+        Require(CheckExternalHookSection(mock, "mock-wake-adjacent").size() == 2, "adjacent wake hooks collided");
+    }
+    for (unsigned addr : {wake_blocks[0].begin - 4u, wake_blocks[1].begin + 40u, wake_blocks[2].end - 1u,
+                          dsurface_blit_hook + 4u, infantry_draw_hook - 4u, infantry_draw_hook + 5u,
                           find_path_regular_hook + 6u,
                           flush_object_layer_hook - 4u, fast_rgb_line_hook + 6u, radar_background_hook + 5u}) {
         write_rec(1, addr, 5);
@@ -5778,6 +5880,23 @@ void VerifyExternalHookBufferSelfTest() {
         }
         Require(caught, "colliding external .syhks00 was not rejected");
     }
+    nt.FileHeader.NumberOfSections = 2;
+    std::memcpy(mock.data() + 0x80, &nt, sizeof(nt));
+    std::memcpy(sec.Name, ".patch\0\0", 8);
+    sec.PointerToRawData = 0x300;
+    sec.Misc.VirtualSize = sec.SizeOfRawData = 12;
+    std::memcpy(mock.data() + 0x80 + sizeof(nt) + sizeof(sec), &sec, sizeof(sec));
+    write_rec(1, wake_blocks[2].end, 5);
+    write_rec(16, wake_blocks[0].begin - 7, 7);
+    Require(CheckExternalHookSection(mock, "mock-patch-adjacent").size() == 2, "adjacent direct patch collided");
+    write_rec(16, wake_blocks[0].begin - 7, 8);
+    bool caught = false;
+    try {
+        CheckExternalHookSection(mock, "mock-wake-patch");
+    } catch (const std::runtime_error &) {
+        caught = true;
+    }
+    Require(caught, "direct patch crossing the first byte of a wake block was not rejected");
 }
 
 std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
@@ -5956,7 +6075,7 @@ struct alignas(4) MockRetailTechno {
     static void *__fastcall WeaponSlot(void *, void *, int) { return &weapon; }
 };
 
-void RetailBenchmark(const fs::path &path) {
+void RetailBenchmark(const fs::path &path, const IMAGE_SECTION_HEADER &text) {
     auto image = LoadLibraryExW(path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
     Require(image != nullptr, "could not map the retail benchmark image");
     auto base = reinterpret_cast<std::uintptr_t>(image);
@@ -5966,6 +6085,28 @@ void RetailBenchmark(const fs::path &path) {
         std::memcpy(&value, bytes + (va - retail_image_base), sizeof(value));
         return value;
     };
+    for (const auto &block : wake_blocks) {
+        Require(Fnv1aSpan(bytes + (block.begin - retail_image_base), block.end - block.begin) == block.hash,
+                "retail movement wake block hash differs");
+    }
+    for (auto const &site : protected_sites) CheckWakeOverlap(site.begin, site.end - site.begin, "Ares/Phobos patch");
+    for (auto const &sig : signatures) CheckWakeOverlap(sig.address, sig.size, sig.name);
+    auto global_access = [&](unsigned address, bool write) {
+        auto const *code = bytes + text.VirtualAddress;
+        for (unsigned i = 2; i + 4 <= text.Misc.VirtualSize; ++i) {
+            if (word(retail_image_base + text.VirtualAddress + i) != address) continue;
+            auto const op = code[i - 2], modrm = code[i - 1];
+            if (modrm == (write ? 0xA3 : 0xA1)) return true;
+            if ((modrm & 0xC7u) != 0x05u) continue;
+            if (write ? (op == 0x89 || (op == 0xC7 && modrm == 0x05))
+                      : (op == 0x8B || op == 0x3B || op == 0x39 || (op == 0x83 && modrm == 0x3D))) return true;
+        }
+        return false;
+    };
+    Require(global_access(0x00887324u, true), "retail TacticalMap write missing");
+    Require(global_access(0x00B0CE30u, false) && global_access(0x00B0CE34u, false),
+            "retail TacticalDimensions width or height read missing");
+    Require(global_access(0x00A8E9B8u, false), "retail Anims ActiveCount read missing");
     Require(word(0x4CAC9Cu) == 0x008650BCu, "retail square root table address differs");
     constexpr std::uint8_t compare_sort_y[] = {
         0x56, 0x8B, 0xF1, 0x8B, 0x4C, 0x24, 0x08, 0x57, 0x8B, 0x01, 0xFF, 0x90, 0xB8, 0x00, 0x00, 0x00
@@ -6076,22 +6217,23 @@ void RetailBenchmark(const fs::path &path) {
             && hooked_paths.threat_bounds_fix && hooked_paths.fast_syringe_hooks && hooked_paths.fast_regular_path
             && !hooked_paths.ai_unstuck_fix && hooked_paths.hunt_retention_fix,
             "installed Syringe hook bytes invalidated InspectRetail split hashes");
-    Require(original_paths.Mask() == 0x6FFFFDFFFFFDull && original_paths.Mask() == hooked_paths.Mask(),
+    Require(original_paths.wake_throttle == 1 && original_paths.Mask() == (0x6FFFFDFFFFFDull | smart_wake_mask)
+            && original_paths.Mask() == hooked_paths.Mask(),
             "default retail feature mask changed after installing hooks");
     auto classic = defaults;
     classic.smart_hunt_targeting = false;
     auto const classic_paths = inspect_cfg(classic, 0);
-    Require(!classic_paths.smart_hunt_targeting && classic_paths.Mask() == 0x2FFFFDFFFFFDull,
+    Require(!classic_paths.smart_hunt_targeting && classic_paths.Mask() == (0x2FFFFDFFFFFDull | smart_wake_mask),
             "disabling Smart Hunt did not restore the previous feature mask");
     auto budgeted = defaults;
     budgeted.smooth_path_budget = true;
-    Require(inspect_cfg(budgeted, 0).Mask() == 0x6FFFFFFFFFFDull
-            && inspect_cfg(budgeted, 0, true).Mask() == 0x6FFFFFFFFFFDull,
+    Require(inspect_cfg(budgeted, 0).Mask() == (0x6FFFFFFFFFFDull | smart_wake_mask)
+            && inspect_cfg(budgeted, 0, true).Mask() == (0x6FFFFFFFFFFDull | smart_wake_mask),
             "enabled smooth path budget changed the wrong retail features");
     auto unstuck_cfg = defaults;
     unstuck_cfg.enable_ai_unstuck_fix = true;
     auto const unstuck_paths = inspect_cfg(unstuck_cfg, 0);
-    Require(unstuck_paths.ai_unstuck_fix && unstuck_paths.Mask() == 0x7FFFFDFFFFFDull
+    Require(unstuck_paths.ai_unstuck_fix && unstuck_paths.Mask() == (0x7FFFFDFFFFFDull | smart_wake_mask)
             && inspect_cfg(unstuck_cfg, 0, true).Mask() == unstuck_paths.Mask(),
             "enabled AI unstuck fix changed the wrong retail features");
     for (unsigned va : {0x5190DFu, infantry_draw_hook + 6u, 0x519291u})
@@ -6506,8 +6648,23 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         expected.fast_syringe_hooks = expected.fast_regular_path = true;
         expected.ai_unstuck_fix = false;
         expected.hunt_retention_fix = expected.smart_hunt_targeting = true;
-        Require(expected.Mask() == 0x6FFFFDFFFFFDull && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
+        Require(expected.Mask() == (0x6FFFFDFFFFFDull | smart_wake_mask) && inspect_mod(mapped_base, disk_bytes) == expected.Mask(),
                 "DLL MTSyringeInspectModule disabled retail gamemd.exe features");
+        auto check_wake = [&](const wchar_t *file, const wchar_t *section, const wchar_t *value, int mode) {
+            Require(WritePrivateProfileStringW(section, L"WakeThrottle", value, file) != FALSE, "wake INI write failed");
+            auto const mask = (expected.Mask() & ~smart_wake_mask) | (std::uint64_t(mode) << 47);
+            Require(inspect_mod(mapped_base, disk_bytes) == mask, "ReadSettings lost wake mode, precedence or clamp");
+        };
+        check_wake(L".\\RA2MO.INI", L"MultiThreading", L"0", 0);
+        check_wake(L".\\RA2MD.INI", L"MultiThreading", L"2", 2);
+        check_wake(L".\\RA2ModernMT.ini", L"MultiThreading", L"1", 1);
+        check_wake(L".\\RA2ModernMT.ini", L"RA2ModernMT", L"0", 0);
+        check_wake(L".\\RA2ModernMT.ini", L"RA2ModernMT", L"2", 2);
+        check_wake(L".\\RA2ModernMT.ini", L"RA2ModernMT", L"-7", 0);
+        check_wake(L".\\RA2ModernMT.ini", L"RA2ModernMT", L"99", 2);
+        fs::remove(L".\\RA2ModernMT.ini");
+        fs::remove(L".\\RA2MD.INI");
+        fs::remove(L".\\RA2MO.INI");
         for (const auto &ext : external_dlls) {
             Require(fs::exists(ext), "external Syringe plugin DLL not found");
             std::ifstream in(ext, std::ios::binary);
@@ -6551,7 +6708,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         check_gate(L"EnableFastWalkFix", 23);
         check_gate(L"EnableGroundFrameCache", 24, (1ull << 26) | (1ull << 27) | (1ull << 46));
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableSmoothPathBudget", L"true", L".\\RA2MD.INI") != FALSE
-                && inspect_mod(mapped_base, disk_bytes) == 0x6FFFFFFFFFFDull,
+                && inspect_mod(mapped_base, disk_bytes) == (0x6FFFFFFFFFFDull | smart_wake_mask),
                 "DLL MTSyringeInspectModule ignored the smooth path budget opt-in");
         fs::remove(L".\\RA2MD.INI");
         check_gate(L"EnableGroundSpiralFast", 26);
@@ -6570,16 +6727,16 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         check_gate(L"EnableFastHierPath", 39);
         check_gate(L"EnableLongRouteCache", 40);
         check_gate(L"EnableThreatBoundsFix", 41);
-        check_gate(L"EnableFastSyringeHooks", 42);
+        check_gate(L"EnableFastSyringeHooks", 42, smart_wake_mask);
         check_gate(L"EnableFastRegularPath", 43);
         Require(WritePrivateProfileStringW(L"MultiThreading", L"EnableAIUnstuckFix", L"true", L".\\RA2MD.INI") != FALSE
-                && inspect_mod(mapped_base, disk_bytes) == 0x7FFFFDFFFFFDull,
+                && inspect_mod(mapped_base, disk_bytes) == (0x7FFFFDFFFFFDull | smart_wake_mask),
                 "DLL MTSyringeInspectModule ignored the AI unstuck opt-in");
         fs::remove(L".\\RA2MD.INI");
         check_gate(L"EnableHuntRetentionFix", 45);
         check_gate(L"EnableSmartHuntTargeting", 46);
         Require(WritePrivateProfileStringW(L"RA2ModernMT", L"EnableSmartHuntTargeting", L"false", L".\\RA2ModernMT.ini")
-                && inspect_mod(mapped_base, disk_bytes) == 0x2FFFFDFFFFFDull,
+                && inspect_mod(mapped_base, disk_bytes) == (0x2FFFFDFFFFFDull | smart_wake_mask),
                 "RA2ModernMT.ini did not disable Smart Hunt independently");
         Require(WritePrivateProfileStringW(L"RA2ModernMT", L"EnableHuntRetentionFix", L"false", L".\\RA2ModernMT.ini")
                 && inspect_mod(mapped_base, disk_bytes) == (expected.Mask() & ~((1ull << 45) | (1ull << 46))),
@@ -6595,7 +6752,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
         FreeLibrary(mapped);
     }
     Require(FreeLibrary(handle) != FALSE, "DLL unload failed");
-    if (retail_text) RetailBenchmark(retail);
+    if (retail_text) RetailBenchmark(retail, *retail_text);
 }
 #endif
 }
@@ -6636,6 +6793,7 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         ParallelBlitQueueBitExact();
         BlitQueueTrimAndBands(false);
         BlitQueueTrimAndBands(true);
+        WakeThrottleTest();
         FxOverdrawLimits();
         RadarDirtyCells();
         VoxelSurfaceDirtyTrackerTest();
