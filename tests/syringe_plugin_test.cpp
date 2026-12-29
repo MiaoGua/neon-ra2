@@ -4560,6 +4560,31 @@ void BlitQueueTrimAndBands(bool known_bounds) {
     queue.EndPass();
 }
 
+void SmartHuntTrampolineTest() {
+    auto target = [](std::uint32_t start, const auto &code, unsigned next) {
+        std::uint32_t disp;
+        std::memcpy(&disp, code.data() + next - 4u, sizeof(disp));
+        return start + next + disp;
+    };
+    constexpr std::uint32_t land_site = 0x006F7D55u, pass = 0x006F7D88u, fail = 0x006F894Fu, check = 0x12345678u;
+    constexpr std::array<std::uint8_t, 20> land_bytes{
+        0x56, 0x57, 0xE8, 0x1C, 0xD9, 0xC4, 0x11, 0x84, 0xC0, 0x0F, 0x84, 0xEB, 0x0B, 0, 0, 0xE9, 0x1F, 0, 0, 0
+    };
+    static_assert(pass - land_site == 51u && land_bytes.size() <= pass - land_site);
+    auto const land = LandTargeting2Trampoline(land_site, pass, fail, check);
+    Require(land == land_bytes, "LandTargeting=2 trampoline bytes differ");
+    Require(target(land_site, land, 7) == check && target(land_site, land, 15) == fail
+            && target(land_site, land, 20) == pass, "LandTargeting=2 check or branch target differs");
+
+    constexpr std::uint32_t hunt_site = 0x004D54EEu, resume = 0x004D5582u, handler = 0x00123456u;
+    constexpr std::array<std::uint8_t, 11> hunt_bytes{0x56, 0xE8, 0x62, 0xDF, 0xC4, 0xFF, 0xE9, 0x89, 0, 0, 0};
+    static_assert(resume - hunt_site == 148u && hunt_bytes.size() <= resume - hunt_site);
+    auto const hunt = HuntNoTargetTrampoline(hunt_site, resume, handler);
+    Require(hunt == hunt_bytes, "Hunt no-target trampoline bytes differ");
+    Require(target(hunt_site, hunt, 6) == handler && target(hunt_site, hunt, 11) == resume,
+            "Hunt no-target handler or resume target differs");
+}
+
 void WakeThrottleTest() {
     Require(PluginSettings{}.wake_throttle == 1 && RetailPaths{}.wake_throttle == 1, "smart wakes not the default");
     static_assert(sizeof(WakeParticle) == 16 && sizeof(FastWakePool) <= 32 && FastWakePool::Capacity == 16384u);
@@ -5838,18 +5863,21 @@ constexpr Signature signatures[] = {
 static_assert(std::size(signatures) == 75);
 
 constexpr std::uint64_t smart_wake_mask = 1ull << 47;
-struct WakeBlock { unsigned begin, end, hash; };
-constexpr WakeBlock wake_blocks[] = {
+struct DirectBlock { unsigned begin, end, hash; };
+constexpr DirectBlock land_targeting2_block{0x006F7D55u, 0x006F7D88u, 0x44726479u};
+constexpr DirectBlock direct_blocks[] = {
     {0x004B079Du, 0x004B0828u, 0x8A20FDABu},
+    {0x004D54EEu, 0x004D5582u, 0x33C820D8u},
     {0x00514A32u, 0x00514AC8u, 0x0CAD85FFu},
-    {0x0069FE4Au, 0x0069FEF0u, 0x93391B8Du}
+    {0x0069FE4Au, 0x0069FEF0u, 0x93391B8Du},
+    land_targeting2_block
 };
 
-void CheckWakeOverlap(unsigned addr, unsigned size, const char *label) {
-    for (auto const &block : wake_blocks) {
+void CheckDirectBlockOverlap(unsigned addr, unsigned size, const char *label) {
+    for (auto const &block : direct_blocks) {
         if (!size || addr >= block.end || std::uint64_t(addr) + size <= block.begin) continue;
         char msg[160];
-        std::snprintf(msg, sizeof(msg), "%s at 0x%08X overlaps wake block 0x%08X", label, addr, block.begin);
+        std::snprintf(msg, sizeof(msg), "%s at 0x%08X overlaps direct patch block 0x%08X", label, addr, block.begin);
         throw std::runtime_error(msg);
     }
 }
@@ -5864,7 +5892,9 @@ constexpr Interval protected_sites[] = {
     {0x5F96B0, 0x5F96B6}, {0x5FACDF, 0x5FACE5},
     {0x6A6EB1, 0x6A6EB7}, {0x6A75B9, 0x6A75BF}, {0x6A7619, 0x6A761F},
     {0x6D9427, 0x6D9430},
-    {0x6F398E, 0x6F3994}, {0x6F7CA0, 0x6F8960},
+    {0x6F398E, 0x6F3994},
+    // These spans and the direct land-targeting block keep the entire scorer off limits to Syringe hooks.
+    {0x6F7CA0, land_targeting2_block.begin}, {land_targeting2_block.end, 0x6F8960},
     {0x6F8EE3, 0x6F8EE9}, {0x6F8F1F, 0x6F8F25}, {0x6F90F8, 0x6F90FE},
     {0x6F9039, 0x6F903E}, {0x6F9AF4, 0x6F9AFA}, {0x6F9B7E, 0x6F9B83}, {0x6F9BAE, 0x6F9BB8},
     {0x6F9C67, 0x6F9C6C}, {0x6F9CE9, 0x6F9CF3}, {0x6F9D13, 0x6F9D1A},
@@ -5904,7 +5934,7 @@ std::vector<unsigned> CheckExternalHookSection(const std::vector<char> &file, co
                 auto const addr = FileRecord<std::uint32_t>(file, s.PointerToRawData + off);
                 if (addr < retail_image_base || addr >= retail_image_base + retail_min_image_size) continue;
                 auto const size = FileRecord<std::uint32_t>(file, s.PointerToRawData + off + 4);
-                CheckWakeOverlap(addr, size, label);
+                CheckDirectBlockOverlap(addr, size, label);
             }
             continue;
         }
@@ -5913,7 +5943,7 @@ std::vector<unsigned> CheckExternalHookSection(const std::vector<char> &file, co
             auto const raw_size = FileRecord<std::uint32_t>(file, s.PointerToRawData + off + 4);
             if (!addr && !raw_size) continue;
             unsigned const span = std::max<unsigned>(raw_size, 5u);
-            CheckWakeOverlap(addr, span, label);
+            CheckDirectBlockOverlap(addr, span, label);
             for (const auto &our : signatures) {
                 if (our.address < addr + span && addr < our.address + our.size) {
                     char msg[160];
@@ -5964,23 +5994,28 @@ void VerifyExternalHookBufferSelfTest() {
     Require(CheckExternalHookSection(mock, "mock-adjacent").size() == 2, "adjacent infantry hooks collided");
     write_rec(0, 0x6D9427u, 9);
     Require(CheckExternalHookSection(mock, "mock-layer").size() == 2, "adjacent Ares object hook collided");
-    for (const auto &block : wake_blocks) {
-        write_rec(0, block.begin - 5, 5);
-        write_rec(1, block.end, 5);
-        Require(CheckExternalHookSection(mock, "mock-wake-adjacent").size() == 2, "adjacent wake hooks collided");
-    }
-    for (unsigned addr : {wake_blocks[0].begin - 4u, wake_blocks[1].begin + 40u, wake_blocks[2].end - 1u,
-                          dsurface_blit_hook + 4u, infantry_draw_hook - 4u, infantry_draw_hook + 5u,
-                          find_path_regular_hook + 6u,
-                          flush_object_layer_hook - 4u, fast_rgb_line_hook + 6u, radar_background_hook + 5u}) {
-        write_rec(1, addr, 5);
-        bool caught = false;
+    auto require_collision = [&](const char *message) {
         try {
             CheckExternalHookSection(mock, "mock-collide");
         } catch (const std::runtime_error &) {
-            caught = true;
+            return;
         }
-        Require(caught, "colliding external .syhks00 was not rejected");
+        throw std::runtime_error(message);
+    };
+    for (const auto &block : direct_blocks) {
+        write_rec(0, block.begin - 5, 5);
+        write_rec(1, block.end, 5);
+        Require(CheckExternalHookSection(mock, "mock-adjacent").size() == 2, "adjacent direct block hooks collided");
+        for (unsigned addr : {block.begin - 4u, block.begin + 40u, block.end - 1u}) {
+            write_rec(1, addr, 5);
+            require_collision("external .syhks00 overlapped a direct patch block");
+        }
+    }
+    for (unsigned addr : {dsurface_blit_hook + 4u, infantry_draw_hook - 4u, infantry_draw_hook + 5u,
+                          find_path_regular_hook + 6u,
+                          flush_object_layer_hook - 4u, fast_rgb_line_hook + 6u, radar_background_hook + 5u}) {
+        write_rec(1, addr, 5);
+        require_collision("colliding external .syhks00 was not rejected");
     }
     nt.FileHeader.NumberOfSections = 2;
     std::memcpy(mock.data() + 0x80, &nt, sizeof(nt));
@@ -5988,17 +6023,13 @@ void VerifyExternalHookBufferSelfTest() {
     sec.PointerToRawData = 0x300;
     sec.Misc.VirtualSize = sec.SizeOfRawData = 12;
     std::memcpy(mock.data() + 0x80 + sizeof(nt) + sizeof(sec), &sec, sizeof(sec));
-    write_rec(1, wake_blocks[2].end, 5);
-    write_rec(16, wake_blocks[0].begin - 7, 7);
-    Require(CheckExternalHookSection(mock, "mock-patch-adjacent").size() == 2, "adjacent direct patch collided");
-    write_rec(16, wake_blocks[0].begin - 7, 8);
-    bool caught = false;
-    try {
-        CheckExternalHookSection(mock, "mock-wake-patch");
-    } catch (const std::runtime_error &) {
-        caught = true;
+    for (auto const &block : direct_blocks) {
+        write_rec(1, block.end, 5);
+        write_rec(16, block.begin - 7, 7);
+        Require(CheckExternalHookSection(mock, "mock-patch-adjacent").size() == 2, "adjacent direct patch collided");
+        write_rec(16, block.begin - 7, 8);
+        require_collision("external .patch crossing the first byte of a direct block was not rejected");
     }
-    Require(caught, "direct patch crossing the first byte of a wake block was not rejected");
 }
 
 std::optional<IMAGE_SECTION_HEADER> RetailBytes(const fs::path &path) {
@@ -6187,12 +6218,17 @@ void RetailBenchmark(const fs::path &path, const IMAGE_SECTION_HEADER &text) {
         std::memcpy(&value, bytes + (va - retail_image_base), sizeof(value));
         return value;
     };
-    for (const auto &block : wake_blocks) {
+    unsigned previous_end = retail_image_base + text.VirtualAddress;
+    for (const auto &block : direct_blocks) {
+        Require(previous_end <= block.begin && block.begin < block.end
+                && block.end <= retail_image_base + text.VirtualAddress + text.Misc.VirtualSize,
+                "direct patch blocks overlap or fall outside retail .text");
         Require(Fnv1aSpan(bytes + (block.begin - retail_image_base), block.end - block.begin) == block.hash,
-                "retail movement wake block hash differs");
+                "retail direct patch block hash differs");
+        previous_end = block.end;
     }
-    for (auto const &site : protected_sites) CheckWakeOverlap(site.begin, site.end - site.begin, "Ares/Phobos patch");
-    for (auto const &sig : signatures) CheckWakeOverlap(sig.address, sig.size, sig.name);
+    for (auto const &site : protected_sites) CheckDirectBlockOverlap(site.begin, site.end - site.begin, "protected site");
+    for (auto const &sig : signatures) CheckDirectBlockOverlap(sig.address, sig.size, sig.name);
     auto global_access = [&](unsigned address, bool write) {
         auto const *code = bytes + text.VirtualAddress;
         for (unsigned i = 2; i + 4 <= text.Misc.VirtualSize; ++i) {
@@ -6234,7 +6270,14 @@ void RetailBenchmark(const fs::path &path, const IMAGE_SECTION_HEADER &text) {
     };
     Require(std::memcmp(bytes + (0x005F6220u - retail_image_base), compare_sort_y, sizeof(compare_sort_y)) == 0,
             "retail ObjectClass Sort_Y comparison opening bytes differ");
-    static_assert(MISSION_HUNT == 15 && MISSION_ATTACK == 1 && MISSION_GUARD_AREA == 11);
+    static_assert(MISSION_HUNT == 15 && MISSION_ATTACK == 1 && MISSION_MOVE == 2 && MISSION_GUARD_AREA == 11);
+    auto const *queue_begin = bytes + (0x004D5568u - retail_image_base);
+    auto const *queue_end = bytes + (0x004D5578u - retail_image_base);
+    constexpr std::uint8_t force[] = {0x6A, 1}, move[] = {0x6A, 2}, queue[] = {0xFF, 0x92, 0xE8, 1, 0, 0};
+    auto const *push_force = std::search(queue_begin, queue_end, std::begin(force), std::end(force));
+    auto const *push_move = std::search(push_force, queue_end, std::begin(move), std::end(move));
+    Require(std::search(push_move, queue_end, std::begin(queue), std::end(queue)) != queue_end,
+            "retail Hunt must queue a forced Move to the player base");
     static_assert(0xB9u == (unsigned(THREAT_RANGE) | THREAT_INFANTRY | THREAT_VEHICLES | THREAT_BUILDINGS | THREAT_BOATS));
     Require(word(0x007F61ACu) == 0x007414E0u, "UnitClass Approach_Target slot differs");
     Require(word(0x007EB594u) == 0x00522340u, "InfantryClass Approach_Target slot differs");
@@ -6692,6 +6735,7 @@ void Module(const fs::path &dll, const fs::path &retail, const std::vector<fs::p
                 auto const index = static_cast<std::size_t>(sig - signatures);
                 Require(!found.test(index), "duplicate hook");
                 found.set(index);
+                CheckDirectBlockOverlap(h.hook_addr, h.hook_size, sig->name);
                 for (auto v : protected_sites)
                     Require(h.hook_addr >= v.end || h.hook_addr + h.hook_size <= v.begin, "hook collision");
             } else {
@@ -6889,6 +6933,7 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         GroundFrameCacheSpatialTest();
         TargetLockTableTest();
         CrossZoneReachTest();
+        SmartHuntTrampolineTest();
         SmartHuntScoringTest();
         HuntShortlistTest();
         TileCacheSmartTest();

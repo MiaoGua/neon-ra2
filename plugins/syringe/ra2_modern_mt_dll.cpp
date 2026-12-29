@@ -291,6 +291,8 @@ static thread_local TargetLockTable g_TargetLocks;
 static thread_local GroundTileCache g_TileCache;
 static thread_local int g_TileCacheLastFrame = -1;
 static thread_local bool g_GroundBusy = false;
+static thread_local bool g_AllowLandTargeting2 = false;
+static bool g_LandTargeting2Patched = false;
 static thread_local ParallelBlitQueue g_BlitQueue;
 static thread_local VoxelSurfaceDirtyTracker g_VoxelDirty;
 static VoxelSurfacePendingLayers g_VoxelPending;
@@ -371,6 +373,12 @@ void FlushIfPointer(const unsigned char *ptr) {
 struct GroundScanGuard {
     GroundScanGuard() { g_GroundBusy = true; }
     ~GroundScanGuard() { g_GroundBusy = false; }
+};
+
+struct LandTargeting2Guard {
+    bool const previous;
+    explicit LandTargeting2Guard(bool allow) : previous(std::exchange(g_AllowLandTargeting2, allow)) {}
+    ~LandTargeting2Guard() { g_AllowLandTargeting2 = previous; }
 };
 
 void EnsureMultiCoreAffinity(bool enabled, bool final_pass) {
@@ -1284,6 +1292,17 @@ int __fastcall FastTeamRecruit(void *team_ptr, void *, int type_idx) {
 std::uint8_t __fastcall FastDriveStartOfMove(void *loco_ptr, void *, std::uint8_t *stop_proc,
                                              std::uint8_t retry, std::uint8_t force_straight);
 
+bool __stdcall FastCheckLandTargeting2(Address attacker, Address target) {
+    if (g_AllowLandTargeting2) return true;
+    Address const ttype = Method<QueryType>(attacker, 0x84u)(attacker);
+    if (ttype && Read<int>(ttype, 0x604u) == 2 && Method<bool (__thiscall *)(Address)>(target, 0x50u)(target)) {
+        Address const cell = Method<Address (__thiscall *)(Address)>(target, 0x1BCu)(target);
+        if (cell && Read<int>(cell, 0xECu) != 2) return false;
+    }
+    return true;
+}
+
+void __stdcall FastHuntNoTarget(Address foot);
 Address __fastcall FastUnitApproachTarget(Address self, void *, std::uint8_t force);
 Address __fastcall FastInfantryApproachTarget(Address self, void *, std::uint8_t force);
 std::uint8_t __fastcall FastObjectCompareSortY(Address self, void *, Address other);
@@ -1533,6 +1552,18 @@ void InstallDirectFastPaths(const RetailPaths &paths) {
                 PatchCallRel32(cs, 0x006F8960u, reinterpret_cast<Address>(&FastEvaluateCell));
         }
     }
+    if (paths.fast_syringe_hooks && paths.smart_hunt_targeting) {
+        if (IsExecCode(0x006F7D55u, 51u) && Fnv1aRanges({{0x006F7D55u, 0x006F7D88u}}) == 0x44726479u) {
+            auto const code = LandTargeting2Trampoline(0x006F7D55u, 0x006F7D88u, 0x006F894Fu,
+                                                       reinterpret_cast<Address>(&FastCheckLandTargeting2));
+            g_LandTargeting2Patched = PatchInlineCode(0x006F7D55u, code.data(), code.size());
+        }
+        if (IsExecCode(0x004D54EEu, 148u) && Fnv1aRanges({{0x004D54EEu, 0x004D5582u}}) == 0x33C820D8u) {
+            auto const code = HuntNoTargetTrampoline(0x004D54EEu, 0x004D5582u,
+                                                     reinterpret_cast<Address>(&FastHuntNoTarget));
+            PatchInlineCode(0x004D54EEu, code.data(), code.size());
+        }
+    }
     if (paths.smart_hunt_targeting && RetailTechnoVtablesIntact()) {
         PatchVtableSlot(kUnitVtable + 0x53Cu, 0x007414E0u, reinterpret_cast<Address>(&FastUnitApproachTarget));
         PatchVtableSlot(kInfantryVtable + 0x53Cu, 0x00522340u, reinterpret_cast<Address>(&FastInfantryApproachTarget));
@@ -1663,7 +1694,7 @@ bool BuildWakeRenderSpec(Address wake_type, WakeRenderSpec &spec) {
     if (!wake_type || Read<Address>(wake_type) != 0x007E3608u) return false;
     // Wakes with gameplay effects, sound, chaining or variable timing keep the retail lifecycle.
     int const raw_rate = Read<int>(wake_type, 0x2B0u);
-    if (raw_rate <= 0 || Read<double>(wake_type, 0x2A8u) != 0.0 || Read<int>(wake_type, 0x298u) != 0
+    if (raw_rate <= 0 || Read<double>(wake_type, 0x2A8u) != 0.0
         || Read<int>(wake_type, 0x2C4u) > 1 || Read<Address>(wake_type, 0x2C8u) != 0
         || Read<int>(wake_type, 0x2CCu) != -1 || Read<int>(wake_type, 0x2DCu) != 0
         || Read<int>(wake_type, 0x2E0u) != 0 || Read<int>(wake_type, 0x2E4u) != 0
@@ -1813,6 +1844,41 @@ void InstallWakeThrottlePatches() {
 
 bool IsHumanHouse(Address house) {
     return !house || reinterpret_cast<bool (__thiscall *)(Address)>(0x0050B730)(house);
+}
+
+void __stdcall FastHuntNoTarget(Address foot) {
+    using AssignDestination = void (__thiscall *)(Address, Address, std::uint8_t);
+    Address const house = Read<Address>(foot, 0x21Cu);
+    bool const normal_ai = house && !IsHumanHouse(house) && Read<int>(0x00A8B238u) == 0;
+    if (normal_ai) {
+        Address const player = Read<Address>(0x00A83D4Cu);
+        std::uint32_t const cell_val = Read<std::uint32_t>(0x008B3D88u);
+        std::uint32_t out_cell = cell_val;
+        if (player) {
+            using GetBaseCenter = std::uint32_t *(__thiscall *)(Address, std::uint32_t *);
+            reinterpret_cast<GetBaseCenter>(0x0050DEF0u)(player, &out_cell);
+        }
+        if (out_cell != cell_val) {
+            if (Address const sm = Read<Address>(foot, 0x2D8u))
+                reinterpret_cast<void (__thiscall *)(Address)>(0x006B0C80u)(sm);
+            Address const cell_ptr = reinterpret_cast<Address (__thiscall *)(Address, const std::uint32_t *)>(
+                0x005657A0u)(kMap, &out_cell);
+            Method<AssignDestination>(foot, 0x480u)(foot, cell_ptr, 1);
+            Method<void (__thiscall *)(Address, int, bool)>(foot, 0x1E8u)(foot, 2, true);
+            return;
+        }
+    }
+
+    if (OfflineAIGame() && Features().smart_hunt_targeting && !Read<Address>(foot, 0x2B4u)) {
+        auto const rtti = GroundRTTI(foot);
+        if (rtti == 1 || rtti == 15) {
+            if (Read<Address>(foot, 0x5A4u) || Read<Address>(foot, 0x5A0u))
+                Method<AssignDestination>(foot, 0x480u)(foot, 0, 1);
+            // The locomotor can still be moving after NavCom has cleared.
+            reinterpret_cast<bool (__thiscall *)(Address)>(0x004D55C0u)(foot);
+        }
+    }
+    if (!normal_ai) Method<void (__thiscall *)(Address)>(foot, 0x478u)(foot);
 }
 
 int FootHouseId(Address foot) {
@@ -2321,8 +2387,18 @@ unsigned ScanGroundFrameImpl(SyringeRegisters &r, GroundScan &scan, Address vec,
     if (smart_hunt && scan.check_zone && !direct_zone) return 0;
     int const approach_r_cells = allow_cross_zone
         ? std::clamp((wpn_range > 256 ? wpn_range - 192 : wpn_range) >> 8, 1, 16) : 0;
+    int const lt = scan.attacker_tclass ? Read<int>(scan.attacker_tclass, 0x604u) : 0;
+    Address w1 = 0;
+    if (smart_hunt && lt == 2 && g_LandTargeting2Patched) {
+        bool const direct = g_GetWeaponDirect && Method<Address>(scan.attacker, 0x3F8u) == 0x0070E140u;
+        w1 = AttackerWeaponType(scan.attacker, 1, direct);
+    }
+    int const r1 = WeaponRangeLeptons(w1);
+    bool const allow_lt2 = r1 > 0 && WeaponIsAntiGround(w1)
+        && (Read<int>(scan.attacker, 0x2F4u) != 2 || Read<int>(scan.attacker, 0xACu) == 15);
+    int const lt2_r_cells = allow_lt2 ? std::clamp((r1 > 256 ? r1 - 192 : r1) >> 8, 1, 16) : approach_r_cells;
     auto cross_zone_approachable = [&](const GroundFrameEntry &e) -> bool {
-        int const r = e.rtti == 6 ? std::min(approach_r_cells + 2, 18) : approach_r_cells;
+        int const r = lt2_r_cells + (e.rtti == 6 ? 2 : 0);
         return g_CrossZoneCache.Query(frame, e.index, scan.attacker_mzone, scan.zone, r, [&] {
             return HasZoneFiringCell(e.x >> 8, e.y >> 8, scan.zone, r,
                 [&](int px, int py) { return zones.LookupCell(px, py); });
@@ -2410,7 +2486,11 @@ unsigned ScanGroundFrameImpl(SyringeRegisters &r, GroundScan &scan, Address vec,
             } else if (e.rtti != 6 && (e.flags & 1u) == 0) return unchanged();
         }
         int val = 0;
-        bool const accepted = scan.EvaluateWithZone(e.object, val, eval_zone);
+        bool accepted;
+        {
+            LandTargeting2Guard guard(allow_lt2);
+            accepted = scan.EvaluateWithZone(e.object, val, eval_zone);
+        }
         if ((smart_hunt || tile_hit) && !current(e)) return false;
         if (accepted && (!smart_hunt || live(e.object))) {
             int target_wpn_range = wpn_range;

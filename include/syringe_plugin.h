@@ -503,6 +503,25 @@ inline std::array<std::uint8_t, 13> WakeTrampoline(std::uint32_t start, std::uin
     return code;
 }
 
+inline std::array<std::uint8_t, 20> LandTargeting2Trampoline(std::uint32_t start, std::uint32_t pass_va,
+                                                            std::uint32_t fail_va, std::uint32_t check_fn) noexcept {
+    std::array<std::uint8_t, 20> code{
+        0x56, 0x57, 0xE8, 0, 0, 0, 0, 0x84, 0xC0, 0x0F, 0x84, 0, 0, 0, 0, 0xE9
+    };
+    syringe_detail::Store32(code.data() + 3, check_fn - (start + 7u));
+    syringe_detail::Store32(code.data() + 11, fail_va - (start + 15u));
+    syringe_detail::Store32(code.data() + 16, pass_va - (start + 20u));
+    return code;
+}
+
+inline std::array<std::uint8_t, 11> HuntNoTargetTrampoline(std::uint32_t start, std::uint32_t resume_va,
+                                                          std::uint32_t handler_fn) noexcept {
+    std::array<std::uint8_t, 11> code{0x56, 0xE8, 0, 0, 0, 0, 0xE9};
+    syringe_detail::Store32(code.data() + 2, handler_fn - (start + 6u));
+    syringe_detail::Store32(code.data() + 7, resume_va - (start + 11u));
+    return code;
+}
+
 inline std::int32_t ClampDist2DSq(std::int32_t dx, std::int32_t dy) noexcept {
     std::uint64_t const u = static_cast<std::uint64_t>(std::int64_t(dx) * dx)
         + static_cast<std::uint64_t>(std::int64_t(dy) * dy);
