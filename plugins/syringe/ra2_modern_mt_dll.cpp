@@ -281,6 +281,7 @@ static thread_local LongRouteCache g_RouteCache;
 static thread_local AIUnstuckTracker g_AIUnstuck;
 static thread_local FootUnstuckTracker g_FootUnstuck;
 static thread_local GroundFrameCache g_GroundCache;
+static thread_local std::vector<HuntCandidate> g_HuntCandidates;
 static thread_local TargetLockTable g_TargetLocks;
 static thread_local GroundTileCache g_TileCache;
 static thread_local int g_TileCacheLastFrame = -1;
@@ -2054,16 +2055,16 @@ struct GroundScan {
     }
 };
 
-unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int frame, int count,
-                         int spiral_crange = -1) {
+template<bool Spiral>
+unsigned ScanGroundFrameImpl(SyringeRegisters &r, GroundScan &scan, Address vec, int frame, int count,
+                             int spiral_crange) {
     auto const relations = scan.Relations();
     if (!relations) return 0;
     bool const allows_friendly = scan.AllowsFriendly();
     auto const owners = relations->permitted & (allows_friendly ? ~0u : ~relations->allied);
-    bool const spiral = spiral_crange >= 0;
     int const ax = Read<int>(scan.attacker, 0x9Cu), ay = Read<int>(scan.attacker, 0xA0u);
-    int const cx = spiral ? Read<short>(r.ESP, 0x58) : ax >> 8;
-    int const cy = spiral ? Read<short>(r.ESP, 0x5A) : ay >> 8;
+    int const cx = Spiral ? Read<short>(r.ESP, 0x58) : ax >> 8;
+    int const cy = Spiral ? Read<short>(r.ESP, 0x5A) : ay >> 8;
     auto unchanged = [&] { return GroundScan::Count() == count && Read<Address>(technos, 4) == vec; };
     if (!unchanged()) {
         g_GroundCache.Invalidate();
@@ -2083,14 +2084,18 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
             if (old_tar) g_TargetLocks.Dec(self_house_id, old_tar);
             g_TargetLocks.Inc(self_house_id, scan.best.object);
         }
-        return spiral ? scan.Finish() : scan.Resume(r, count);
+        if constexpr (Spiral) return scan.Finish();
+        else return scan.Resume(r, count);
     };
-    int const safe_range = scan.range > 0 && (attacker_rtti == 1 || attacker_rtti == 15) ? scan.range
-        : (spiral && scan.range == 0 ? SafeSpiralRangeLeptons(scan.attacker, scan.attacker_tclass, attacker_rtti) : 0);
-    bool const check_buildings = spiral && (scan.mask & (1 << 6)) != 0 && (owners & g_GroundCache.BuildingOwners()) != 0;
-    int const unit_radius = safe_range > 0 ? std::min(spiral_crange - 1, (safe_range >> 8) + 1) : spiral_crange - 1;
-    int const box_radius = check_buildings ? spiral_crange + 6 : unit_radius;
-    if (spiral && !g_GroundCache.HasAnyInCellBox(owners, cx, cy, box_radius)) return finish();
+    [[maybe_unused]] int safe_range = 0, box_radius = 0;
+    if constexpr (Spiral) {
+        if (scan.range > 0 && (attacker_rtti == 1 || attacker_rtti == 15)) safe_range = scan.range;
+        else if (scan.range == 0) safe_range = SafeSpiralRangeLeptons(scan.attacker, scan.attacker_tclass, attacker_rtti);
+        bool const check_buildings = (scan.mask & (1 << 6)) != 0 && (owners & g_GroundCache.BuildingOwners()) != 0;
+        int const unit_radius = safe_range > 0 ? std::min(spiral_crange - 1, (safe_range >> 8) + 1) : spiral_crange - 1;
+        box_radius = check_buildings ? spiral_crange + 6 : unit_radius;
+        if (!g_GroundCache.HasAnyInCellBox(owners, cx, cy, box_radius)) return finish();
+    }
 
     int const wpn_range = smart_hunt ? AttackerWeaponRangeLeptons(scan.attacker, scan.attacker_tclass) : 0;
     bool best_in_range = false;
@@ -2099,14 +2104,14 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         int dist_lep;
         if (std::abs(std::int64_t(e.x) - ax) < 16777216 && std::abs(std::int64_t(e.y) - ay) < 16777216) {
             float const dx = float(e.x - ax), dy = float(e.y - ay);
-            dist_lep = static_cast<int>(std::sqrt(dx * dx + dy * dy));
+            dist_lep = _mm_cvttss_si32(_mm_sqrt_ss(_mm_set_ss(dx * dx + dy * dy)));
         } else {
             double const dx = double(e.x) - ax, dy = double(e.y) - ay;
             dist_lep = static_cast<int>(std::min(std::sqrt(dx * dx + dy * dy), double(INT32_MAX)));
         }
         int locks = g_TargetLocks.Count(self_house_id, e.object);
         if (e.object == old_tar && locks > 0) --locks;
-        return HuntCandidate{e.index, dist_lep, locks, AdjustThreatScoreUpperBound(dist_lep, wpn_range, locks, spiral)};
+        return HuntCandidate{e.index, dist_lep, locks, AdjustThreatScoreUpperBound(dist_lep, wpn_range, locks, Spiral)};
     };
 
     bool const shortlist = smart_hunt;
@@ -2116,7 +2121,7 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
 
     auto eligible = [&](const GroundFrameEntry &e) {
         if (e.object == scan.attacker) return false;
-        if (spiral) {
+        if constexpr (Spiral) {
             int const dx = std::abs((e.x >> 8) - cx), dy = std::abs((e.y >> 8) - cy);
             if (e.rtti == 1 || e.rtti == 15) {
                 if (dx >= spiral_crange || dy >= spiral_crange) return false;
@@ -2125,7 +2130,9 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         }
         if (scan.check_rtti && e.rtti && ((1u << e.rtti) & static_cast<unsigned>(scan.mask)) == 0) return false;
         if (scan.require_discovered && e.rtti != 2 && (e.flags & 2u) == 0) return false;
-        if (!spiral && (scan.method & 0x9000) != 0 && e.rtti != 6) return false;
+        if constexpr (!Spiral) {
+            if ((scan.method & 0x9000) != 0 && e.rtti != 6) return false;
+        }
         if (scan.check_zone && (e.rtti == 1 || e.rtti == 15) && (e.flags & 1u) == 0) {
             if (direct_zone) return zones.Lookup(e.x, e.y) == scan.zone;
             return g_GroundCache.CachedZone(scan.attacker_mzone, e.index, e.x, e.y,
@@ -2142,7 +2149,7 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
     };
 
     bool const use_tile = Features().ground_tile_cache && offline && scan.attacker_tclass
-        && !Read<unsigned char>(scan.attacker_tclass, 0x6B0) && (spiral || !scan.best.object);
+        && !Read<unsigned char>(scan.attacker_tclass, 0x6B0) && (Spiral || !scan.best.object);
     GroundTileCache::Key key{};
     GroundTileCache::TopCollector top;
     auto score_candidate = [&](const GroundFrameEntry &e, const HuntCandidate &c, bool tile_hit = false) {
@@ -2150,11 +2157,11 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         bool const accepted = scan.Evaluate(e.object, val);
         if ((smart_hunt || tile_hit) && !current(e)) return false;
         if (accepted && (!smart_hunt || live(e.object))) {
-            if (smart_hunt) val = AdjustThreatScoreForCrowding(val, c.dist_lep, wpn_range, c.locks, spiral);
+            if (smart_hunt) val = AdjustThreatScoreForCrowding(val, c.dist_lep, wpn_range, c.locks, Spiral);
             if (val > scan.best.score) {
                 scan.best = {e.object, val};
-                best_in_range = smart_hunt && HuntTargetInRange(c.dist_lep, wpn_range);
-                best_locks = c.locks;
+                if (tile_hit) best_in_range = smart_hunt && HuntTargetInRange(c.dist_lep, wpn_range);
+                if (Spiral || tile_hit) best_locks = c.locks;
             }
             if (use_tile && !tile_hit) top.Add(e.object, val, e.index);
         }
@@ -2167,10 +2174,10 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
     };
     if (use_tile) {
         if (static_cast<unsigned>(self_house_id) >= 32u) return 0;
-        int const tile_shift = spiral ? 2 : 3;
+        constexpr int tile_shift = Spiral ? 2 : 3;
         key = {self_house_id, scan.attacker_tclass, scan.method, scan.mask, scan.zone,
-               scan.range, cx >> tile_shift, cy >> tile_shift, scan.enemy_only, spiral};
-        auto const *hit = scan.best.object ? nullptr : g_TileCache.Find(key, frame, spiral ? 3 : 4);
+               scan.range, cx >> tile_shift, cy >> tile_shift, scan.enemy_only, Spiral};
+        auto const *hit = scan.best.object ? nullptr : g_TileCache.Find(key, frame, Spiral ? 3 : 4);
         if (hit) {
             auto const previous = scan.best;
             auto const &indices = g_TileCache.TargetIndices(key);
@@ -2213,7 +2220,7 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
     }
 
     if (shortlist) {
-        static thread_local std::vector<HuntCandidate> cands;
+        auto &cands = g_HuntCandidates;
         cands.clear();
         try {
             cands.reserve(count);
@@ -2224,16 +2231,16 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
             if (eligible(e)) cands.push_back(estimate(e));
             return true;
         };
-        if (spiral) {
+        if constexpr (Spiral) {
             if (!g_GroundCache.VisitCellBox(owners, cx, cy, box_radius, collect)) return 0;
-        } else if (g_GroundCache.VisitHousesOrdered(owners, collect) < 0) return 0;
+        } else if (!g_GroundCache.VisitHousesUnordered(owners, collect)) return 0;
         if (!unchanged()) {
             g_GroundCache.Invalidate();
             return 0;
         }
         if (cands.empty()) return finish();
-        if (!VisitHuntShortlist(cands, scan.best.score, best_locks, use_tile ? &top : nullptr, evaluate,
-                                spiral ? 32u : 64u, spiral, spiral ? 8u : 16u)) {
+        if (!VisitHuntShortlistSpecialized<Spiral>(cands, scan.best.score, best_locks, use_tile ? &top : nullptr,
+                                                   evaluate)) {
             // Reordered scoring has no contiguous prefix to resume after a vector change.
             g_GroundCache.Invalidate();
             return 0;
@@ -2253,8 +2260,8 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         if (next < 0) return 0;
         if (mutated || !unchanged()) {
             g_GroundCache.Invalidate();
-            if (spiral) return 0;
-            return scan.Resume(r, next - static_cast<int>(resume_current));
+            if constexpr (Spiral) return 0;
+            else return scan.Resume(r, next - static_cast<int>(resume_current));
         }
     }
     if (use_tile && top.count) g_TileCache.Store(key, frame, top);
@@ -4306,7 +4313,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTGroundSpiralSkip(SyringeRegi
     if (!vec) return 0;
     int zero_coord[3]{};
     GroundScan scan(*r, tclass, reinterpret_cast<Address>(zero_coord));
-    return ScanGroundFrame(*r, scan, vec, frame, count, crange);
+    return ScanGroundFrameImpl<true>(*r, scan, vec, frame, count, crange);
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTGroundScan(SyringeRegisters *r) {
@@ -4324,7 +4331,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTGroundScan(SyringeRegisters 
     if (features.ground_frame_cache) {
         int const frame = Read<int>(0x00A8ED84);
         Address const vec = EnsureGroundFrameCache(frame, count, workers);
-        if (vec) return ScanGroundFrame(*r, scan, vec, frame, count);
+        if (vec) return ScanGroundFrameImpl<false>(*r, scan, vec, frame, count, -1);
         if (!Read<Address>(technos, 4) || GroundScan::Count() != count) return 0;
     }
     static thread_local GroundIndex snapshot;

@@ -2259,11 +2259,24 @@ void GroundFrameCacheSpatialTest() {
     };
     auto reject = [](const GroundFrameEntry &) { return false; };
     Require(!cache.VisitCellBox(0, 0, 0, -1, reject), "unbuilt spatial cache accepted a query");
+    Require(!cache.VisitHousesUnordered(0, reject), "unbuilt cache accepted an unordered visit");
     Require(cache.BuildingOwners() == 0 && cache.MinZLowerBound() == INT32_MIN, "cold cache exposed ground bounds");
     Require(build(1, static_cast<int>(std::size(entries))), "spatial cache build failed");
     Require(cache.BuildingOwners() == ((1u << 31) | (1u << 5)) && cache.MinZLowerBound() == -192,
             "ground bounds missed a building owner, lost signed height or included an invalid entry");
     constexpr unsigned mask = (1u << 1) | (1u << 5);
+    for (unsigned owners : {0u, 1u, 1u << 31, mask, mask | (1u << 30), ~0u}) {
+        std::vector<const GroundFrameEntry *> ordered, flat;
+        Require(cache.VisitHousesOrdered(owners, [&](const GroundFrameEntry &e) {
+            ordered.push_back(&e);
+            return true;
+        }) == static_cast<int>(std::size(entries)), "ordered house scan stopped early");
+        Require(cache.VisitHousesUnordered(owners, [&](const GroundFrameEntry &e) {
+            flat.push_back(&e);
+            return true;
+        }) && std::ranges::is_permutation(flat, ordered), "flat house scan missed, duplicated or added entries");
+        if (!owners) Require(flat.empty(), "empty house mask visited a target");
+    }
     Require(box(~0u, 8, 8, 0) == std::vector<int>{2, 3, 6}, "single tile lost its edges or Technos order");
     Require(box(mask, 15, 15, 1) == std::vector<int>{2, 6, 0, 9, 5},
             "multi-house box missed a tile, included another owner or reordered entries");
@@ -2279,13 +2292,23 @@ void GroundFrameCacheSpatialTest() {
         stopped.push_back(e.index);
         return stopped.size() < 3;
     }) && stopped == std::vector<int>{2, 6, 0}, "spatial query ignored early abort");
+    stopped.clear();
+    auto stop_fourth = [&](const GroundFrameEntry &e) {
+        stopped.push_back(e.index);
+        return stopped.size() < 4;
+    };
+    Require(!cache.VisitHousesUnordered(mask, stop_fourth) && stopped == std::vector<int>{0, 6, 10, 2},
+            "flat scan merged house vectors or ignored an early abort");
+    stopped.clear();
     cache.Invalidate();
+    Require(!cache.VisitHousesUnordered(mask, stop_fourth) && stopped.empty(), "invalidated cache exposed house entries");
     Require(!cache.VisitCellBox(mask, 16, 8, 0, reject), "invalidated spatial cache accepted a query");
     Require(cache.BuildingOwners() == 0 && cache.MinZLowerBound() == INT32_MIN, "invalid cache exposed stale bounds");
     Require(build(2, 1) && box(~0u, 128, 128, 128) == std::vector<int>{0}, "spatial cache retained stale tiles");
     Require(cache.BuildingOwners() == 0 && cache.MinZLowerBound() == 192, "rebuilt cache retained old ground bounds");
     Require(build(3, 0) && cache.BuildingOwners() == 0 && cache.MinZLowerBound() == 0,
             "empty ground frame retained a building or elevation");
+    Require(cache.VisitHousesUnordered(~0u, reject), "empty ground frame retained a house entry");
 }
 
 void TargetLockTableTest() {
@@ -2332,6 +2355,20 @@ void TargetLockTableTest() {
 void SmartHuntScoringTest() {
     constexpr int range = 4 * 256;
     auto const score = AdjustThreatScoreForCrowding;
+    auto reference = [](int retail, int dist, int weapon, int locks, bool spiral) {
+        if (retail <= 0) return retail;
+        std::int64_t const diff = std::int64_t(dist) - weapon;
+        bool const firing = weapon > 0 && diff <= 128;
+        std::int64_t value = std::clamp(retail, 1000, 250000);
+        if (firing) value *= 4;
+        else if (!spiral) {
+            auto const cells = std::max<std::int64_t>(0, diff) / 256;
+            value = value * 8 / (8 + cells * 4);
+        }
+        std::int64_t const cap = firing || spiral ? 6 : 4;
+        if (locks > cap) value = value * cap / (cap + (locks - cap) * 2);
+        return static_cast<int>((firing ? 1000000 : 0) + std::clamp<std::int64_t>(value, 1, firing ? 1000000 : 250000));
+    };
     Require(score(1, 0, 0, 0, false) == 1000, "zero weapon range qualified for a firing bonus");
     Require(score(1, range + 255, range, 4, false) == 1000
             && score(1, range + 256, range, 4, false) == 666,
@@ -2349,13 +2386,26 @@ void SmartHuntScoringTest() {
             && score(200000, range + 20 * 256, range, 7, true) == 150000,
             "spiral applied distance decay or failed to taper after six locks");
     for (bool spiral : {false, true}) {
-        for (int weapon : {0, range, INT32_MAX}) {
-            for (int dist : {0, range + 128, range + 129, range + 256, 85 * 256, INT32_MAX}) {
-                for (int locks : {0, 4, 5, 6, 7, 1000, INT32_MAX}) {
+        for (int weapon : {INT32_MIN, -1, 0, 1, range, INT32_MAX - 129, INT32_MAX - 128, INT32_MAX}) {
+            for (int dist : {INT32_MIN, INT32_MIN + 255, INT32_MIN + 256, -1, 0, 1, 255, 256, 257,
+                             range + 128, range + 129, range + 255, range + 256, 85 * 256,
+                             499999 * 256, 500000 * 256, 500001 * 256, INT32_MAX}) {
+                for (int locks : {INT32_MIN, -1, 0, 4, 5, 6, 7, 1000, 749999, 750000, 750003, 750004, 750005,
+                                  750006, 750007, 2999999, 3000000, 3000005, 3000006, 3000007, INT32_MAX}) {
                     int const bound = AdjustThreatScoreUpperBound(dist, weapon, locks, spiral);
                     Require(bound == score(250000, dist, weapon, locks, spiral), "loose threat upper bound");
-                    for (int val : {INT32_MIN, -1, 0, 1, 1000, 32768, 249999, 250000, INT32_MAX})
-                        Require(bound >= score(val, dist, weapon, locks, spiral), "threat exceeded upper bound");
+                    for (int val : {INT32_MIN, -1, 0, 1, 999, 1000, 1001, 32768, 249999, 250000, 250001, INT32_MAX}) {
+                        int const actual = score(val, dist, weapon, locks, spiral);
+                        int const expected = reference(val, dist, weapon, locks, spiral);
+                        if (actual != expected) {
+                            char message[160];
+                            std::snprintf(message, sizeof(message),
+                                "Hunt val=%d dist=%d weapon=%d locks=%d spiral=%d got=%d expected=%d",
+                                val, dist, weapon, locks, int(spiral), actual, expected);
+                            throw std::runtime_error(message);
+                        }
+                        Require(bound >= actual, "threat exceeded upper bound");
+                    }
                 }
             }
         }
@@ -2478,6 +2528,42 @@ void HuntShortlistTest() {
         check_spiral(tile, 6, 31, 32, 1004000);
         check_spiral(tile, 6, 32, 33, 2000000);
         check_spiral(tile, 7, 0, 32, 1003000);
+    }
+
+    auto check_fixed = [&](bool spiral, bool tile, int locks, int rejected, int strong_from,
+                           int expected_calls, int expected_winner) {
+        int const limit = spiral ? 32 : 64;
+        cands.clear();
+        for (int i = limit; i >= 0; --i)
+            cands.push_back({i, range, locks, AdjustThreatScoreUpperBound(range, range, locks, spiral)});
+        GroundTileCache::TopCollector top;
+        BestTarget<int> best{-1, 0};
+        int calls = 0, best_locks = 0;
+        auto visit = [&](const HuntCandidate &c) {
+            Require(c.index == calls++, "fixed shortlist lost index tie order");
+            if (c.index < rejected) return true;
+            int const retail = c.index >= strong_from ? 250000 : 1;
+            int const value = AdjustThreatScoreForCrowding(retail, c.dist_lep, range, c.locks, spiral);
+            if (value > best.score) {
+                best = {c.index, value};
+                best_locks = c.locks;
+            }
+            if (tile) top.Add(c.index + 1, value, c.index);
+            return true;
+        };
+        bool const ok = spiral
+            ? VisitHuntShortlistSpecialized<true>(cands, best.score, best_locks, tile ? &top : nullptr, visit)
+            : VisitHuntShortlistSpecialized<false>(cands, best.score, best_locks, tile ? &top : nullptr, visit);
+        Require(ok && calls == expected_calls && best.object == expected_winner
+                && (!tile || top.indices[0] == expected_winner), "fixed shortlist changed the winner or visit count");
+    };
+    for (bool tile : {false, true}) {
+        check_fixed(false, tile, 6, 0, 64, 65, 64);
+        check_fixed(false, tile, 6, 0, 0, tile ? 16 : 1, 0);
+        check_fixed(true, tile, 6, 0, 0, tile ? 8 : 1, 0);
+        check_fixed(true, tile, 6, 5, 32, tile ? 13 : 12, 5);
+        check_fixed(true, tile, 7, 0, 32, 32, 0);
+        check_fixed(true, tile, 6, 32, 32, 33, 32);
     }
 
     cands.clear();

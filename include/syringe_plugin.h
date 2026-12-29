@@ -2680,6 +2680,19 @@ public:
     }
 
     template<class Visit>
+    bool VisitHousesUnordered(std::uint32_t owner_mask, Visit visit) const {
+        if (!valid_) return false;
+        if (grid_) owner_mask &= grid_->active_owners;
+        for (; owner_mask; owner_mask &= owner_mask - 1) {
+            int const h = std::countr_zero(owner_mask);
+            for (auto const &e : by_house_[h]) {
+                if (!visit(e)) return false;
+            }
+        }
+        return true;
+    }
+
+    template<class Visit>
     int VisitHousesOrdered(std::uint32_t owner_mask, Visit visit) const {
         if (!valid_) return -1;
         struct Cursor { const GroundFrameEntry *current, *end; };
@@ -2768,29 +2781,47 @@ inline bool HuntTargetInRange(int dist_leptons, int weapon_range_leptons) noexce
     return weapon_range_leptons > 0 && dist_leptons <= std::int64_t(weapon_range_leptons) + 128;
 }
 
-inline int AdjustThreatScoreForCrowding(int retail_val, int dist_leptons, int weapon_range_leptons,
-                                        int lock_count, bool spiral) noexcept {
+#ifdef _MSC_VER
+__forceinline
+#else
+inline
+#endif
+int AdjustThreatScoreForCrowding(int retail_val, int dist_leptons, int weapon_range_leptons,
+                                 int lock_count, bool spiral) noexcept {
     if (retail_val <= 0) return retail_val;
-    bool const in_range = HuntTargetInRange(dist_leptons, weapon_range_leptons);
-    std::int64_t const base = std::clamp(retail_val, 1000, 250000);
-    if (in_range) {
-        std::int64_t bonus = base * 4;
-        constexpr int cap = 6;
-        if (lock_count > cap) bonus = bonus * cap / (cap + (std::int64_t(lock_count) - cap) * 2);
-        return static_cast<int>(1000000 + std::clamp<std::int64_t>(bonus, 1, 1000000));
+    auto const base = static_cast<std::uint32_t>(std::clamp(retail_val, 1000, 250000));
+    // At each saturation threshold even the largest numerator yields a quotient of zero.
+    if (HuntTargetInRange(dist_leptons, weapon_range_leptons)) {
+        std::uint32_t bonus = base * 4u;
+        if (lock_count > 6) {
+            auto const extra = std::uint32_t(lock_count) - 6u;
+            bonus = extra >= 3000000u ? 1u : (bonus * 6u) / (6u + extra * 2u);
+        }
+        return static_cast<int>(1000000u + std::max(1u, bonus));
     }
-    std::int64_t score = base;
+    std::uint32_t score = base;
     if (!spiral) {
-        auto const excess_cells = std::max<std::int64_t>(0, (std::int64_t(dist_leptons) - weapon_range_leptons) >> 8);
-        score = score * 8 / (8 + excess_cells * 4);
+        auto const diff = std::int64_t(dist_leptons) - weapon_range_leptons;
+        if (diff >= 256) {
+            auto const excess = static_cast<std::uint32_t>(std::min<std::int64_t>(diff >> 8, 500000));
+            score = (score * 8u) / (8u + excess * 4u);
+        }
     }
-    int const cap = spiral ? 6 : 4;
-    if (lock_count > cap) score = score * cap / (cap + (std::int64_t(lock_count) - cap) * 2);
-    return static_cast<int>(std::clamp<std::int64_t>(score, 1, 250000));
+    std::uint32_t const cap = spiral ? 6u : 4u;
+    if (lock_count > static_cast<int>(cap)) {
+        auto const extra = std::uint32_t(lock_count) - cap;
+        score = extra >= 750000u ? 0u : (score * cap) / (cap + extra * 2u);
+    }
+    return static_cast<int>(std::max(1u, score));
 }
 
-inline int AdjustThreatScoreUpperBound(int dist_leptons, int weapon_range_leptons, int lock_count,
-                                       bool spiral) noexcept {
+#ifdef _MSC_VER
+__forceinline
+#else
+inline
+#endif
+int AdjustThreatScoreUpperBound(int dist_leptons, int weapon_range_leptons, int lock_count,
+                                bool spiral) noexcept {
     return AdjustThreatScoreForCrowding(250000, dist_leptons, weapon_range_leptons, lock_count, spiral);
 }
 
@@ -2819,6 +2850,12 @@ public:
         std::array<std::uintptr_t, TopK> targets{};
         std::array<int, TopK> scores{};
         std::array<int, TopK> indices{};
+
+        template<std::size_t Goal>
+        int CutoffFixed() const noexcept {
+            static_assert(Goal >= 1 && Goal <= TopK);
+            return count < Goal ? 0 : scores[Goal - 1];
+        }
 
         int CutoffAt(std::size_t goal) const noexcept {
             return count < goal || !goal ? 0 : scores[std::min(goal, TopK) - 1];
@@ -2920,6 +2957,37 @@ bool VisitTileCacheSmart(std::span<HuntCandidate> cands, const int &best_score, 
         if (in_range && cands[i].max_possible <= best_score) break;
         if (!visit(cands[i])) return false;
         if (i + 1 >= limit && best_score > previous_score && best_locks <= 6) break;
+    }
+    return true;
+}
+
+template<bool Spiral, std::size_t Limit = Spiral ? 32u : 64u, std::size_t MinTile = Spiral ? 8u : 16u, class Visit>
+bool VisitHuntShortlistSpecialized(std::vector<HuntCandidate> &cands, const int &best_score, const int &best_locks,
+                                   const GroundTileCache::TopCollector *top, Visit visit) {
+    auto cutoff = [&] { return top ? std::min(best_score, top->CutoffFixed<MinTile>()) : best_score; };
+    auto const split = cands.begin() + std::min(Limit, cands.size());
+    if constexpr (Limit != 0) {
+        if (split != cands.end()) std::nth_element(cands.begin(), split, cands.end(), higher_hunt_bound);
+        std::sort(cands.begin(), split, higher_hunt_bound);
+        for (auto it = cands.begin(); it != split; ++it) {
+            if (it->max_possible <= cutoff()) return true;
+            if (!visit(*it)) return false;
+            if constexpr (Spiral) {
+                if (it - cands.begin() + 1 >= 12 && best_score > 1000000 && best_locks <= 6
+                    && (!top || top->count >= MinTile)) return true;
+            }
+        }
+        if (split == cands.end()) return true;
+        if constexpr (Spiral) {
+            if (best_score > 1000000) return true;
+        }
+        if (!top || top->count >= MinTile) {
+            int const tail_bound = cands[Limit - 1].max_possible;
+            if (best_score >= tail_bound || (tail_bound <= 250000 && best_score > 0)) return true;
+        }
+    }
+    for (auto it = split; it != cands.end(); ++it) {
+        if (it->max_possible > cutoff() && !visit(*it)) return false;
     }
     return true;
 }
