@@ -2495,6 +2495,7 @@ struct GroundFrameEntry {
     std::uintptr_t object;
     int x, y;
     std::uint8_t owner, rtti, flags;
+    std::int8_t z_bucket = 0;
 };
 
 class GroundFrameCache {
@@ -2508,6 +2509,8 @@ class GroundFrameCache {
         std::array<std::uint32_t, 1025> tile_offsets_{};
         std::vector<GroundFrameEntry> by_tile_;
         std::uint32_t active_owners = 0;
+        std::uint32_t building_owners = 0;
+        int min_z_bucket = 127;
     };
     std::unique_ptr<TileGrid> grid_;
     mutable std::array<std::vector<std::int16_t>, 12> zone_cache_;
@@ -2533,6 +2536,8 @@ class GroundFrameCache {
 
 public:
     bool ValidForFrame(int frame) const noexcept { return valid_ && cached_frame_ == frame; }
+    std::uint32_t BuildingOwners() const noexcept { return valid_ && grid_ ? grid_->building_owners : 0u; }
+    int MinZLowerBound() const noexcept { return valid_ && grid_ ? (grid_->min_z_bucket << 6) : INT32_MIN; }
 
     bool Matches(int frame, int count, std::uintptr_t vec, std::uintptr_t first,
                  std::uintptr_t mid, std::uintptr_t last) const {
@@ -2584,15 +2589,21 @@ public:
             auto &offsets = grid.tile_offsets_;
             grid.tile_mask_.fill({});
             grid.active_owners = 0;
+            grid.building_owners = 0;
+            grid.min_z_bucket = 127;
             offsets.fill(0);
             for (auto const &entry : scratch_) {
                 if (entry.index < 0) continue;
                 by_house_[entry.owner].push_back(entry);
                 int const tile = TileId(entry);
-                grid.active_owners |= 1u << entry.owner;
+                auto const owner_bit = 1u << entry.owner;
+                grid.active_owners |= owner_bit;
+                if (entry.rtti == 6) grid.building_owners |= owner_bit;
+                grid.min_z_bucket = std::min<int>(grid.min_z_bucket, entry.z_bucket);
                 grid.tile_mask_[entry.owner][tile >> 6] |= UINT64_C(1) << (tile & 63);
                 ++offsets[tile];
             }
+            if (!grid.active_owners) grid.min_z_bucket = 0;
             for (std::size_t i = 1; i < offsets.size(); ++i) offsets[i] += offsets[i - 1];
             grid.by_tile_.resize(offsets.back());
             // Filling from each tile's end preserves Technos order and leaves its start offset.
@@ -2809,7 +2820,10 @@ public:
         std::array<int, TopK> scores{};
         std::array<int, TopK> indices{};
 
-        int Cutoff() const noexcept { return count < TopK ? 0 : scores.back(); }
+        int CutoffAt(std::size_t goal) const noexcept {
+            return count < goal || !goal ? 0 : scores[std::min(goal, TopK) - 1];
+        }
+        int Cutoff() const noexcept { return CutoffAt(TopK); }
 
         void Add(std::uintptr_t target, int score, int index = -1) {
             if (!target || (count == targets.size() && score <= scores.back())) return;
@@ -2911,27 +2925,39 @@ bool VisitTileCacheSmart(std::span<HuntCandidate> cands, const int &best_score, 
 }
 
 template<class Visit>
-bool VisitHuntShortlist(std::vector<HuntCandidate> &cands, const int &best_score,
+bool VisitHuntShortlist(std::vector<HuntCandidate> &cands, const int &best_score, const int &best_locks,
                         const GroundTileCache::TopCollector *top, Visit visit,
-                        std::size_t limit = 64, bool cap_in_range_tail = false) {
-    auto cutoff = [&] { return top ? std::min(best_score, top->Cutoff()) : best_score; };
+                        std::size_t limit = 64, bool cap_in_range_tail = false,
+                        std::size_t min_tile = GroundTileCache::TopK) {
+    auto cutoff = [&] { return top ? std::min(best_score, top->CutoffAt(min_tile)) : best_score; };
     auto const split = cands.begin() + std::min(limit, cands.size());
     if (limit && split != cands.end()) std::nth_element(cands.begin(), split, cands.end(), higher_hunt_bound);
     std::sort(cands.begin(), split, higher_hunt_bound);
     for (auto it = cands.begin(); it != split; ++it) {
         if (it->max_possible <= cutoff()) return true;
         if (!visit(*it)) return false;
+        if (cap_in_range_tail && it - cands.begin() + 1 >= 12 && best_score > 1000000
+            && best_locks <= 6 && (!top || top->count >= min_tile)) return true;
     }
     if (split == cands.end()) return true;
-    if (limit && (!top || top->count >= GroundTileCache::TopK)) {
+    if (limit && cap_in_range_tail && best_score > 1000000) return true;
+    if (limit && (!top || top->count >= min_tile)) {
         int const tail_bound = cands[limit - 1].max_possible;
-        if (best_score >= tail_bound || (tail_bound <= 250000 && best_score > 0)
-            || (cap_in_range_tail && best_score > 1000000)) return true;
+        if (best_score >= tail_bound || (tail_bound <= 250000 && best_score > 0)) return true;
     }
     for (auto it = split; it != cands.end(); ++it) {
         if (it->max_possible > cutoff() && !visit(*it)) return false;
     }
     return true;
+}
+
+// With no lock count, the spiral waits for the full shortlist before capping in-range visits.
+template<class Visit>
+bool VisitHuntShortlist(std::vector<HuntCandidate> &cands, const int &best_score,
+                        const GroundTileCache::TopCollector *top, Visit visit,
+                        std::size_t limit = 64, bool cap_in_range_tail = false,
+                        std::size_t min_tile = GroundTileCache::TopK) {
+    return VisitHuntShortlist(cands, best_score, INT32_MAX, top, std::move(visit), limit, cap_in_range_tail, min_tile);
 }
 
 struct GroundCandidate {

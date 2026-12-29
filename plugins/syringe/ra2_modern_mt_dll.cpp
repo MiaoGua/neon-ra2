@@ -1822,7 +1822,8 @@ GroundFrameEntry ReadGroundFrameEntry(Address vec, int index) {
     std::uint8_t flags = Read<unsigned char>(object, 0x8C) ? 1u : 0u;
     if (Read<unsigned char>(object, 0x41A) || Read<unsigned char>(object, 0x41B)) flags |= 2u;
     return {index, object, Read<int>(object, 0x9C), Read<int>(object, 0xA0),
-            static_cast<std::uint8_t>(owner), rtti, flags};
+            static_cast<std::uint8_t>(owner), rtti, flags,
+            static_cast<std::int8_t>(std::clamp(Read<int>(object, 0xA4u) >> 6, -128, 127))};
 }
 
 template<class Work>
@@ -1867,14 +1868,65 @@ Address EnsureGroundFrameCache(int frame, int count, int workers) {
     return vec;
 }
 
+Address AttackerWeaponType(Address attacker, int slot, bool direct) {
+    Address const ws = direct ? FastTechnoGetWeapon(attacker, nullptr, slot)
+                              : Method<Address (__thiscall *)(Address, int)>(attacker, 0x3F8u)(attacker, slot);
+    return ws ? Read<Address>(ws) : 0;
+}
+
 int AttackerWeaponRangeLeptons(Address attacker, Address ttype) {
     Address const vtbl = Read<Address>(attacker);
     bool const direct = g_GetWeaponDirect && (vtbl == kInfantryVtable || vtbl == kUnitVtable || vtbl == kAircraftVtable);
-    Address const ws = direct ? FastTechnoGetWeapon(attacker, nullptr, 0)
-                              : Method<Address (__thiscall *)(Address, int)>(attacker, 0x3F8u)(attacker, 0);
-    Address const weapon = ws ? Read<Address>(ws) : 0;
+    Address const weapon = AttackerWeaponType(attacker, 0, direct);
     if (weapon) return Read<int>(weapon, 0xB4u);
     return ttype ? Read<int>(ttype, 0x5B8u) : 0;
+}
+
+// A zero bound leaves weapon reach to the retail scorer.
+int SafeSpiralRangeLeptons(Address attacker, Address ttype, int attacker_rtti) {
+    if (!attacker || !ttype || (attacker_rtti != 1 && attacker_rtti != 15)) return 0;
+    if (Read<Address>(attacker, 0x2E4u) || Read<std::uint8_t>(attacker, 0x82u)
+        || Method<bool (__thiscall *)(Address)>(attacker, 0x400u)(attacker)
+        || Read<std::uint8_t>(ttype, 0xCD5u)
+        || reinterpret_cast<bool (__thiscall *)(Address)>(0x00717880u)(ttype)) return 0;
+
+    Address const vtbl = Read<Address>(attacker);
+    bool const direct = g_GetWeaponDirect && (vtbl == kUnitVtable || vtbl == kInfantryVtable)
+        && Read<Address>(vtbl, 0x3F8u) == 0x0070E140u;
+    Address const w0 = AttackerWeaponType(attacker, 0, direct);
+    Address const w1 = AttackerWeaponType(attacker, 1, direct);
+    int const r0 = w0 ? Read<int>(w0, 0xB4u) : 0;
+    int const r1 = w1 ? Read<int>(w1, 0xB4u) : 0;
+    if (r0 == -512 || r1 == -512) return 0;
+    int const eff_range = w0 || w1 ? std::max(r0, r1) : Read<int>(ttype, 0x5B8u);
+    if (eff_range <= 0) return 0;
+
+    auto subject_to_elevation = [](Address weapon) {
+        Address const bullet = weapon ? Read<Address>(weapon, 0xA0u) : 0;
+        return bullet && Read<std::uint8_t>(bullet, 0x297u) != 0;
+    };
+    int elev_bonus = 0;
+    if (subject_to_elevation(w0) || subject_to_elevation(w1)) {
+        int const my_z = Read<int>(attacker, 0xA4u);
+        int const min_z = g_GroundCache.MinZLowerBound();
+        if (min_z == INT32_MIN) return 0;
+        if (my_z > min_z + 64) {
+            Address const rules = Read<Address>(0x008871E0u);
+            if (!rules) return 0;
+            int const lh = std::max(1, Read<int>(0x00B0EB34u));
+            double const cap = std::max(0.0, Read<double>(rules, 0x1848u));
+            if (std::int64_t(my_z) - min_z > INT32_MAX - lh || cap > (INT32_MAX >> 8)) return 0;
+            int const max_dh = std::max(1, (my_z - min_z) / lh + 1);
+            int const er = static_cast<int>(cap) << 8;
+            int const ez = lh * max_dh;
+            double const length = std::sqrt(double(er) * er + double(ez) * ez);
+            if (length > INT32_MAX - 16) return 0;
+            elev_bonus = static_cast<int>(length) + 16;
+        }
+    }
+    // One extra cell covers snapping to the cell center.
+    if (eff_range > INT32_MAX - elev_bonus - 256) return 0;
+    return eff_range + elev_bonus + 256;
 }
 
 struct GroundZoneView {
@@ -2003,12 +2055,12 @@ struct GroundScan {
 };
 
 unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int frame, int count,
-                         int pad_radius = -1) {
+                         int spiral_crange = -1) {
     auto const relations = scan.Relations();
     if (!relations) return 0;
     bool const allows_friendly = scan.AllowsFriendly();
     auto const owners = relations->permitted & (allows_friendly ? ~0u : ~relations->allied);
-    bool const spiral = pad_radius >= 0;
+    bool const spiral = spiral_crange >= 0;
     int const ax = Read<int>(scan.attacker, 0x9Cu), ay = Read<int>(scan.attacker, 0xA0u);
     int const cx = spiral ? Read<short>(r.ESP, 0x58) : ax >> 8;
     int const cy = spiral ? Read<short>(r.ESP, 0x5A) : ay >> 8;
@@ -2018,7 +2070,6 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         return 0;
     }
     int const attacker_rtti = GroundRTTI(scan.attacker);
-    bool const check_range = scan.range > 0 && (attacker_rtti == 1 || attacker_rtti == 15);
     int const self_house_id = FootHouseId(scan.attacker);
     bool const offline = OfflineAIGame();
     // Allowed_Threats includes THREAT_BOATS for every anti-ground weapon, not just naval attacks.
@@ -2034,7 +2085,12 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
         }
         return spiral ? scan.Finish() : scan.Resume(r, count);
     };
-    if (spiral && !g_GroundCache.HasAnyInCellBox(owners, cx, cy, pad_radius)) return finish();
+    int const safe_range = scan.range > 0 && (attacker_rtti == 1 || attacker_rtti == 15) ? scan.range
+        : (spiral && scan.range == 0 ? SafeSpiralRangeLeptons(scan.attacker, scan.attacker_tclass, attacker_rtti) : 0);
+    bool const check_buildings = spiral && (scan.mask & (1 << 6)) != 0 && (owners & g_GroundCache.BuildingOwners()) != 0;
+    int const unit_radius = safe_range > 0 ? std::min(spiral_crange - 1, (safe_range >> 8) + 1) : spiral_crange - 1;
+    int const box_radius = check_buildings ? spiral_crange + 6 : unit_radius;
+    if (spiral && !g_GroundCache.HasAnyInCellBox(owners, cx, cy, box_radius)) return finish();
 
     int const wpn_range = smart_hunt ? AttackerWeaponRangeLeptons(scan.attacker, scan.attacker_tclass) : 0;
     bool best_in_range = false;
@@ -2060,9 +2116,13 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
 
     auto eligible = [&](const GroundFrameEntry &e) {
         if (e.object == scan.attacker) return false;
-        if (spiral && (std::abs((e.x >> 8) - cx) > pad_radius || std::abs((e.y >> 8) - cy) > pad_radius)) return false;
-        if (check_range && (e.rtti == 1 || e.rtti == 15)
-            && IsOutOfRange2DSafe(e.x, e.y, ax, ay, scan.range)) return false;
+        if (spiral) {
+            int const dx = std::abs((e.x >> 8) - cx), dy = std::abs((e.y >> 8) - cy);
+            if (e.rtti == 1 || e.rtti == 15) {
+                if (dx >= spiral_crange || dy >= spiral_crange) return false;
+                if (safe_range > 0 && IsOutOfRange2DSafe(e.x, e.y, ax, ay, safe_range)) return false;
+            } else if (dx > box_radius || dy > box_radius) return false;
+        }
         if (scan.check_rtti && e.rtti && ((1u << e.rtti) & static_cast<unsigned>(scan.mask)) == 0) return false;
         if (scan.require_discovered && e.rtti != 2 && (e.flags & 2u) == 0) return false;
         if (!spiral && (scan.method & 0x9000) != 0 && e.rtti != 6) return false;
@@ -2165,15 +2225,15 @@ unsigned ScanGroundFrame(SyringeRegisters &r, GroundScan &scan, Address vec, int
             return true;
         };
         if (spiral) {
-            if (!g_GroundCache.VisitCellBox(owners, cx, cy, pad_radius, collect)) return 0;
+            if (!g_GroundCache.VisitCellBox(owners, cx, cy, box_radius, collect)) return 0;
         } else if (g_GroundCache.VisitHousesOrdered(owners, collect) < 0) return 0;
         if (!unchanged()) {
             g_GroundCache.Invalidate();
             return 0;
         }
         if (cands.empty()) return finish();
-        if (!VisitHuntShortlist(cands, scan.best.score, use_tile ? &top : nullptr, evaluate,
-                                spiral ? 32u : 64u, spiral)) {
+        if (!VisitHuntShortlist(cands, scan.best.score, best_locks, use_tile ? &top : nullptr, evaluate,
+                                spiral ? 32u : 64u, spiral, spiral ? 8u : 16u)) {
             // Reordered scoring has no contiguous prefix to resume after a vector change.
             g_GroundCache.Invalidate();
             return 0;
@@ -4175,17 +4235,26 @@ void TryRetargetHuntInRange(Address self) {
     if (in_range_fn(self, tar)) return;
     int const wpn_range = AttackerWeaponRangeLeptons(self, ttype);
     if (wpn_range <= 0) return;
+
+    int const ax = Read<int>(self, 0x9Cu), ay = Read<int>(self, 0xA0u);
     int const cur_frame = Read<int>(0x00A8ED84u);
     std::uint32_t const allies = PathAlliesMask(self);
     if (allies != 0u && (g_GroundCache.ValidForFrame(cur_frame)
         || EnsureGroundFrameCache(cur_frame, GroundScan::Count(),
                                   MTRuntime::Is_Combat_Enabled() ? MTRuntime::Worker_Count() : 1))) {
-        int const cur_cx = Read<int>(self, 0x9Cu) >> 8, cur_cy = Read<int>(self, 0xA0u) >> 8;
-        int const pad = (wpn_range >> 8) + 2;
-        if (!g_GroundCache.HasAnyInCellBox(~allies, cur_cx, cur_cy, pad)) return;
+        int const cur_cx = ax >> 8, cur_cy = ay >> 8;
+        int const safe_r = SafeSpiralRangeLeptons(self, ttype, GroundRTTI(self));
+        if (safe_r > 0) {
+            int const radius = (safe_r >> 8) + ((~allies & g_GroundCache.BuildingOwners()) ? 6 : 1);
+            bool const empty = g_GroundCache.VisitCellBox(~allies, cur_cx, cur_cy, radius,
+                [&](const GroundFrameEntry &e) {
+                    return e.rtti != 6 && IsOutOfRange2DSafe(e.x, e.y, ax, ay, safe_r);
+                });
+            if (empty) return;
+        } else if (!g_GroundCache.HasAnyInCellBox(~allies, cur_cx, cur_cy, (wpn_range >> 8) + 2)) return;
     }
 
-    std::int32_t coord[3] = {Read<int>(self, 0x9Cu), Read<int>(self, 0xA0u), Read<int>(self, 0xA4u)};
+    std::int32_t coord[3] = {ax, ay, Read<int>(self, 0xA4u)};
     in_hunt_retarget = true;
     struct Reset { ~Reset() { in_hunt_retarget = false; } } reset;
     // THREAT_RANGE alone leaves Greatest_Threat with no eligible target classes.
@@ -4237,7 +4306,7 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTGroundSpiralSkip(SyringeRegi
     if (!vec) return 0;
     int zero_coord[3]{};
     GroundScan scan(*r, tclass, reinterpret_cast<Address>(zero_coord));
-    return ScanGroundFrame(*r, scan, vec, frame, count, crange + 6);
+    return ScanGroundFrame(*r, scan, vec, frame, count, crange);
 }
 
 extern "C" __declspec(dllexport) unsigned __cdecl MTGroundScan(SyringeRegisters *r) {

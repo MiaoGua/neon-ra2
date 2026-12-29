@@ -2197,6 +2197,8 @@ void AntiStutterBudgetAndCache() {
     top.Add(385, 30, 34);
     top.Add(66, 60, 35);
     Require(top.count == 32 && top.Cutoff() == 30, "ground collector lost its full-tile cutoff");
+    Require(top.CutoffAt(0) == 0 && top.CutoffAt(8) == 280 && top.CutoffAt(16) == 200 && top.CutoffAt(33) == 0,
+            "ground collector returned the wrong ranked cutoff");
     constexpr int tail_indices[] = {5, 1, 3, 0}, tail_scores[] = {70, 60, 50, 30};
     for (int i = 0; i < 32; ++i) {
         int const idx = i < 28 ? 33 - i : tail_indices[i - 28];
@@ -2226,14 +2228,15 @@ void AntiStutterBudgetAndCache() {
 
 void GroundFrameCacheSpatialTest() {
     static_assert(sizeof(GroundFrameCache) < 4096);
+    static_assert(sizeof(GroundFrameEntry) == (sizeof(void *) == 4 ? 20 : 32));
     GroundFrameCache cache;
     constexpr GroundFrameEntry entries[] = {
-        {0, 0x1000, 16 * 256, 8 * 256, 1, 1, 0},
+        {0, 0x1000, 16 * 256, 8 * 256, 1, 1, 0, 3},
         {1, 0x1010, 8 * 256, 7 * 256, 31, 1, 0},
-        {2, 0x1020, 16 * 256 - 1, 16 * 256 - 1, 5, 15, 0},
-        {3, 0x1030, 8 * 256, 8 * 256, 31, 1, 0},
-        {-1, 0x1040, 9 * 256, 9 * 256, 1, 1, 0},
-        {5, 0x1050, 8 * 256, 16 * 256, 5, 1, 0},
+        {2, 0x1020, 16 * 256 - 1, 16 * 256 - 1, 5, 15, 0, -3},
+        {3, 0x1030, 8 * 256, 8 * 256, 31, 6, 0, 2},
+        {-1, 0x1040, 9 * 256, 9 * 256, 1, 6, 0, -128},
+        {5, 0x1050, 8 * 256, 16 * 256, 5, 6, 0, -1},
         {6, 0x1060, 9 * 256, 14 * 256, 1, 1, 0},
         {7, 0x1070, -256, -512, 5, 1, 0},
         {8, 0x1080, 300 * 256, 500 * 256, 31, 1, 0},
@@ -2242,7 +2245,7 @@ void GroundFrameCacheSpatialTest() {
     };
     auto build = [&](int frame, int count) {
         return cache.Build(frame, count, reinterpret_cast<std::uintptr_t>(entries), entries[0].object,
-            entries[count / 2].object, entries[count - 1].object, [&](int i) { return entries[i]; },
+            entries[count / 2].object, count ? entries[count - 1].object : 0, [&](int i) { return entries[i]; },
             [](int n, auto work) { work(n / 2, n); work(0, n / 2); });
     };
     auto box = [&](std::uint32_t owners, int cx, int cy, int pad) {
@@ -2256,7 +2259,10 @@ void GroundFrameCacheSpatialTest() {
     };
     auto reject = [](const GroundFrameEntry &) { return false; };
     Require(!cache.VisitCellBox(0, 0, 0, -1, reject), "unbuilt spatial cache accepted a query");
+    Require(cache.BuildingOwners() == 0 && cache.MinZLowerBound() == INT32_MIN, "cold cache exposed ground bounds");
     Require(build(1, static_cast<int>(std::size(entries))), "spatial cache build failed");
+    Require(cache.BuildingOwners() == ((1u << 31) | (1u << 5)) && cache.MinZLowerBound() == -192,
+            "ground bounds missed a building owner, lost signed height or included an invalid entry");
     constexpr unsigned mask = (1u << 1) | (1u << 5);
     Require(box(~0u, 8, 8, 0) == std::vector<int>{2, 3, 6}, "single tile lost its edges or Technos order");
     Require(box(mask, 15, 15, 1) == std::vector<int>{2, 6, 0, 9, 5},
@@ -2273,9 +2279,13 @@ void GroundFrameCacheSpatialTest() {
         stopped.push_back(e.index);
         return stopped.size() < 3;
     }) && stopped == std::vector<int>{2, 6, 0}, "spatial query ignored early abort");
-    Require(build(2, 1) && box(~0u, 128, 128, 128) == std::vector<int>{0}, "spatial cache retained stale tiles");
     cache.Invalidate();
     Require(!cache.VisitCellBox(mask, 16, 8, 0, reject), "invalidated spatial cache accepted a query");
+    Require(cache.BuildingOwners() == 0 && cache.MinZLowerBound() == INT32_MIN, "invalid cache exposed stale bounds");
+    Require(build(2, 1) && box(~0u, 128, 128, 128) == std::vector<int>{0}, "spatial cache retained stale tiles");
+    Require(cache.BuildingOwners() == 0 && cache.MinZLowerBound() == 192, "rebuilt cache retained old ground bounds");
+    Require(build(3, 0) && cache.BuildingOwners() == 0 && cache.MinZLowerBound() == 0,
+            "empty ground frame retained a building or elevation");
 }
 
 void TargetLockTableTest() {
@@ -2421,28 +2431,53 @@ void HuntShortlistTest() {
                 "pursuit did not score exactly through the winning tail candidate");
     }
 
-    cands.clear();
-    for (int i = 0; i <= 32; ++i) {
-        int const dist = range - i;
-        cands.push_back({i, dist, 0, AdjustThreatScoreUpperBound(dist, range, 0, true)});
-    }
-    for (bool tile : {false, true}) {
-        for (int rejected : {0, 1, 32}) {
-            GroundTileCache::TopCollector top;
-            int best = 0, calls = 0;
-            Require(VisitHuntShortlist(cands, best, tile ? &top : nullptr, [&](const HuntCandidate &c) {
-                Require(c.index == 32 - calls, "spiral shortlist did not prefer the closest equal bound");
-                if (++calls <= rejected) return true;
-                int const value = AdjustThreatScoreForCrowding(c.index ? 1 : 250000, c.dist_lep, range, c.locks, true);
-                best = std::max(best, value);
-                if (tile) top.Add(c.index + 1, value, c.index);
-                return true;
-            }, 32u, true), "spiral shortlist aborted");
-            bool const need_tail = rejected == 32 || (tile && rejected != 0);
-            Require(calls == (need_tail ? 33 : 32) && best == (need_tail ? 2000000 : 1004000)
-                    && (!tile || top.count == calls - rejected),
-                    "spiral cap lost a fallback target, left a tile unfilled or scored beyond 32");
+    auto check_pursuit = [&](int valid, int score, int expected_calls) {
+        GroundTileCache::TopCollector top;
+        int best = 0, calls = 0;
+        Require(VisitHuntShortlist(cands, best, 0, &top, [&](const HuntCandidate &c) {
+            ++calls;
+            if (c.index < valid) {
+                best = score;
+                top.Add(c.index + 1, score, c.index);
+            }
+            return true;
+        }, 64u, false, 16u) && calls == expected_calls && top.count == valid && !top.Cutoff(),
+            "pursuit ignored the 16-target tile goal or its score cutoff");
+    };
+    check_pursuit(15, 1000, 128);
+    check_pursuit(16, 1000, 64);
+    check_pursuit(16, 250000, 16);
+
+    auto check_spiral = [&](bool tile, int locks, int rejected, int expected_calls, int expected_score) {
+        cands.clear();
+        for (int i = 0; i <= 32; ++i) {
+            int const dist = range - i;
+            cands.push_back({i, dist, locks, AdjustThreatScoreUpperBound(dist, range, locks, true)});
         }
+        GroundTileCache::TopCollector top;
+        int best = 0, best_locks = 0, calls = 0;
+        Require(VisitHuntShortlist(cands, best, best_locks, tile ? &top : nullptr, [&](const HuntCandidate &c) {
+            Require(c.index == 32 - calls, "spiral shortlist did not prefer the closest equal bound");
+            if (++calls <= rejected) return true;
+            int const value = AdjustThreatScoreForCrowding(c.index ? 1 : 250000, c.dist_lep, range, c.locks, true);
+            if (value > best) {
+                best = value;
+                best_locks = c.locks;
+            }
+            if (tile) top.Add(c.index + 1, value, c.index);
+            return true;
+        }, 32u, true, 8u), "spiral shortlist aborted");
+        Require(calls == expected_calls && best == expected_score && (!tile || top.count == calls - rejected),
+                "spiral ignored the lock or tile threshold, overran its cap or missed the only tail target");
+    };
+    for (bool tile : {false, true}) {
+        check_spiral(tile, 6, 0, 12, 1004000);
+        check_spiral(tile, 6, 1, 12, 1004000);
+        check_spiral(tile, 6, 4, 12, 1004000);
+        check_spiral(tile, 6, 5, tile ? 13 : 12, 1004000);
+        check_spiral(tile, 6, 31, 32, 1004000);
+        check_spiral(tile, 6, 32, 33, 2000000);
+        check_spiral(tile, 7, 0, 32, 1003000);
     }
 
     cands.clear();
@@ -5843,6 +5878,18 @@ void RetailBenchmark(const fs::path &path) {
     static_assert(0x39u == (unsigned(THREAT_RANGE) | THREAT_INFANTRY | THREAT_VEHICLES | THREAT_BUILDINGS));
     Require(word(0x007F61ACu) == 0x007414E0u, "UnitClass Approach_Target slot differs");
     Require(word(0x007EB594u) == 0x00522340u, "InfantryClass Approach_Target slot differs");
+    auto check_field = [&](unsigned va, unsigned offset, const char *name) {
+        auto const *op = bytes + (va - retail_image_base);
+        if ((op[1] & 0xC0u) == 0x80u && word(va + 2u) == offset) return;
+        char message[160];
+        std::snprintf(message, sizeof(message), "retail %s at 0x%08X: expected +0x%X, got %02X %02X +0x%X",
+                      name, va, offset, unsigned(op[0]), unsigned(op[1]), word(va + 2u));
+        throw std::runtime_error(message);
+    };
+    check_field(0x006F7248u, 0xB4u, "WeaponTypeClass::Range");
+    check_field(0x006F72A2u, 0x2E4u, "BunkerLinkedItem");
+    check_field(0x006F72C8u, 0x82u, "InOpenToppedTransport");
+    check_field(0x006F706Eu, 0x1848u, "RulesClass::ElevationBonusCap");
     auto check_call = [&](unsigned va, unsigned target) {
         Require(bytes[va - retail_image_base] == 0xE8 && va + 5u + word(va + 1u) == target,
                 "direct fast path call has a different retail target");
