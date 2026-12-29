@@ -274,7 +274,8 @@ RetailPaths InspectMappedModule(Address mapped_base, std::uint64_t disk_size, co
 
 static std::atomic<bool> g_AutoMultiCore{true};
 static PathBudgetTracker g_PathBudget;
-static WakeThrottleTable g_WakeThrottle;
+static FastWakePool g_WakePool;
+static CrossZoneReachCache g_CrossZoneCache;
 static std::atomic<std::uint64_t> g_MapTopologyEpoch{1};
 static thread_local HierPathCache g_HierCache;
 static thread_local HierMinHeap g_HierHeap;
@@ -957,14 +958,16 @@ HRESULT __stdcall FastPiggyLocoQI(void *self, const std::uint32_t *riid, void **
     return QueryLocoInterface(self, riid, ppv, true);
 }
 
-constexpr std::int32_t PackCellCoords(std::int32_t raw_x, std::int32_t raw_y) {
-    auto const cx = (raw_x + ((raw_x >> 31) & 0xFF)) >> 8;
-    auto const cy = (raw_y + ((raw_y >> 31) & 0xFF)) >> 8;
+constexpr std::int32_t PackCellCoords(std::int32_t cx, std::int32_t cy) {
     return static_cast<std::int32_t>(std::uint16_t(cx) | (std::uint32_t(std::uint16_t(cy)) << 16));
 }
 
+constexpr std::int32_t PackCoordsDiv256(std::int32_t raw_x, std::int32_t raw_y) {
+    return PackCellCoords(raw_x / 256, raw_y / 256);
+}
+
 std::int32_t PackCoordsDiv256(Address obj) {
-    return PackCellCoords(Read<std::int32_t>(obj, 0x9Cu), Read<std::int32_t>(obj, 0xA0u));
+    return PackCoordsDiv256(Read<std::int32_t>(obj, 0x9Cu), Read<std::int32_t>(obj, 0xA0u));
 }
 
 constexpr std::int32_t AddCellOffsetPacked(std::int32_t base, std::uint32_t off) {
@@ -974,9 +977,10 @@ constexpr std::int32_t AddCellOffsetPacked(std::int32_t base, std::uint32_t off)
     return static_cast<std::int32_t>(x | y);
 }
 
-static_assert(PackCellCoords(-255, 255) == 0);
-static_assert(PackCellCoords(-257, 256) == 0x0001FFFF);
-static_assert(PackCellCoords(256, -256) == -65535);
+static_assert(PackCoordsDiv256(-255, 255) == 0);
+static_assert(PackCoordsDiv256(-257, 256) == 0x0001FFFF);
+static_assert(PackCoordsDiv256(256, -256) == -65535);
+static_assert(PackedCellIndex(PackCellCoords(10, 2)) == 2 * 512 + 10);
 static_assert(AddCellOffsetPacked(0x0001FFFF, 1u) == 0x00010000);
 static_assert(AddCellOffsetPacked(0x00010001, 0xFFFFFFFFu) == 0);
 static_assert(PackedCellIndex(0x01FF01FF) == 0x3FFFF && PackedCellIndex(0x02000000) == 0x40000);
@@ -1647,20 +1651,78 @@ bool SkirmishAIGame() {
     return Read<int>(0x00A8B238) == 5;
 }
 
+struct WakeRenderSpec {
+    Address shapefile, converter;
+    int start, end_frame, rate, duration;
+    int detail_level, translucency_detail_level, translucency;
+    int y_draw_offset, z_adjust;
+    bool use_normal_light, flat, translucent;
+};
+
+bool BuildWakeRenderSpec(Address wake_type, WakeRenderSpec &spec) {
+    if (!wake_type || Read<Address>(wake_type) != 0x007E3608u) return false;
+    // Wakes with gameplay effects, sound, chaining or variable timing keep the retail lifecycle.
+    int const raw_rate = Read<int>(wake_type, 0x2B0u);
+    if (raw_rate <= 0 || Read<double>(wake_type, 0x2A8u) != 0.0 || Read<int>(wake_type, 0x298u) != 0
+        || Read<int>(wake_type, 0x2C4u) > 1 || Read<Address>(wake_type, 0x2C8u) != 0
+        || Read<int>(wake_type, 0x2CCu) != -1 || Read<int>(wake_type, 0x2DCu) != 0
+        || Read<int>(wake_type, 0x2E0u) != 0 || Read<int>(wake_type, 0x2E4u) != 0
+        || Read<int>(wake_type, 0x2E8u) != 0 || Read<Address>(wake_type, 0x2F0u) != 0
+        || Read<int>(wake_type, 0x2F8u) != -1 || Read<int>(wake_type, 0x2FCu) != -1
+        || Read<Address>(wake_type, 0x300u) != 0 || Read<Address>(wake_type, 0x304u) != 0
+        || Read<Address>(wake_type, 0x308u) != 0 || Read<Address>(wake_type, 0x330u) != 0
+        || Read<Address>(wake_type, 0x338u) != 0 || Read<int>(wake_type, 0x33Cu) != 0
+        || Read<int>(wake_type, 0x34Cu) != -1) return false;
+    if (Read<std::uint32_t>(wake_type, 0x354u) || Read<std::uint32_t>(wake_type, 0x358u)
+        || Read<std::uint8_t>(wake_type, 0x360u) || Read<std::uint32_t>(wake_type, 0x36Bu)
+        || Read<std::uint32_t>(wake_type, 0x370u)) return false;
+    int const layer = Read<int>(wake_type, 0x364u);
+    if (layer < 0 || layer > 2) return false;
+
+    Address const shp = Method<Address (__thiscall *)(Address)>(wake_type, 0x9Cu)(wake_type);
+    if (!shp) return false;
+    int const total_frames = Read<std::int16_t>(shp, 6u);
+    int const start = Read<int>(wake_type, 0x2B4u);
+    int end_frame = Read<int>(wake_type, 0x2C0u);
+    if (end_frame == -1) end_frame = total_frames;
+    if (start < 0 || end_frame <= 0 || std::int64_t(start) + end_frame > total_frames) return false;
+    int const rate = Read<std::uint8_t>(wake_type, 0x362u)
+        ? reinterpret_cast<int (__thiscall *)(Address, int)>(0x005FB2E0u)(0x00A8EB60u, raw_rate) : raw_rate;
+    if (rate <= 0 || std::int64_t(end_frame) * rate > INT32_MAX) return false;
+
+    Address converter = Read<Address>(0x0087F6C0u);
+    if (Read<std::uint8_t>(wake_type, 0x361u)) {
+        Address const schemes = Read<Address>(0x00B054D4u);
+        Address const s0 = schemes ? Read<Address>(schemes) : 0;
+        converter = s0 ? Read<Address>(s0, 0x30Cu) : 0;
+    }
+    if (!converter) return false;
+    spec.shapefile = shp;
+    spec.converter = converter;
+    spec.start = start;
+    spec.end_frame = end_frame;
+    spec.rate = rate;
+    spec.duration = WakeDurationFrames(end_frame, rate);
+    spec.detail_level = Read<int>(wake_type, 0x2D4u);
+    spec.translucency_detail_level = Read<int>(wake_type, 0x2D8u);
+    spec.translucency = Read<int>(wake_type, 0x2ECu);
+    spec.y_draw_offset = Read<int>(wake_type, 0x344u);
+    spec.z_adjust = Read<int>(wake_type, 0x348u);
+    spec.use_normal_light = Read<std::uint8_t>(wake_type, 0x35Du) != 0;
+    spec.flat = Read<std::uint8_t>(wake_type, 0x369u) != 0;
+    spec.translucent = Read<std::uint8_t>(wake_type, 0x36Au) != 0;
+    return true;
+}
+
 void __stdcall FastTrySpawnWake(int interval, Address loco) {
+    int const mode = OfflineAIGame() ? Features().wake_throttle : 0;
+    if (mode >= 2) return;
     int const frame = Read<int>(0x00A8ED84u);
     Address const foot = loco ? Read<Address>(loco, 0x08u) : 0;
     if (!foot) return;
-    int const mode = OfflineAIGame() ? Features().wake_throttle : 0;
     if (mode == 0) {
         if ((frame % interval) != 0) return;
-    } else if (mode >= 2) {
-        return;
-    } else {
-        int const active_anims = Read<int>(0x00A8E9B8u);
-        int const eff = WakeEffectiveInterval(interval, active_anims);
-        if (!WakePhaseDue(frame, static_cast<std::uint32_t>(foot), eff)) return;
-    }
+    } else if (!WakePhaseDue(frame, static_cast<std::uint32_t>(foot), interval)) return;
 
     if (interval == 8) {
         Address const ttype = Method<QueryType>(foot, 0x84u)(foot);
@@ -1671,21 +1733,70 @@ void __stdcall FastTrySpawnWake(int interval, Address loco) {
     Address const wake = rule ? Read<Address>(rule, 0x94u) : 0;
     if (!wake) return;
     std::int32_t coord[3] = {Read<int>(foot, 0x9Cu), Read<int>(foot, 0xA0u), Read<int>(foot, 0xA4u)};
-    if (mode == 1) {
-        Address const tac = Read<Address>(0x00887324u);
-        if (tac && !WakeCoordOnScreen(coord[0], coord[1], coord[2], Read<int>(tac, 0xB0u), Read<int>(tac, 0xB4u),
-                                      Read<int>(0x00B0CE30u), Read<int>(0x00B0CE34u))) return;
-    }
     Address const cell = Method<Address (__thiscall *)(Address)>(foot, 0x1BCu)(foot);
     if (!cell || Read<int>(cell, 0xECu) != 2) return;
     if (mode == 1) {
-        int const active_anims = Read<int>(0x00A8E9B8u);
-        if (!g_WakeThrottle.TryClaim(frame, coord[0] >> 8, coord[1] >> 8, active_anims)) return;
+        static Address cached_wake = 0;
+        static int cached_frame = -1;
+        static bool cached_pure = false;
+        if (cached_wake != wake || cached_frame != frame) {
+            WakeRenderSpec spec;
+            cached_pure = BuildWakeRenderSpec(wake, spec);
+            cached_wake = wake;
+            cached_frame = frame;
+        }
+        if (cached_pure) {
+            g_WakePool.Push(coord[0], coord[1], coord[2], frame);
+            return;
+        }
     }
     Address const mem = reinterpret_cast<Address (__cdecl *)(std::size_t)>(0x007C8E17u)(0x1C8u);
     if (!mem) return;
     reinterpret_cast<Address (__thiscall *)(Address, Address, const std::int32_t *, int, int, int, int, int)>(
         0x00421EA0u)(mem, wake, coord, 0, 1, 0x600, 0, 0);
+}
+
+void DrawFastWakes() {
+    if (g_WakePool.Empty()) return;
+    int const cur_frame = Read<int>(0x00A8ED84u);
+    Address const rule = Read<Address>(0x008871E0u);
+    Address const wake = rule ? Read<Address>(rule, 0x94u) : 0;
+    WakeRenderSpec spec;
+    if (!wake || !OfflineAIGame() || Features().wake_throttle != 1 || !BuildWakeRenderSpec(wake, spec)) {
+        g_WakePool.Clear();
+        return;
+    }
+    g_WakePool.PruneExpired(cur_frame, spec.duration);
+    if (g_WakePool.Empty()) return;
+    int const detail_level = Read<int>(0x00A8EB78u);
+    if (spec.detail_level > detail_level) return;
+    if (spec.detail_level > 1 && Read<unsigned>(0x00ABCD44u) < reinterpret_cast<unsigned (__cdecl *)()>(0x0055AF60u)())
+        return;
+
+    Address const surface = Read<Address>(0x00887314u), tac = Read<Address>(0x00887324u);
+    int const view_w = Read<int>(0x00B0CE30u), view_h = Read<int>(0x00B0CE34u);
+    if (!surface || !tac || view_w <= 0 || view_h <= 0) return;
+    int const tac_x = Read<int>(tac, 0xB0u), tac_y = Read<int>(tac, 0xB4u);
+    bool const allow_translucency = spec.translucency_detail_level <= detail_level;
+    using DrawShapeFn = void (__fastcall *)(Address, Address, Address, int, const int *, Address, int, Address,
+                                           int, int, int, int, Address, int, int, int);
+    g_WakePool.ForEach([&](const WakeParticle &w) {
+        int const stage = WakeStageAt(cur_frame - w.spawn_frame, spec.rate);
+        if (stage < 0 || stage >= spec.end_frame) return;
+        int const z_px = w.z ? reinterpret_cast<int (__fastcall *)(int)>(0x006D20E0u)(w.z) : 0;
+        int px = 0, py = 0;
+        if (!WakeProjectToScreen(w.x, w.y, z_px, tac_x, tac_y, view_w, view_h, px, py)) return;
+        Address const cell = LookupCellPacked(kMap, PackCellCoords(w.x >> 8, w.y >> 8));
+        if (!cell || cell == 0x00ABDC50u || reinterpret_cast<bool (__thiscall *)(Address)>(0x00487950u)(cell)) return;
+        int const brightness = spec.use_normal_light ? 1000 : Read<std::int16_t>(cell, 0x10Au);
+        int const flags = WakeTranslucencyFlags(stage, spec.end_frame, spec.translucent, spec.translucency,
+                                                 allow_translucency);
+        int pt[2] = {px, py + spec.y_draw_offset};
+        int const z_adjust = spec.y_draw_offset + spec.z_adjust - z_px - (spec.flat ? 3 : 2);
+        int const z_grad = spec.flat ? 0 : 2;
+        reinterpret_cast<DrawShapeFn>(0x004AED70u)(surface, spec.converter, spec.shapefile, spec.start + stage,
+            pt, 0x00886FA0u, flags, 0, z_adjust, z_grad, brightness, 0, 0, 0, 0, 0);
+    });
 }
 
 void PatchWakeBlock(Address start, Address end, std::uint32_t expected_hash, std::uint8_t interval) {
@@ -1899,10 +2010,8 @@ void ParallelGround(int count, int workers, Work work) {
 }
 
 Address EnsureGroundFrameCache(int frame, int count, int workers) {
-    if (frame < g_TileCacheLastFrame) {
-        g_TileCache.Clear();
-        if (OfflineAIGame() && frame < g_WakeThrottle.LastFrame()) g_WakeThrottle.Reset();
-    }
+    if (frame < g_TileCacheLastFrame) g_TileCache.Clear();
+    if (frame < g_WakePool.LastFrame() && OfflineAIGame()) g_WakePool.Clear();
     g_TileCacheLastFrame = frame;
     Address const vec = Read<Address>(technos, 4);
     if (!vec || count <= 0 || Read<int>(technos, 0x10) != count) {
@@ -1921,6 +2030,7 @@ Address EnsureGroundFrameCache(int frame, int count, int workers) {
         });
     if (!ready) return 0;
     if (Features().smart_hunt_targeting && OfflineAIGame()) {
+        g_CrossZoneCache.BeginSnapshot(frame);
         g_TargetLocks.BeginFrame();
         for (int i = 0; i < count; ++i) {
             auto const *entry = g_GroundCache.EntryAt(i);
@@ -2023,12 +2133,18 @@ struct GroundZoneView {
     const std::uint16_t *cell_zones, *mzone_table;
 
     bool Load(int mzone) {
-        constexpr Address map = 0x0087F7E8u;
-        zone_stride = Read<int>(map, 0xF4) + Read<int>(map, 0xF8) + 1;
-        zone_count = Read<int>(map, 0x6C);
-        cell_zones = Read<const std::uint16_t *>(map, 0x68);
-        mzone_table = Read<const std::uint16_t *>(map, 0x18u + static_cast<unsigned>(mzone) * 4u);
+        zone_stride = Read<int>(kMap, 0xF4) + Read<int>(kMap, 0xF8) + 1;
+        zone_count = Read<int>(kMap, 0x6C);
+        cell_zones = Read<const std::uint16_t *>(kMap, 0x68);
+        mzone_table = Read<const std::uint16_t *>(kMap, 0x18u + static_cast<unsigned>(mzone) * 4u);
         return zone_stride > 0 && zone_count > 0 && cell_zones && mzone_table;
+    }
+
+    __forceinline int LookupCell(int cx, int cy) const {
+        if (cx < 0 || cy < 0 || cx >= zone_stride) return -1;
+        int const idx = cy * zone_stride + cx;
+        if (static_cast<unsigned>(idx) >= static_cast<unsigned>(zone_count)) return -1;
+        return static_cast<int>(mzone_table[cell_zones[static_cast<std::size_t>(idx) * 2u + 1u]]);
     }
 
     __forceinline int Lookup(int x, int y) const {
@@ -2203,6 +2319,15 @@ unsigned ScanGroundFrameImpl(SyringeRegisters &r, GroundScan &scan, Address vec,
     GroundZoneView zones{};
     bool const direct_zone = scan.check_zone && zones.Load(scan.attacker_mzone);
     if (smart_hunt && scan.check_zone && !direct_zone) return 0;
+    int const approach_r_cells = allow_cross_zone
+        ? std::clamp((wpn_range > 256 ? wpn_range - 192 : wpn_range) >> 8, 1, 16) : 0;
+    auto cross_zone_approachable = [&](const GroundFrameEntry &e) -> bool {
+        int const r = e.rtti == 6 ? std::min(approach_r_cells + 2, 18) : approach_r_cells;
+        return g_CrossZoneCache.Query(frame, e.index, scan.attacker_mzone, scan.zone, r, [&] {
+            return HasZoneFiringCell(e.x >> 8, e.y >> 8, scan.zone, r,
+                [&](int px, int py) { return zones.LookupCell(px, py); });
+        });
+    };
     auto same_zone = [&](const GroundFrameEntry &e) -> bool {
         if (!scan.check_zone) return true;
         if (e.flags & 1u) return scan.QueryRetailZone(e.x, e.y) == scan.zone;
@@ -2247,8 +2372,12 @@ unsigned ScanGroundFrameImpl(SyringeRegisters &r, GroundScan &scan, Address vec,
         }
         if (scan.check_zone && (e.rtti == 1 || e.rtti == 15) && (e.flags & 1u) == 0) {
             if (same_zone(e)) return true;
-            if (!allow_cross_zone || !within_cross_range(e)) return false;
-            if (out_cross) *out_cross = true;
+            if (!allow_cross_zone) return false;
+            if (within_cross_range(e)) {
+                if (out_cross) *out_cross = true;
+                return true;
+            }
+            return cross_zone_approachable(e);
         } else if (out_cross && e.rtti == 6 && allow_cross_zone && within_cross_range(e) && !same_zone(e)) {
             *out_cross = true;
         }
@@ -2268,12 +2397,17 @@ unsigned ScanGroundFrameImpl(SyringeRegisters &r, GroundScan &scan, Address vec,
     GroundTileCache::TopCollector top;
     auto score_candidate = [&](const GroundFrameEntry &e, const HuntCandidate &c, bool tile_hit = false) {
         int eval_zone = scan.zone;
+        bool cross_in_reach = false;
         if (allow_cross_zone && !same_zone(e)) {
-            bool const can_reach = within_cross_range(e)
+            bool const in_reach = within_cross_range(e)
                 && Method<bool (__thiscall *)(Address, Address)>(scan.attacker, 0x3ACu)(scan.attacker, e.object);
             if (!current(e)) return false;
-            if (can_reach) eval_zone = -1;
-            else if (e.rtti != 6 && (e.flags & 1u) == 0) return unchanged();
+            if (in_reach) {
+                eval_zone = -1;
+                cross_in_reach = true;
+            } else if (cross_zone_approachable(e)) {
+                eval_zone = -1;
+            } else if (e.rtti != 6 && (e.flags & 1u) == 0) return unchanged();
         }
         int val = 0;
         bool const accepted = scan.EvaluateWithZone(e.object, val, eval_zone);
@@ -2282,7 +2416,7 @@ unsigned ScanGroundFrameImpl(SyringeRegisters &r, GroundScan &scan, Address vec,
             int target_wpn_range = wpn_range;
             if (smart_hunt) {
                 // A confirmed cross-shore shot always outranks pursuit.
-                if (eval_zone != scan.zone) {
+                if (cross_in_reach) {
                     target_wpn_range = std::max(wpn_range, c.dist_lep);
                 } else if (has_dual_ranges) {
                     int const which = reinterpret_cast<int (__thiscall *)(Address, Address)>(0x006F3330u)(
@@ -4511,13 +4645,15 @@ extern "C" __declspec(dllexport) unsigned __cdecl MTBeginObjectPass(SyringeRegis
     FlushBlitQueue();
     g_BlitQueue.EndPass();
     g_FxDedup.BeginFrame();
-    if (!Features().parallel_blit_queue) return 0;
-    Address const comp = Read<Address>(0x0088731C);
-    Address const logical = Read<Address>(0x00887314);
-    CpuSurfaceView view;
-    if (comp && logical == comp && LockedDSurface16(comp, view)) {
-        g_BlitQueue.BeginPass(view.base, view.height, view.pitch, comp);
+    if (Features().parallel_blit_queue) {
+        Address const comp = Read<Address>(0x0088731C);
+        Address const logical = Read<Address>(0x00887314);
+        CpuSurfaceView view;
+        if (comp && logical == comp && LockedDSurface16(comp, view)) {
+            g_BlitQueue.BeginPass(view.base, view.height, view.pitch, comp);
+        }
     }
+    DrawFastWakes();
     return 0;
 }
 

@@ -2352,6 +2352,58 @@ void TargetLockTableTest() {
             "lock count wrapped or stale probe slots survived a frame change");
 }
 
+void CrossZoneReachTest() {
+    static_assert(CrossZoneReachCache::Slots == 2048u && sizeof(CrossZoneReachCache) <= 24);
+    constexpr int land = 7, sea = 11;
+    auto coast = [](int x, int) { return x < 100 ? land : sea; };
+    Require(HasZoneFiringCell(104, 80, land, 5, coast) && !HasZoneFiringCell(105, 80, land, 5, coast),
+            "tank missed a coastal ship or pursued one beyond shore range");
+    Require(HasZoneFiringCell(95, 80, sea, 5, coast) && !HasZoneFiringCell(94, 80, sea, 5, coast),
+            "ship missed a coastal unit or pursued one too far inland");
+    auto island = [](int r, int x, int y) {
+        return HasZoneFiringCell(80, 90, land, r, [=](int px, int py) {
+            return px == 80 + x && py == 90 + y ? land : sea;
+        });
+    };
+    for (int x : {-5, 5})
+        for (int y : {-5, 5}) Require(island(8, x, y), "outer diagonal missed a firing cell");
+    Require(island(1, -1, 1) && island(4, 0, -2) && island(8, 4, 0) && island(6, -1, 0) && island(8, 0, 2),
+            "narrow peninsula or island missed a middle or inner ring");
+    int probes = 0;
+    auto miss = [&](int, int) { ++probes; return sea; };
+    for (auto [radius, expected] : {std::pair{0, 0}, {-1, 0}, {3, 8}, {4, 12}, {5, 12}, {6, 16}}) {
+        probes = 0;
+        Require(!HasZoneFiringCell(80, 90, land, radius, miss) && probes == expected,
+                "firing cell probe count changed at a ring boundary");
+    }
+
+    CrossZoneReachCache cache;
+    int target_x = 94;
+    probes = 0;
+    auto query = [&](int frame) {
+        return cache.Query(frame, 42, 3, sea, 6, [&] {
+            return HasZoneFiringCell(target_x, 80, sea, 6, [&](int x, int y) {
+                ++probes;
+                return coast(x, y);
+            });
+        });
+    };
+    Require(query(20) && probes == 1 && query(20) && probes == 1, "shore hit did not stop or was probed twice");
+    target_x = 93;
+    Require(!query(21) && probes == 17 && !query(21) && probes == 17,
+            "shore hit survived a frame change or a miss was not cached");
+    target_x = 94;
+    cache.BeginSnapshot(21);
+    Require(query(21) && probes == 18, "rebuilt target vector reused the previous occupant's reach");
+    auto yes = [] { return true; };
+    auto no = [] { return false; };
+    Require(cache.Query(22, 0, 0, 0, 0, yes) && !cache.Query(22, 1 << 19, 0, 0, 0, no)
+            && !cache.Query(22, 0, 16, 0, 0, no) && !cache.Query(22, 0, 0, 1 << 23, 0, no)
+            && !cache.Query(22, 0, 0, 0, 16, no), "shore cache mixed targets, movement zones, zones or radii");
+    Require(cache.Query(23, 5, 1, 1, 5, yes) && !cache.Query(22, 0, 0, 0, 0, no),
+            "frame rollback revived a stale shore result");
+}
+
 void SmartHuntScoringTest() {
     constexpr int range = 4 * 256, long_range = 12 * 256;
     auto const score = AdjustThreatScoreForCrowding;
@@ -4510,58 +4562,108 @@ void BlitQueueTrimAndBands(bool known_bounds) {
 
 void WakeThrottleTest() {
     Require(PluginSettings{}.wake_throttle == 1 && RetailPaths{}.wake_throttle == 1, "smart wakes not the default");
-    Require(WakeEffectiveInterval(0, 1024) == 1 && WakeEffectiveInterval(-8, 256) == 1
-            && WakePhaseDue(17, 0x20u, 0), "invalid wake interval did not fall back to one frame");
-    for (int base : {8, 10}) {
-        Require(WakeEffectiveInterval(base, 0) == base && WakeEffectiveInterval(base, 255) == base
-                && WakeEffectiveInterval(base, 256) == base * 2 && WakeEffectiveInterval(base, 511) == base * 2
-                && WakeEffectiveInterval(base, 512) == base * 3 && WakeEffectiveInterval(base, 1023) == base * 3
-                && WakeEffectiveInterval(base, 1024) == base * 4 && WakeEffectiveInterval(base, 8192) == base * 4,
-                "wake density interval boundary changed");
+    static_assert(sizeof(WakeParticle) == 16 && sizeof(FastWakePool) <= 32 && FastWakePool::Capacity == 16384u);
+    FastWakePool pool;
+    Require(pool.Empty() && !pool.Count() && pool.LastFrame() == -1, "cold wake pool retained particles");
+    for (int i = 0; i < 2000; ++i) pool.Push(256, 512, 0, 100);
+    Require(pool.Count() == 2000 && pool.LastFrame() == 100, "same-frame or same-cell wakes were dropped");
+    pool.Clear();
+    Require(pool.Empty() && pool.LastFrame() == -1, "cleared wake pool retained its frame");
+    constexpr int end = FastWakePool::Capacity + 7;
+    for (int i = 0; i < end; ++i) pool.Push(i, i + 1, -i, i);
+    Require(pool.Count() == FastWakePool::Capacity && pool.LastFrame() == end - 1, "wake ring capacity differs");
+    auto check_tail = [&](int first) {
+        int i = first;
+        pool.ForEach([&](const WakeParticle &w) {
+            Require(w.x == i && w.y == i + 1 && w.z == -i && w.spawn_frame == i, "wake ring lost FIFO order");
+            ++i;
+        });
+        Require(i == end && pool.Count() == static_cast<unsigned>(end - first), "wake ring lost live particles");
+    };
+    check_tail(7);
+    pool.PruneExpired(end - 1, 10);
+    check_tail(end - 10);
+    pool.PruneExpired(end + 8, 10);
+    check_tail(end - 1);
+    pool.PruneExpired(end + 9, 10);
+    Require(pool.Empty(), "last wake survived its duration");
+    pool.Push(1, 2, 3, 100);
+    pool.Push(4, 5, 6, 90);
+    Require(pool.Count() == 1 && pool.LastFrame() == 90, "spawn rollback retained old wakes");
+    pool.ForEach([](const WakeParticle &w) {
+        Require(w.x == 4 && w.y == 5 && w.z == 6 && w.spawn_frame == 90, "rollback discarded the new wake");
+    });
+    pool.PruneExpired(95, 10);
+    Require(pool.Count() == 1 && pool.LastFrame() == 95, "draw advanced a wake past its lifetime");
+    pool.PruneExpired(94, 10);
+    Require(pool.Empty(), "draw rollback retained wakes");
+    pool.Push(1, 2, 3, 100);
+    pool.PruneExpired(100, 0);
+    Require(pool.Empty(), "zero duration retained wakes");
+
+    constexpr int stages[][10] = {{0, 0, 1, 2, 3, 4, 5, 6, 7, 8},
+                                  {0, 0, 1, 1, 2, 2, 3, 3, 4, 4},
+                                  {0, 0, 0, 1, 1, 1, 2, 2, 2, 3}};
+    constexpr int durations[] = {5, 8, 12};
+    for (int rate : {1, 2, 3}) {
+        for (int elapsed = 0; elapsed < 10; ++elapsed)
+            Require(WakeStageAt(elapsed, rate) == stages[rate - 1][elapsed], "wake stage timing differs");
+        int const duration = WakeDurationFrames(4, rate);
+        Require(duration == durations[rate - 1] && WakeStageAt(duration - 1, rate) == 3
+                && WakeStageAt(duration, rate) == 4, "wake duration missed the final stage boundary");
     }
+    Require(WakeDurationFrames(0, 1) == 0 && WakeDurationFrames(-1, 3) == 0 && WakeDurationFrames(1, 0) == 2
+            && WakeStageAt(-1, 1) == 0 && WakeStageAt(2, 0) == 1, "wake timing edge cases differ");
+    constexpr int base_flags = 0x2E00;
+    constexpr int fade[] = {0, 0, 0, 2, 2, 4, 4, 6, 6, 6};
+    for (int i = 0; i < 10; ++i) {
+        Require(WakeTranslucencyFlags(i, 10, true, 75, true) == (base_flags | fade[i]),
+                "wake fade crossed a strict 20/40/60 percent boundary");
+        Require(WakeTranslucencyFlags(i, 10, true, 75, false) == base_flags, "low detail allowed wake fading");
+    }
+    for (int pct : {0, 25, 50, 75, 100}) {
+        int const bits = pct == 100 ? 0 : pct / 25 * 2;
+        Require(WakeTranslucencyFlags(9, 10, false, pct, true) == (base_flags | bits)
+                && WakeTranslucencyFlags(9, 10, false, pct, false) == base_flags, "fixed wake translucency differs");
+    }
+    Require(WakeTranslucencyFlags(INT32_MAX / 2, INT32_MAX, true, 0, true) == (base_flags | 4),
+            "large wake frame counts overflowed fade thresholds");
+
+    Require(WakePhaseDue(17, 0x20u, 0), "invalid wake interval did not fall back to one frame");
     Require(WakePhaseDue(39, 16u, 40) && !WakePhaseDue(0, 16u, 40) && WakePhaseDue(14, 32u, 40),
             "wake phase lost unit alignment or 32-bit wrap");
     for (int interval : {8, 10, 40}) {
-        std::array<int, 40> due{};
+        std::array<int, 80> due{};
         for (unsigned unit = 1; unit <= 2000; ++unit) {
-            int appearances = 0;
-            for (int frame = 0; frame < 40; ++frame) {
+            int appearances = 0, last = -1;
+            for (int frame = 0; frame < 80; ++frame) {
                 if (!WakePhaseDue(frame, unit * 16u, interval)) continue;
+                Require(last == -1 || frame - last == interval, "wake cadence changed between spawns");
+                last = frame;
                 ++due[frame];
                 ++appearances;
             }
-            Require(appearances == 40 / interval, "staggering changed the per-unit wake rate");
+            Require(appearances == 80 / interval, "staggering changed the per-unit wake rate");
         }
         Require(std::ranges::min(due) >= 1600 / interval && std::ranges::max(due) <= 2400 / interval,
                 "wake phases left a gap or synchronized burst");
     }
-    auto visible = [](int tx, int ty, int z = 0) {
-        return WakeCoordOnScreen(10 * 256, 2 * 256, z, tx, ty, 320, 200);
+    int px = 0, py = 0;
+    auto visible = [&](int tx, int ty, int z_px = 0) {
+        return WakeProjectToScreen(10 * 256, 2 * 256, z_px, tx, ty, 320, 200, px, py);
     };
-    Require(visible(80, 80) && visible(360, 270) && visible(-200, -110), "padded viewport excluded a visible wake");
+    Require(visible(80, 80) && px == 160 && py == 100 && visible(80, 80, 25) && px == 160 && py == 75,
+            "wake projection lost a tactical offset or pixel height");
+    Require(WakeProjectToScreen(255, 512, -12, 0, 0, 320, 200, px, py) && px == -30 && py == 56,
+            "wake projection rounded a partial cell or ignored signed height");
+    Require(visible(360, 270) && px == -120 && py == -90 && visible(-200, -110) && px == 440 && py == 290,
+            "padded viewport excluded a visible wake");
     Require(!visible(361, 270) && !visible(360, 271) && !visible(-201, -110) && !visible(-200, -111),
             "wake survived beyond the padded viewport");
-    Require(visible(0, 165, 1024) && !visible(0, 166, 1024) && visible(0, -215, 1024)
-            && !visible(0, -215, 0) && visible(0, -110, -1024), "wake height projection differs");
-    Require(WakeCoordOnScreen(0, 0, 0, 4000, 4000, 0, 480) && WakeCoordOnScreen(0, 0, 0, 4000, 4000, 640, -1),
-            "uninitialized viewport suppressed a wake");
-
-    static_assert(WakeThrottleTable::Slots == 4096 && sizeof(WakeThrottleTable) <= 32);
-    WakeThrottleTable table;
-    Require(table.TryClaim(100, 10, 12, 383) && !table.TryClaim(100, 10, 12, 0)
-            && table.TryClaim(100, 11, 13, 383) && !table.TryClaim(115, 10, 12, 383)
-            && table.TryClaim(116, 10, 12, 383), "wake cooldown did not expire at 16 frames");
-    Require(table.TryClaim(116, 20, 24, 384) && !table.TryClaim(116, 21, 25, 384)
-            && !table.TryClaim(117, 20, 25, 512) && !table.TryClaim(117, 21, 24, 1024)
-            && table.TryClaim(117, 22, 24, 384) && table.TryClaim(117, 20, 26, 384),
-            "coarse wake cooldown lost a 2x2 cell or crossed its edge");
-    Require(table.TryClaim(118, 0x8005, 7, 0) && table.TryClaim(118, 10, 14, 384),
-            "fine cell X collided with the coarse wake bit");
-    for (int i = 0; i < 24; ++i) Require(table.TryClaim(200, i, 0, 0), "wake cap applied before 24 spawns");
-    Require(!table.TryClaim(200, 24, 0, 0) && table.TryClaim(201, 24, 0, 0), "wake cap missed a frame boundary");
-    Require(table.TryClaim(1, 24, 0, 0) && table.TryClaim(1, 0, 0, 0), "frame rollback retained wake claims");
-    table.Reset();
-    Require(table.TryClaim(1, 24, 0, 0) && !table.TryClaim(1, 24, 0, 0), "reset retained or disabled wake cooldown");
+    Require(visible(0, 165, 105) && !visible(0, 166, 105) && visible(0, -215, 105)
+            && !visible(0, -215, 0) && !visible(0, -110, -1), "wake height projection differs");
+    Require(!WakeProjectToScreen(0, 0, 0, 0, 0, 0, 480, px, py)
+            && !WakeProjectToScreen(0, 0, 0, 0, 0, 640, -1, px, py), "uninitialized viewport accepted a wake");
 
     constexpr std::uint32_t site = 0x0069FE4Au, resume = 0x0069FEF0u, target = 0x00123456u;
     for (std::uint8_t interval : {8u, 10u}) {
@@ -6107,6 +6209,25 @@ void RetailBenchmark(const fs::path &path, const IMAGE_SECTION_HEADER &text) {
     Require(global_access(0x00B0CE30u, false) && global_access(0x00B0CE34u, false),
             "retail TacticalDimensions width or height read missing");
     Require(global_access(0x00A8E9B8u, false), "retail Anims ActiveCount read missing");
+    Require(global_access(0x0087F6C0u, false), "retail AnimDrawer read missing");
+    Require(global_access(0x00A8EB78u, false), "retail Options.DetailLevel read missing");
+    Require(global_access(0x00886FA0u, false), "retail TacticalRect read missing");
+    constexpr unsigned anim_type_init = 0x00427731u, brightness = 0x0042334Du;
+    auto const *vt = bytes + (anim_type_init - retail_image_base);
+    Require(vt[0] == 0xC7 && (vt[1] & 0xF8u) == 0 && word(anim_type_init + 2u) == 0x007E3608u,
+            "retail AnimTypeClass vtable store differs");
+    auto const *light = bytes + (brightness - retail_image_base);
+    Require(light[0] == 0x0F && light[1] == 0xBF && (light[2] & 0xC0u) == 0x80u && word(brightness + 3u) == 0x10Au,
+            "retail CellClass::Brightness signed word load differs");
+    bool draws_shape = false;
+    for (unsigned va = 0x00423000u; va < 0x00424000u; ++va) {
+        if (bytes[va - retail_image_base] == 0xE8 && va + 5u + word(va + 1u) == 0x004AED70u) {
+            draws_shape = true;
+            break;
+        }
+    }
+    Require(draws_shape && (word(0x004AF292u) & 0xFFFFFFu) == 0x0038C2u,
+            "retail Draw_Shape call or ret 0x38 differs");
     Require(word(0x4CAC9Cu) == 0x008650BCu, "retail square root table address differs");
     constexpr std::uint8_t compare_sort_y[] = {
         0x56, 0x8B, 0xF1, 0x8B, 0x4C, 0x24, 0x08, 0x57, 0x8B, 0x01, 0xFF, 0x90, 0xB8, 0x00, 0x00, 0x00
@@ -6767,6 +6888,7 @@ int __cdecl wmain(int argc, wchar_t **argv) {
         AntiStutterBudgetAndCache();
         GroundFrameCacheSpatialTest();
         TargetLockTableTest();
+        CrossZoneReachTest();
         SmartHuntScoringTest();
         HuntShortlistTest();
         TileCacheSmartTest();

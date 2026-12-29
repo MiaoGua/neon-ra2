@@ -2789,6 +2789,57 @@ public:
     }
 };
 
+template<class ZoneAt>
+inline bool HasZoneFiringCell(int tx, int ty, int target_zone, int r_cells, ZoneAt &&zone_at) noexcept {
+    if (r_cells <= 0) return false;
+    auto match = [&](int ox, int oy) { return zone_at(tx + ox, ty + oy) == target_zone; };
+    auto cardinals = [&](int radius) {
+        return match(radius, 0) || match(-radius, 0) || match(0, radius) || match(0, -radius);
+    };
+    int const r = r_cells, d = std::max(1, (r * 181) >> 8);
+    return cardinals(r) || match(d, d) || match(d, -d) || match(-d, d) || match(-d, -d)
+        || (r >= 4 && cardinals(r >> 1)) || (r >= 6 && cardinals(std::max(1, r >> 2)));
+}
+
+class CrossZoneReachCache {
+    struct Entry {
+        std::uint64_t key = 0;
+        int frame = -1;
+        std::uint8_t value = 0;
+    };
+    std::unique_ptr<Entry[]> entries_;
+    int last_frame_ = -1;
+
+public:
+    static constexpr unsigned Slots = 2048u;
+
+    // A rollback or a rebuilt snapshot can put a different target at the same index.
+    void BeginSnapshot(int frame) noexcept {
+        if (entries_ && frame <= last_frame_) std::fill_n(entries_.get(), Slots, Entry{});
+        last_frame_ = frame;
+    }
+
+    template<class Compute>
+    bool Query(int frame, int target_index, int mzone, int zone, int r_cells, Compute &&compute) noexcept {
+        if (frame != last_frame_) BeginSnapshot(frame);
+        if (frame < 0 || static_cast<unsigned>(target_index) >= (1u << 20) || static_cast<unsigned>(mzone) >= 32u
+            || static_cast<unsigned>(zone) >= (1u << 24) || static_cast<unsigned>(r_cells) >= 32u) return compute();
+        if (!entries_) {
+            entries_.reset(new (std::nothrow) Entry[Slots]);
+            if (!entries_) return compute();
+        }
+        std::uint64_t const key = std::uint64_t(target_index) | (std::uint64_t(mzone) << 20)
+            | (std::uint64_t(zone) << 25) | (std::uint64_t(r_cells) << 49);
+        auto const hash = static_cast<std::uint32_t>(key ^ (key >> 32)) * 2654435761u;
+        auto &entry = entries_[hash >> (32 - std::countr_zero(Slots))];
+        if (entry.frame == frame && entry.key == key) return entry.value != 0;
+        bool const result = compute();
+        entry = {key, frame, static_cast<std::uint8_t>(result)};
+        return result;
+    }
+};
+static_assert(sizeof(CrossZoneReachCache) <= 24);
+
 inline bool HuntTargetInRange(int dist_leptons, int weapon_range_leptons) noexcept {
     return weapon_range_leptons > 0 && dist_leptons <= std::int64_t(weapon_range_leptons) + 128;
 }
@@ -4776,65 +4827,101 @@ public:
     }
 };
 
-inline int WakeEffectiveInterval(int base_interval, int active_anims) noexcept {
-    if (base_interval <= 0) return 1;
-    int const scale = active_anims < 256 ? 1 : active_anims < 512 ? 2 : active_anims < 1024 ? 3 : 4;
-    return static_cast<int>(std::min<std::int64_t>(std::int64_t(base_interval) * scale, INT32_MAX));
-}
+struct WakeParticle {
+    std::int32_t x, y, z, spawn_frame;
+};
+static_assert(sizeof(WakeParticle) == 16);
 
 inline bool WakePhaseDue(int frame, std::uint32_t unit_key, int eff_interval) noexcept {
     std::uint32_t const phase = (unit_key >> 4) * 2654435761u;
     return (static_cast<std::uint32_t>(frame) + phase) % static_cast<std::uint32_t>(std::max(1, eff_interval)) == 0u;
 }
 
-inline bool WakeCoordOnScreen(int x, int y, int z, int tac_x, int tac_y, int view_w, int view_h) noexcept {
-    if (view_w <= 0 || view_h <= 0) return true;
-    auto const px = ((std::int64_t(x) - y) * 30) / 256 - tac_x;
-    auto const z_px = z > 0 ? (std::int64_t(z) * 105) / 1024 : 0;
-    auto const py = ((std::int64_t(x) + y) * 15) / 256 - z_px - tac_y;
+inline int WakeStageAt(int elapsed, int rate) noexcept {
+    if (elapsed <= 1) return 0;
+    return rate <= 1 ? elapsed - 1 : elapsed / rate;
+}
+
+inline int WakeDurationFrames(int end_frame, int rate) noexcept {
+    if (end_frame <= 0) return 0;
+    return rate <= 1 ? end_frame + 1 : end_frame * rate;
+}
+
+inline int WakeTranslucencyFlags(int stage, int end_frame, bool translucent, int translucency,
+                                 bool allow_translucency) noexcept {
+    int flags = 0x600 | 0x800 | 0x2000;
+    if (allow_translucency) {
+        if (translucent && end_frame > 0) {
+            auto const scaled = std::int64_t(stage) * 5;
+            if (scaled > std::int64_t(end_frame) * 3) flags |= 6;
+            else if (scaled > std::int64_t(end_frame) * 2) flags |= 4;
+            else if (scaled > end_frame) flags |= 2;
+        } else if (translucency == 25) flags |= 2;
+        else if (translucency == 50) flags |= 4;
+        else if (translucency == 75) flags |= 6;
+    }
+    return flags;
+}
+
+inline bool WakeProjectToScreen(int x, int y, int z_px, int tac_x, int tac_y, int view_w, int view_h,
+                                int &px, int &py) noexcept {
+    if (view_w <= 0 || view_h <= 0) return false;
+    px = static_cast<int>(((std::int64_t(x) - y) * 30) / 256 - tac_x);
+    py = static_cast<int>(((std::int64_t(x) + y) * 15) / 256 - z_px - tac_y);
     return px >= -120 && px <= std::int64_t(view_w) + 120 && py >= -90 && py <= std::int64_t(view_h) + 90;
 }
 
-class WakeThrottleTable {
-public:
-    static constexpr unsigned Slots = 4096;
-    static constexpr int MaxSpawnsPerFrame = 24, CellCooldownFrames = 16, CoarseAnimThreshold = 384;
+class FastWakePool {
+    std::unique_ptr<WakeParticle[]> ring_;
+    unsigned head_ = 0, count_ = 0;
+    int last_frame_ = -1;
 
+public:
+    static constexpr unsigned Capacity = 16384u, Mask = Capacity - 1u;
+
+    bool Empty() const noexcept { return count_ == 0; }
+    unsigned Count() const noexcept { return count_; }
     int LastFrame() const noexcept { return last_frame_; }
 
-    void Reset() noexcept {
-        if (entries_) std::fill_n(entries_.get(), Slots, Entry{});
+    void Clear() noexcept {
+        head_ = count_ = 0;
         last_frame_ = -1;
-        frame_spawns_ = 0;
     }
 
-    bool TryClaim(int frame, int cell_x, int cell_y, int active_anims) noexcept {
-        if (frame != last_frame_) {
-            if (frame < last_frame_) Reset();
-            last_frame_ = frame;
-            frame_spawns_ = 0;
+    void Push(int x, int y, int z, int frame) noexcept {
+        if (frame < last_frame_) Clear();
+        if (!ring_) {
+            ring_.reset(new (std::nothrow) WakeParticle[Capacity]);
+            if (!ring_) return;
         }
-        if (frame_spawns_ >= MaxSpawnsPerFrame) return false;
-        if (!entries_) {
-            entries_.reset(new (std::nothrow) Entry[Slots]);
-            if (!entries_) return false;
+        last_frame_ = frame;
+        if (count_ == Capacity) {
+            head_ = (head_ + 1u) & Mask;
+            --count_;
         }
-        int const shift = active_anims >= CoarseAnimThreshold ? 1 : 0;
-        std::uint32_t const gx = static_cast<std::uint32_t>(cell_x >> shift) & 0x7FFFu;
-        std::uint32_t const gy = static_cast<std::uint32_t>(cell_y >> shift) & 0xFFFFu;
-        std::uint32_t const key = (gx << 16) | gy | (shift ? 0x80000000u : 0u);
-        auto &entry = entries_[((key * 2654435761u) >> 20) & (Slots - 1u)];
-        if (entry.key == key && std::int64_t(frame) - entry.frame < CellCooldownFrames) return false;
-        entry = {key, frame};
-        ++frame_spawns_;
-        return true;
+        ring_[(head_ + count_) & Mask] = {x, y, z, frame};
+        ++count_;
     }
 
-private:
-    struct Entry { std::uint32_t key = 0; int frame = -10000; };
-    std::unique_ptr<Entry[]> entries_;
-    int last_frame_ = -1, frame_spawns_ = 0;
+    void PruneExpired(int cur_frame, int duration_frames) noexcept {
+        if (cur_frame < last_frame_ || duration_frames <= 0) {
+            Clear();
+            return;
+        }
+        last_frame_ = cur_frame;
+        while (count_ && std::int64_t(cur_frame) - ring_[head_].spawn_frame >= duration_frames) {
+            head_ = (head_ + 1u) & Mask;
+            --count_;
+        }
+    }
+
+    template<class Fn>
+    void ForEach(Fn &&fn) const {
+        auto const *ring = ring_.get();
+        for (unsigned i = 0; i < count_; ++i) fn(ring[(head_ + i) & Mask]);
+    }
 };
+static_assert(sizeof(FastWakePool) <= 32);
 
 class FxOverdrawLimiter {
     struct Slot {
