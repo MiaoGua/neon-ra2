@@ -1875,11 +1875,37 @@ Address AttackerWeaponType(Address attacker, int slot, bool direct) {
     return ws ? Read<Address>(ws) : 0;
 }
 
-int AttackerWeaponRangeLeptons(Address attacker, Address ttype) {
+bool WeaponIsAntiGround(Address weapon) {
+    Address const bullet = weapon ? Read<Address>(weapon, 0xA0u) : 0;
+    return bullet && Read<std::uint8_t>(bullet, 0x2A5u) != 0;
+}
+
+int WeaponRangeLeptons(Address weapon) {
+    return weapon ? Read<int>(weapon, 0xB4u) : 0;
+}
+
+int AttackerWeaponRangeLeptons(Address attacker, Address ttype, bool *out_dual_ranges = nullptr) {
+    if (out_dual_ranges) *out_dual_ranges = false;
     Address const vtbl = Read<Address>(attacker);
     bool const direct = g_GetWeaponDirect && (vtbl == kInfantryVtable || vtbl == kUnitVtable || vtbl == kAircraftVtable);
-    Address const weapon = AttackerWeaponType(attacker, 0, direct);
-    if (weapon) return Read<int>(weapon, 0xB4u);
+    bool const multi = ttype && !Read<std::uint8_t>(ttype, 0xCD5u)
+        && reinterpret_cast<bool (__thiscall *)(Address)>(0x00717880u)(ttype);
+    if (multi) {
+        Address const active = AttackerWeaponType(attacker, Read<int>(attacker, 0x138u), direct);
+        int const range = WeaponRangeLeptons(active);
+        if (range > 0) return range;
+    }
+
+    Address const w0 = AttackerWeaponType(attacker, 0, direct);
+    Address const w1 = AttackerWeaponType(attacker, 1, direct);
+    int const r0 = WeaponRangeLeptons(w0), r1 = WeaponRangeLeptons(w1);
+    int const g0 = (r0 > 0 && WeaponIsAntiGround(w0)) ? r0 : 0;
+    int const g1 = (r1 > 0 && WeaponIsAntiGround(w1)) ? r1 : 0;
+    if (g0 > 0 || g1 > 0) {
+        if (out_dual_ranges) *out_dual_ranges = g0 > 0 && g1 > 0 && g0 != g1;
+        return std::max(g0, g1);
+    }
+    if (r0 > 0 || r1 > 0) return std::max(r0, r1);
     return ttype ? Read<int>(ttype, 0x5B8u) : 0;
 }
 
@@ -1896,8 +1922,7 @@ int SafeSpiralRangeLeptons(Address attacker, Address ttype, int attacker_rtti) {
         && Read<Address>(vtbl, 0x3F8u) == 0x0070E140u;
     Address const w0 = AttackerWeaponType(attacker, 0, direct);
     Address const w1 = AttackerWeaponType(attacker, 1, direct);
-    int const r0 = w0 ? Read<int>(w0, 0xB4u) : 0;
-    int const r1 = w1 ? Read<int>(w1, 0xB4u) : 0;
+    int const r0 = WeaponRangeLeptons(w0), r1 = WeaponRangeLeptons(w1);
     if (r0 == -512 || r1 == -512) return 0;
     int const eff_range = w0 || w1 ? std::max(r0, r1) : Read<int>(ttype, 0x5B8u);
     if (eff_range <= 0) return 0;
@@ -2097,7 +2122,9 @@ unsigned ScanGroundFrameImpl(SyringeRegisters &r, GroundScan &scan, Address vec,
         if (!g_GroundCache.HasAnyInCellBox(owners, cx, cy, box_radius)) return finish();
     }
 
-    int const wpn_range = smart_hunt ? AttackerWeaponRangeLeptons(scan.attacker, scan.attacker_tclass) : 0;
+    bool has_dual_ranges = false;
+    int const wpn_range = smart_hunt
+        ? AttackerWeaponRangeLeptons(scan.attacker, scan.attacker_tclass, &has_dual_ranges) : 0;
     bool best_in_range = false;
     int best_locks = 0;
     auto estimate = [&](const GroundFrameEntry &e) {
@@ -2157,10 +2184,21 @@ unsigned ScanGroundFrameImpl(SyringeRegisters &r, GroundScan &scan, Address vec,
         bool const accepted = scan.Evaluate(e.object, val);
         if ((smart_hunt || tile_hit) && !current(e)) return false;
         if (accepted && (!smart_hunt || live(e.object))) {
-            if (smart_hunt) val = AdjustThreatScoreForCrowding(val, c.dist_lep, wpn_range, c.locks, Spiral);
+            int target_wpn_range = wpn_range;
+            if (smart_hunt) {
+                // The shortlist uses maximum reach, but each target must be in reach of its selected weapon.
+                if (has_dual_ranges) {
+                    int const which = reinterpret_cast<int (__thiscall *)(Address, Address)>(0x006F3330u)(
+                        scan.attacker, e.object);
+                    Address const weapon = AttackerWeaponType(scan.attacker, which, g_GetWeaponDirect);
+                    int const selected_range = WeaponRangeLeptons(weapon);
+                    target_wpn_range = selected_range > 0 ? selected_range : wpn_range;
+                }
+                val = AdjustThreatScoreForCrowding(val, c.dist_lep, target_wpn_range, c.locks, Spiral);
+            }
             if (val > scan.best.score) {
                 scan.best = {e.object, val};
-                if (tile_hit) best_in_range = smart_hunt && HuntTargetInRange(c.dist_lep, wpn_range);
+                if (tile_hit) best_in_range = smart_hunt && HuntTargetInRange(c.dist_lep, target_wpn_range);
                 if (Spiral || tile_hit) best_locks = c.locks;
             }
             if (use_tile && !tile_hit) top.Add(e.object, val, e.index);
@@ -4228,10 +4266,12 @@ void TryRetargetHuntInRange(Address self) {
     static thread_local bool in_hunt_retarget = false;
     if (!self || in_hunt_retarget || !Features().smart_hunt_targeting || !OfflineAIGame()) return;
 
-    // Approach_Target also runs during retaliation, when Attack temporarily suspends Hunt.
+    // Player attacks only retarget while Hunt or Guard Area is suspended.
     int const m = Read<int>(self, 0xACu);
     int const sus = Read<int>(self, 0xB0u);
-    if (!(m == 15 || (m == 1 && sus == 15))) return;
+    Address const house = Read<Address>(self, 0x21Cu);
+    bool const is_human = house && IsHumanHouse(house);
+    if (!(m == 15 || m == 11 || (m == 1 && (!is_human || sus == 15 || sus == 11)))) return;
     Address const tar = Read<Address>(self, 0x2B4u);
     if (!tar || Read<std::uint8_t>(self, 0x298u) != 0 || Read<Address>(self, 0x2BCu) != 0) return;
     Address const ttype = KnownTechnoType(self, Read<Address>(self));
@@ -4264,9 +4304,9 @@ void TryRetargetHuntInRange(Address self) {
     std::int32_t coord[3] = {ax, ay, Read<int>(self, 0xA4u)};
     in_hunt_retarget = true;
     struct Reset { ~Reset() { in_hunt_retarget = false; } } reset;
-    // THREAT_RANGE alone leaves Greatest_Threat with no eligible target classes.
+    // Search for boats as well as infantry, vehicles and buildings in range.
     Address const near_target = reinterpret_cast<Address (__thiscall *)(Address, int, const std::int32_t *, bool)>(
-        0x006F8DF0u)(self, 0x39, coord, false);
+        0x006F8DF0u)(self, 0xB9, coord, false);
     if (near_target != 0 && near_target != tar && in_range_fn(self, near_target))
         Method<void (__thiscall *)(Address, Address)>(self, 0x3C8u)(self, near_target);
 }

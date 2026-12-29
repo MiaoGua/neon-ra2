@@ -2353,18 +2353,16 @@ void TargetLockTableTest() {
 }
 
 void SmartHuntScoringTest() {
-    constexpr int range = 4 * 256;
+    constexpr int range = 4 * 256, long_range = 12 * 256;
     auto const score = AdjustThreatScoreForCrowding;
     auto reference = [](int retail, int dist, int weapon, int locks, bool spiral) {
         if (retail <= 0) return retail;
         std::int64_t const diff = std::int64_t(dist) - weapon;
         bool const firing = weapon > 0 && diff <= 128;
         std::int64_t value = std::clamp(retail, 1000, 250000);
-        if (firing) value *= 4;
-        else if (!spiral) {
-            auto const cells = std::max<std::int64_t>(0, diff) / 256;
-            value = value * 8 / (8 + cells * 4);
-        }
+        auto const cells = std::clamp<std::int64_t>((firing ? dist : diff) / 256, 0, 500000);
+        if (firing) value = value * 4 * 32 / (32 + cells);
+        else value = value * 8 / (8 + cells * 4);
         std::int64_t const cap = firing || spiral ? 6 : 4;
         if (locks > cap) value = value * cap / (cap + (locks - cap) * 2);
         return static_cast<int>((firing ? 1000000 : 0) + std::clamp<std::int64_t>(value, 1, firing ? 1000000 : 250000));
@@ -2374,7 +2372,7 @@ void SmartHuntScoringTest() {
             && score(1, range + 256, range, 4, false) == 666,
             "pursuit must decay the clamped base at the first full excess cell");
     Require(score(INT32_MAX, range + 256, range, 5, false) == 111110
-            && score(INT32_MAX, range + 256, range, 7, true) == 187500,
+            && score(INT32_MAX, range + 256, range, 7, true) == 124999,
             "pursuit must clamp the base and truncate distance decay before lock tapering");
     Require(score(50000, range + 256, range, 0, false) == 33333
             && score(200000, range + 20 * 256, range, 0, false) == 18181,
@@ -2382,10 +2380,14 @@ void SmartHuntScoringTest() {
     auto pursue = [&](int n) { return score(110000, range + 256, range, n, false); };
     Require(pursue(0) == 73333 && pursue(4) == pursue(0) && pursue(5) == 48888 && pursue(6) == 36666,
             "pursuit locks did not taper after four");
-    Require(score(200000, range + 20 * 256, range, 6, true) == 200000
-            && score(200000, range + 20 * 256, range, 7, true) == 150000,
-            "spiral applied distance decay or failed to taper after six locks");
+    int const spiral_far = score(200000, range + 20 * 256, range, 6, true);
+    Require(spiral_far == 18181 && score(200000, range + 20 * 256, range, 7, true) == 13635,
+            "spiral must decay pursuit distance before tapering after six locks");
+    Require(score(200000, range + 256, range, 6, true) > spiral_far,
+            "spiral must prefer the closer of two equal-value pursuits");
     for (bool spiral : {false, true}) {
+        Require(score(50000, 2 * 256, long_range, 0, spiral) > score(50000, 10 * 256, long_range, 0, spiral),
+                "the closer of two equal-value shots in range must win");
         for (int weapon : {INT32_MIN, -1, 0, 1, range, INT32_MAX - 129, INT32_MAX - 128, INT32_MAX}) {
             for (int dist : {INT32_MIN, INT32_MIN + 255, INT32_MIN + 256, -1, 0, 1, 255, 256, 257,
                              range + 128, range + 129, range + 255, range + 256, 85 * 256,
@@ -2394,6 +2396,9 @@ void SmartHuntScoringTest() {
                                   750006, 750007, 2999999, 3000000, 3000005, 3000006, 3000007, INT32_MAX}) {
                     int const bound = AdjustThreatScoreUpperBound(dist, weapon, locks, spiral);
                     Require(bound == score(250000, dist, weapon, locks, spiral), "loose threat upper bound");
+                    if (weapon == range)
+                        Require(AdjustThreatScoreUpperBound(dist, long_range, locks, spiral) >= bound,
+                                "maximum weapon range underestimated a shorter weapon's score");
                     for (int val : {INT32_MIN, -1, 0, 1, 999, 1000, 1001, 32768, 249999, 250000, 250001, INT32_MAX}) {
                         int const actual = score(val, dist, weapon, locks, spiral);
                         int const expected = reference(val, dist, weapon, locks, spiral);
@@ -2405,19 +2410,26 @@ void SmartHuntScoringTest() {
                             throw std::runtime_error(message);
                         }
                         Require(bound >= actual, "threat exceeded upper bound");
+                        if (val > 0) {
+                            Require(HuntTargetInRange(dist, weapon) ? actual > 1000000 && actual <= 2000000
+                                                                   : actual > 0 && actual <= 250000,
+                                    "shot or pursuit escaped its score band");
+                        }
                     }
                 }
             }
         }
         int const firing = score(1, range + 128, range, INT32_MAX, spiral);
         int const vhp = score(INT32_MAX, range + 129, range, 0, spiral);
-        Require(firing == 1000001 && vhp == 250000 && firing > vhp,
-                "a saturated immediate shot must outrank the strongest pursuit");
-        Require(score(INT32_MAX, range, range, 0, spiral) == 2000000
-                && score(1, range, range, 0, spiral) == 1004000, "in-range retail clamp differs");
-        Require(score(150000, range, range, 6, spiral) == 1600000
-                && score(150000, range, range, 7, spiral) == 1450000,
-                "only the firing bonus should taper after six locks");
+        Require(firing == 1000001 && vhp == 250000 && firing > vhp
+                && score(1, INT32_MAX, INT32_MAX, INT32_MAX, spiral) > vhp,
+                "a saturated shot at maximum range must outrank the strongest pursuit");
+        Require(score(INT32_MAX, 255, range, 0, spiral) == 2000000
+                && score(INT32_MAX, range, range, 0, spiral) == 1888888
+                && score(1, range, range, 0, spiral) == 1003555, "in-range retail clamp or distance decay differs");
+        Require(score(150000, range, range, 6, spiral) == 1533333
+                && score(150000, range, range, 7, spiral) == 1399999,
+                "only the distance-scaled firing bonus should taper after six locks");
         Require(score(1, INT32_MAX, 0, UINT16_MAX, spiral) == 1, "saturation discarded a positive pursuit");
         for (int v : {0, -1, INT32_MIN})
             Require(score(v, 0, range, 0, spiral) == v, "nonpositive retail score changed");
@@ -2444,9 +2456,9 @@ void HuntShortlistTest() {
                 if (tile) top.Add(c.index + 1, value, c.index);
                 return true;
             }), "valid shortlist aborted");
-            Require(best == (strong_first ? 2000000 : 1750000) && calls == (strong_first ? (tile ? 64 : 1) : 65),
+            Require(best == (strong_first ? 1888888 : 1666666) && calls == (strong_first ? (tile ? 64 : 1) : 65),
                     "shortlist skipped a winning tail entry or evaluated a dominated target");
-            if (tile) Require(top.Cutoff() == 1004000 && top.indices[0] == (strong_first ? 0 : 64)
+            if (tile) Require(top.Cutoff() == 1003555 && top.indices[0] == (strong_first ? 0 : 64)
                               && top.indices[1] == (strong_first ? 1 : 0), "full tile lost the shortlist winner or runner-up");
         }
     }
@@ -2521,13 +2533,13 @@ void HuntShortlistTest() {
                 "spiral ignored the lock or tile threshold, overran its cap or missed the only tail target");
     };
     for (bool tile : {false, true}) {
-        check_spiral(tile, 6, 0, 12, 1004000);
-        check_spiral(tile, 6, 1, 12, 1004000);
-        check_spiral(tile, 6, 4, 12, 1004000);
-        check_spiral(tile, 6, 5, tile ? 13 : 12, 1004000);
-        check_spiral(tile, 6, 31, 32, 1004000);
-        check_spiral(tile, 6, 32, 33, 2000000);
-        check_spiral(tile, 7, 0, 32, 1003000);
+        check_spiral(tile, 6, 0, 12, 1003657);
+        check_spiral(tile, 6, 1, 12, 1003657);
+        check_spiral(tile, 6, 4, 12, 1003657);
+        check_spiral(tile, 6, 5, tile ? 13 : 12, 1003657);
+        check_spiral(tile, 6, 31, 32, 1003657);
+        check_spiral(tile, 6, 32, 33, 1888888);
+        check_spiral(tile, 7, 0, 32, 1002742);
     }
 
     auto check_fixed = [&](bool spiral, bool tile, int locks, int rejected, int strong_from,
@@ -2634,7 +2646,7 @@ void TileCacheSmartTest() {
     pool.back() = candidate(32, range - 31, 6);
     check(0, [](int i) { return i == 25 ? 50000 : (i == 24 ? 250000 : 1); },
           {31, 32, 30, 29, 28, 27, 26, 25}, 25, "cached shots did not stop at eight in distance and index order");
-    check(1004000, [](int i) { return i == 24 ? 50000 : 1; },
+    check(1003657, [](int i) { return i == 24 ? 50000 : 1; },
           {31, 32, 30, 29, 28, 27, 26, 25, 24}, 24, "cached shots stopped without improving the previous score");
     for (int i = 1; i <= int(pool.size()); ++i) pool[i - 1] = candidate(i, range - i, 7);
     check(0, [](int i) { return i == 24 ? 250000 : 1; },
@@ -5960,8 +5972,8 @@ void RetailBenchmark(const fs::path &path) {
     };
     Require(std::memcmp(bytes + (0x005F6220u - retail_image_base), compare_sort_y, sizeof(compare_sort_y)) == 0,
             "retail ObjectClass Sort_Y comparison opening bytes differ");
-    static_assert(MISSION_HUNT == 15 && MISSION_ATTACK == 1);
-    static_assert(0x39u == (unsigned(THREAT_RANGE) | THREAT_INFANTRY | THREAT_VEHICLES | THREAT_BUILDINGS));
+    static_assert(MISSION_HUNT == 15 && MISSION_ATTACK == 1 && MISSION_GUARD_AREA == 11);
+    static_assert(0xB9u == (unsigned(THREAT_RANGE) | THREAT_INFANTRY | THREAT_VEHICLES | THREAT_BUILDINGS | THREAT_BOATS));
     Require(word(0x007F61ACu) == 0x007414E0u, "UnitClass Approach_Target slot differs");
     Require(word(0x007EB594u) == 0x00522340u, "InfantryClass Approach_Target slot differs");
     auto check_field = [&](unsigned va, unsigned offset, const char *name) {
@@ -5973,6 +5985,7 @@ void RetailBenchmark(const fs::path &path) {
         throw std::runtime_error(message);
     };
     check_field(0x006F7248u, 0xB4u, "WeaponTypeClass::Range");
+    check_field(0x00772AA7u, 0x2A5u, "BulletTypeClass::IsAntiGround");
     check_field(0x006F72A2u, 0x2E4u, "BunkerLinkedItem");
     check_field(0x006F72C8u, 0x82u, "InOpenToppedTransport");
     check_field(0x006F706Eu, 0x1848u, "RulesClass::ElevationBonusCap");

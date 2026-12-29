@@ -2790,9 +2790,13 @@ int AdjustThreatScoreForCrowding(int retail_val, int dist_leptons, int weapon_ra
                                  int lock_count, bool spiral) noexcept {
     if (retail_val <= 0) return retail_val;
     auto const base = static_cast<std::uint32_t>(std::clamp(retail_val, 1000, 250000));
-    // At each saturation threshold even the largest numerator yields a quotient of zero.
+    // Even a heavily crowded shot in reach outranks pursuit.
     if (HuntTargetInRange(dist_leptons, weapon_range_leptons)) {
         std::uint32_t bonus = base * 4u;
+        if (dist_leptons >= 256) {
+            auto const cells = static_cast<std::uint32_t>(std::min<int>(dist_leptons >> 8, 500000));
+            bonus = (bonus * 32u) / (32u + cells);
+        }
         if (lock_count > 6) {
             auto const extra = std::uint32_t(lock_count) - 6u;
             bonus = extra >= 3000000u ? 1u : (bonus * 6u) / (6u + extra * 2u);
@@ -2800,12 +2804,10 @@ int AdjustThreatScoreForCrowding(int retail_val, int dist_leptons, int weapon_ra
         return static_cast<int>(1000000u + std::max(1u, bonus));
     }
     std::uint32_t score = base;
-    if (!spiral) {
-        auto const diff = std::int64_t(dist_leptons) - weapon_range_leptons;
-        if (diff >= 256) {
-            auto const excess = static_cast<std::uint32_t>(std::min<std::int64_t>(diff >> 8, 500000));
-            score = (score * 8u) / (8u + excess * 4u);
-        }
+    auto const diff = std::int64_t(dist_leptons) - weapon_range_leptons;
+    if (diff >= 256) {
+        auto const excess = static_cast<std::uint32_t>(std::min<std::int64_t>(diff >> 8, 500000));
+        score = (score * 8u) / (8u + excess * 4u);
     }
     std::uint32_t const cap = spiral ? 6u : 4u;
     if (lock_count > static_cast<int>(cap)) {
